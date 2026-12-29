@@ -442,9 +442,6 @@ void FileNavigator::Initialize(const std::wstring& currentPath, HWND hwnd, bool 
     } else if (deferFolderScan && hwnd && !isDirectory) {
         SeedOpenedFile(currentPath);
         // Never block the UI thread on cross-process Explorer COM RPC; WatcherThreadProc handles both Explorer probe and fallback scan
-        m_initialBindPath = CurrentVisiblePath();
-        m_needExplorerBind = (g_runtime.SortOrder == 0);
-        m_needInitialScan = !m_needExplorerBind.load();
         StartDirectoryWatcher(dirStr);
         StartPairVerification();
         return;
@@ -629,9 +626,6 @@ void FileNavigator::HydrateBootNavigator() {
     if (m_watchedDir.empty()) return;
 
     // Dispatch Explorer binding & fallback directory scan strictly on the background STA watcher thread
-    m_initialBindPath = CurrentVisiblePath();
-    m_needExplorerBind = (g_runtime.SortOrder == 0);
-    m_needInitialScan = !m_needExplorerBind.load();
     StartDirectoryWatcher(m_watchedDir);
     StartPairVerification();
 }
@@ -2209,6 +2203,12 @@ void FileNavigator::WatcherThreadProc() {
 void FileNavigator::StartDirectoryWatcher(const std::wstring& dirPath) {
     StopDirectoryWatcher();
     m_watchedDir = dirPath;
+    // Stopping the previous watcher clears its Explorer bind request. Arm the
+    // new watcher afterwards, or Auto sort stays on the single boot image.
+    const bool needsList = !m_playlistReady.load();
+    m_initialBindPath = needsList ? CurrentVisiblePath() : std::wstring{};
+    m_needExplorerBind = needsList && g_runtime.SortOrder == 0;
+    m_needInitialScan = needsList && !m_needExplorerBind.load();
 
     // Create manual-reset event (initially non-signaled) for graceful shutdown
     m_hCancelEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);

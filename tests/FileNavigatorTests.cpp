@@ -937,6 +937,29 @@ TEST(FileNavigatorTest, TryGetCachedFileReturnsMaterializedPathsAndEmptyOutOfBou
     fs::remove_all(tempDir, ec);
 }
 
+TEST(FileNavigatorTest, AutoSortPopulatesSeekBarBeforeFirstNavigation) {
+    namespace fs = std::filesystem;
+    const auto dir = fs::current_path() / ("seek_boot_" + std::to_string(GetCurrentProcessId()));
+    ASSERT_TRUE(fs::create_directory(dir));
+    for (auto name : {"a.jpg", "b.jpg", "c.jpg"}) std::ofstream(dir / name) << "x";
+    const int previous = g_runtime.SortOrder;
+    g_runtime.SortOrder = 0;
+    {
+        FileNavigator nav;
+        nav.InitializeForBoot((dir / "b.jpg").wstring(), nullptr);
+        EXPECT_EQ(nav.Count(), 1u);
+        nav.HydrateBootNavigator();
+        for (int i = 0; i < 500 && nav.Count() == 1; ++i) {
+            Sleep(10);
+            nav.ApplyPendingScanResult();
+        }
+        EXPECT_EQ(nav.Count(), 3u);
+        EXPECT_EQ(nav.Index(), 1);
+    }
+    g_runtime.SortOrder = previous;
+    fs::remove_all(dir);
+}
+
 TEST(FileNavigatorTest, ForceEnsureMaterializedBuildsFullPlaylistInAutoSortMode) {
     namespace fs = std::filesystem;
     fs::path tempDir = fs::current_path() / "test_force_materialize_auto_dir";
