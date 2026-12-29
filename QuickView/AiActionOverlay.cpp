@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "UiFont.h"
+#include "GeekIconRenderer.h"
 #include "AiActionOverlay.h"
 #include "AiActionManager.h"
 #include "AppContext.h"
@@ -150,7 +151,6 @@ void AiActionOverlay::SetUIScale(float scale) {
         m_fontItem.Reset();
         m_fontDetail.Reset();
         m_fontBadge.Reset();
-        m_fontIcon.Reset();
     }
 }
 
@@ -199,14 +199,9 @@ void AiActionOverlay::CreateDeviceResources(ID2D1DeviceContext* dc) {
             dwrite->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.0f * m_uiScale, L"", &m_fontItem);
             dwrite->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.5f * m_uiScale, L"", &m_fontDetail);
             dwrite->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.5f * m_uiScale, L"", &m_fontBadge);
-            dwrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.0f * m_uiScale, L"", &m_fontIcon);
             if (m_fontBadge) {
                 m_fontBadge->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                 m_fontBadge->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            }
-            if (m_fontIcon) {
-                m_fontIcon->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                m_fontIcon->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             }
         }
     }
@@ -983,10 +978,21 @@ void AiActionOverlay::Render(ID2D1DeviceContext* dc, float winW, float winH) {
     }
     dc->DrawRoundedRectangle(D2D1::RoundedRect(m_hudRect, cardRadius, cardRadius), m_brushBorder.Get(), 1.0f * m_uiScale);
 
+    // The adjacent DirectWrite labels use top alignment. Align the symbol to
+    // the first line rather than the full height of the card.
+    auto leadingIcon = [&](D2D1_RECT_F& rect, Icons::IconGlyph icon, IDWriteTextFormat* format, ID2D1Brush* brush) {
+        if (!format) return;
+        const float size = format->GetFontSize() + 2.0f * m_uiScale;
+        const float top = rect.top + m_uiScale;
+        GeekIconRenderer::DrawCentered(dc, icon, D2D1::RectF(rect.left, top, rect.left + size, top + size), size, brush);
+        rect.left += size + 4.0f * m_uiScale;
+    };
+
     // 3. Draw Title Header
     D2D1_RECT_F titleRect = D2D1::RectF(hudX + padding + 6.0f, hudY + padding, hudX + hudW - padding - 90.0f * m_uiScale, hudY + headerH);
-    std::wstring titleText = L"✨ " + std::wstring(AppStrings::g.AiAction_Title ? AppStrings::g.AiAction_Title : L"AI 指令台");
-    dc->DrawText(titleText.c_str(), static_cast<UINT32>(titleText.size()), m_fontTitle.Get(), titleRect, m_brushText.Get());
+    leadingIcon(titleRect, Icons::AiAction, m_fontTitle.Get(), m_brushText.Get());
+    const std::wstring_view titleText(AppStrings::g.AiAction_Title ? AppStrings::g.AiAction_Title : L"AI 指令台");
+    dc->DrawText(titleText.data(), static_cast<UINT32>(titleText.size()), m_fontTitle.Get(), titleRect, m_brushText.Get());
 
     // Esc Hint
     D2D1_RECT_F escRect = D2D1::RectF(hudX + hudW - 85.0f * m_uiScale, hudY + padding + 2.0f, hudX + hudW - padding, hudY + headerH);
@@ -1006,10 +1012,11 @@ void AiActionOverlay::Render(ID2D1DeviceContext* dc, float winW, float winH) {
     bool isEditFocused = (GetFocus() == m_hwndPromptEdit);
     dc->DrawRoundedRectangle(promptRounded, isEditFocused ? m_brushAccent.Get() : m_brushBorder.Get(), isEditFocused ? 1.5f * m_uiScale : 1.0f * m_uiScale);
 
-    // Search Icon (>_) on left
+    // Prompt input
     D2D1_RECT_F iconRect = D2D1::RectF(m_promptBoxRect.left + 6.0f * m_uiScale, m_promptBoxRect.top + 4.0f * m_uiScale,
-                                       m_promptBoxRect.left + 28.0f * m_uiScale, m_promptBoxRect.top + (m_isPromptExpanded ? 32.0f : promptBoxH));
-    dc->DrawText(L">_", 2, m_fontBadge.Get(), iconRect, isEditFocused ? m_brushAccent.Get() : m_brushTextDim.Get());
+                                       m_promptBoxRect.left + 28.0f * m_uiScale, m_promptBoxRect.top + (m_isPromptExpanded ? 32.0f * m_uiScale : promptBoxH));
+    GeekIconRenderer::DrawCentered(dc, Icons::Terminal, iconRect, 16.0f * m_uiScale,
+        isEditFocused ? m_brushAccent.Get() : m_brushTextDim.Get());
 
     // Expand / Collapse Button on right
     float expandBtnW = 26.0f * m_uiScale;
@@ -1023,8 +1030,8 @@ void AiActionOverlay::Render(ID2D1DeviceContext* dc, float winW, float winH) {
         dc->FillRoundedRectangle(expandRound, m_brushCardHover.Get());
         dc->DrawRoundedRectangle(expandRound, m_brushAccent.Get(), 1.0f * m_uiScale);
     }
-    const wchar_t* expandIcon = m_isPromptExpanded ? L"⤡" : L"⤢";
-    dc->DrawText(expandIcon, 1, m_fontIcon.Get(), m_expandBtnRect, m_hoverExpandBtn ? m_brushAccent.Get() : m_brushTextDim.Get());
+    GeekIconRenderer::DrawCentered(dc, m_isPromptExpanded ? Icons::Collapse : Icons::Expand,
+        m_expandBtnRect, 16.0f * m_uiScale, m_hoverExpandBtn ? m_brushAccent.Get() : m_brushTextDim.Get());
 
     // Placeholder text if empty and not focused
     if (m_currentPromptText.empty() && !isEditFocused) {
@@ -1067,8 +1074,9 @@ void AiActionOverlay::Render(ID2D1DeviceContext* dc, float winW, float winH) {
     // Inpaint Card Title & Subtitle
     float inpaintTextX = badgeX + badgeW + 10.0f * m_uiScale;
     D2D1_RECT_F inpaintTitleR = D2D1::RectF(inpaintTextX, m_inpaintCardRect.top + 5.0f * m_uiScale, m_inpaintCardRect.right - 85.0f * m_uiScale, m_inpaintCardRect.top + 25.0f * m_uiScale);
-    std::wstring inpaintTitle = L"✨ " + std::wstring(AppStrings::g.AiAction_InpaintTitle ? AppStrings::g.AiAction_InpaintTitle : L"选区局部重绘 (AI Inpaint)");
-    dc->DrawText(inpaintTitle.c_str(), static_cast<UINT32>(inpaintTitle.size()), m_fontItem.Get(), inpaintTitleR, m_brushText.Get());
+    leadingIcon(inpaintTitleR, Icons::AiAction, m_fontItem.Get(), m_brushText.Get());
+    const std::wstring_view inpaintTitle(AppStrings::g.AiAction_InpaintTitle ? AppStrings::g.AiAction_InpaintTitle : L"选区局部重绘 (AI Inpaint)");
+    dc->DrawText(inpaintTitle.data(), static_cast<UINT32>(inpaintTitle.size()), m_fontItem.Get(), inpaintTitleR, m_brushText.Get());
 
     D2D1_RECT_F inpaintSubR = D2D1::RectF(inpaintTextX, m_inpaintCardRect.top + 25.0f * m_uiScale, m_inpaintCardRect.right - 85.0f * m_uiScale, m_inpaintCardRect.bottom - 4.0f * m_uiScale);
     const wchar_t* inpaintSub = AppStrings::g.AiAction_InpaintDesc ? AppStrings::g.AiAction_InpaintDesc : L"框选局部画面无痕消除或替换";
@@ -1100,7 +1108,8 @@ void AiActionOverlay::Render(ID2D1DeviceContext* dc, float winW, float winH) {
         }
 
         D2D1_RECT_F textR = D2D1::RectF(m_adhocCardRect.left + 12.0f * m_uiScale, m_adhocCardRect.top + 4.0f * m_uiScale, m_adhocCardRect.right - 95.0f * m_uiScale, m_adhocCardRect.bottom - 4.0f * m_uiScale);
-        const wchar_t* adhocPrefix = AppStrings::g.AiAction_AdhocPrefix ? AppStrings::g.AiAction_AdhocPrefix : L"✨ 发送临时指令: \"";
+        leadingIcon(textR, Icons::AiAction, m_fontItem.Get(), m_brushText.Get());
+        const wchar_t* adhocPrefix = AppStrings::g.AiAction_AdhocPrefix ? AppStrings::g.AiAction_AdhocPrefix : L"发送临时指令: \"";
         std::wstring hintMsg = std::wstring(adhocPrefix) + m_currentPromptText + L"\"";
         if (hintMsg.size() > 32) {
             hintMsg = hintMsg.substr(0, 29) + L"...\"";
@@ -1225,9 +1234,10 @@ void AiActionOverlay::Render(ID2D1DeviceContext* dc, float winW, float winH) {
     const wchar_t* modelLabel = AppStrings::g.AiAction_CurrentModel ? AppStrings::g.AiAction_CurrentModel : L"当前模型";
     const wchar_t* quickHint = AppStrings::g.AiAction_FooterQuickKeys ? AppStrings::g.AiAction_FooterQuickKeys : L"按 1~9 / 0 快速执行";
     wchar_t statusBuf[256] = { 0 };
-    swprintf_s(statusBuf, L"⚡ %s: %s  |  %s", modelLabel, profileName.c_str(), quickHint);
+    swprintf_s(statusBuf, L"%s: %s  |  %s", modelLabel, profileName.c_str(), quickHint);
 
     D2D1_RECT_F footerRect = D2D1::RectF(hudX + padding + 4.0f, curY, hudX + hudW - padding - 4.0f, curY + footerH);
+    leadingIcon(footerRect, Icons::Lightning, m_fontDetail.Get(), m_brushTextDim.Get());
     dc->DrawText(statusBuf, static_cast<UINT32>(wcslen(statusBuf)), m_fontDetail.Get(), footerRect, m_brushTextDim.Get());
 }
 

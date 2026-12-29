@@ -412,6 +412,11 @@ HRESULT CompositionEngine::UpdateVirtualTiles(QuickView::TileManager* tileManage
 // ============================================================================
 HRESULT CompositionEngine::Initialize(HWND hwnd, ID3D11Device* d3dDevice, ID2D1Device* d2dDevice) {
     if (!hwnd || !d3dDevice || !d2dDevice) return E_INVALIDARG;
+    m_mirror = {};
+    m_mirrorVisual.Reset();
+    m_mirrorSurface.Reset();
+    m_mirrorSize = {};
+    m_mirrorVisible = false;
     
     m_hwnd = hwnd;
     m_d2dDevice = d2dDevice;
@@ -835,7 +840,7 @@ HRESULT CompositionEngine::EndPendingUpdate() {
     return S_OK;
 }
 
-HRESULT CompositionEngine::SwapLayers() {
+HRESULT CompositionEngine::SwapLayers(ID2D1Bitmap* source, D2D1_RECT_F crop, uint64_t animationId) {
     int pendingIndex = (m_activeLayerIndex + 1) % 2;
     // Image A is ALWAYS Top. Image B is ALWAYS Bottom.
     bool pendingIsTop = (pendingIndex == 0); // ImageA is index 0
@@ -857,10 +862,76 @@ HRESULT CompositionEngine::SwapLayers() {
     
     // Swap active index
     m_activeLayerIndex = pendingIndex;
+    m_mirror.SetSource(source, crop, animationId);
+    if (!source) UpdateMirrorBackdrop(false);
     return S_OK;
 }
 
+HRESULT CompositionEngine::DrawMirrorBackdrop() {
+    constexpr UINT extent = QuickView::MirrorBackdrop::Extent;
+    if (!m_mirrorVisual) {
+        ComPtr<IDCompositionSurface> surface;
+        HRESULT hr = m_device->CreateSurface(extent, extent, DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
+        if (FAILED(hr)) return hr;
+        ComPtr<IDCompositionVisual2> visual;
+        hr = m_device->CreateVisual(&visual);
+        if (FAILED(hr)) return hr;
+        // Share one surface between the four margins, with no draw under the image.
+        for (const auto& clip : QuickView::MirrorBackdrop::Margins) {
+            ComPtr<IDCompositionVisual2> margin;
+            hr = m_device->CreateVisual(&margin);
+            if (FAILED(hr)) return hr;
+            margin->SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR);
+            margin->SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD);
+            hr = margin->SetClip(clip);
+            if (FAILED(hr)) return hr;
+            hr = margin->SetContent(surface.Get());
+            if (FAILED(hr)) return hr;
+            hr = visual->AddVisual(margin.Get(), FALSE, nullptr);
+            if (FAILED(hr)) return hr;
+        }
+        m_mirrorSurface = std::move(surface);
+        m_mirrorVisual = std::move(visual);
+    }
+    auto* context = BeginDrawHelper(m_mirrorSurface.Get(), DXGI_FORMAT_B8G8R8A8_UNORM);
+    if (!context) return E_FAIL;
+    const HRESULT hr = m_mirror.Draw(context);
+    const HRESULT draw = context->EndDraw();
+    context->SetTarget(nullptr);
+    const HRESULT surface = m_mirrorSurface->EndDraw();
+    if (FAILED(hr)) return hr;
+    return FAILED(draw) ? draw : surface;
+}
+
+void CompositionEngine::UpdateMirrorBackdrop(bool enabled) {
+    const auto& layer = m_activeLayerIndex == 0 ? m_imageA : m_imageB;
+    bool show = enabled && m_mirror.HasSource() && layer.width && layer.height;
+    if (show && m_mirror.NeedsDraw() && FAILED(DrawMirrorBackdrop())) {
+        // Never show the previous image or retry a failed effect on every zoom tick.
+        m_mirror.SetSource(nullptr, {}, 0);
+        show = false;
+    }
+    if (show && (m_mirrorSize.width != layer.width || m_mirrorSize.height != layer.height)) {
+        constexpr float tile = QuickView::MirrorBackdrop::Tile;
+        // The image container supplies all view transforms. Only a backing
+        // surface resize (e.g. replacing a preview) changes this local matrix.
+        m_mirrorVisual->SetTransform(
+            D2D1::Matrix3x2F::Translation(-1.5f * tile, -1.5f * tile) *
+            D2D1::Matrix3x2F::Scale(layer.width / tile, layer.height / tile));
+        m_mirrorSize = D2D1::SizeU(layer.width, layer.height);
+    }
+    if (show != m_mirrorVisible) {
+        const HRESULT hr = show
+            ? m_imageContainer->AddVisual(m_mirrorVisual.Get(), FALSE, m_imageB.visual.Get())
+            : m_imageContainer->RemoveVisual(m_mirrorVisual.Get());
+        if (SUCCEEDED(hr)) m_mirrorVisible = show;
+    }
+}
+
 HRESULT CompositionEngine::HideActiveImage() {
+    m_mirror.SetSource(nullptr, {}, 0);
+    UpdateMirrorBackdrop(false);
     ComPtr<IDCompositionVisual3> topVisual, bottomVisual;
     if (SUCCEEDED(m_imageA.visual.As(&topVisual))) {
         topVisual->SetOpacity(0.0f);
@@ -1634,6 +1705,8 @@ HRESULT CompositionEngine::SetWebViewMode(bool enabled) {
 
     if (enabled) {
         // Hide bitmap/SVG ping-pong layers and gamut overlay; WebView owns the pixels.
+        m_mirror.SetSource(nullptr, {}, 0);
+        UpdateMirrorBackdrop(false);
         SetVisualOpacitySafe(m_imageA.visual.Get(), 0.0f);
         SetVisualOpacitySafe(m_imageB.visual.Get(), 0.0f);
         SetVisualOpacitySafe(m_imageOverlayVisual.Get(), 0.0f);

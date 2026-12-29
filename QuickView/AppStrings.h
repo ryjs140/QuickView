@@ -901,6 +901,8 @@ namespace AppStrings {
     inline Strings g{};
 
     // Hotkey Action Name resolver
+    const wchar_t* GetMirrorBlurLabel() noexcept;
+    const wchar_t* GetMirrorBlurTip() noexcept;
     std::wstring GetHotkeyActionName(::HotkeyAction action);
 
     // Mouse Gesture Name & Dialog resolver

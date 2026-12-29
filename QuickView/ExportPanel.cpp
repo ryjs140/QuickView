@@ -9,6 +9,7 @@
 #include "EditState.h"
 #include "HeavyLanePool.h"
 #include "GeekWidgets.h"
+#include "GeekIconRenderer.h"
 #include "ThemePalette.h"
 #include "ImageLoader.h"
 #include "RenderEngine.h"
@@ -1473,7 +1474,7 @@ void ExportPanel::Render(ID2D1DeviceContext* dc, float width, float height, IDWr
     widgetPal.onAccentText = tp.onAccentText;
 
     // 5. Width & Height Capsules + Reset Buttons ([↺] [W] [🔒] [H] [↺])
-    QuickView::UI::GeekWidgets::DrawResetButton(dc, layout.widthResetRect, m_hoverState == HoverState::WidthResetBtn, textFormat, s, widgetPal);
+    QuickView::UI::GeekWidgets::DrawResetButton(dc, layout.widthResetRect, m_hoverState == HoverState::WidthResetBtn, s, widgetPal);
 
     DrawCapsule(dc, layout.widthRect, L"W", 
         (m_focusedState == HoverState::WidthCapsule) ? m_inputBuf : std::to_wstring(m_targetWidth), 
@@ -1495,7 +1496,7 @@ void ExportPanel::Render(ID2D1DeviceContext* dc, float width, float height, IDWr
         (m_focusedState == HoverState::HeightCapsule) ? m_inputBuf : std::to_wstring(m_targetHeight), 
         HoverState::HeightCapsule, textFormat);
 
-    QuickView::UI::GeekWidgets::DrawResetButton(dc, layout.heightResetRect, m_hoverState == HoverState::HeightResetBtn, textFormat, s, widgetPal);
+    QuickView::UI::GeekWidgets::DrawResetButton(dc, layout.heightResetRect, m_hoverState == HoverState::HeightResetBtn, s, widgetPal);
 
     // 6. Format Selection Dropdown
     DrawFormatDropdown(dc, layout.formatDropdownRect, layout, textFormat);
@@ -1647,14 +1648,14 @@ void DrawDropdownPopupInternal(
 
         if (textFormat) {
             D2D1_RECT_F textRect = { itemRect.left + 8.0f * s, itemRect.top, itemRect.right - 4.0f * s, itemRect.bottom };
-            wchar_t itemBuf[128];
-            if (i == selectedIndex) {
-                swprintf_s(itemBuf, L"✓ %s", itemNames[i].c_str());
-            } else {
-                swprintf_s(itemBuf, L"%s", itemNames[i].c_str());
-            }
             brush->SetColor(isLight ? D2D1::ColorF(0.15f, 0.15f, 0.18f, 1.0f) : D2D1::ColorF(0.88f, 0.88f, 0.92f, 1.0f));
-            dc->DrawText(itemBuf, static_cast<UINT32>(wcslen(itemBuf)), textFormat, textRect, brush.Get());
+            if (i == selectedIndex) {
+                const auto mark = D2D1::RectF(textRect.left, itemRect.top, textRect.left + 14.0f * s, itemRect.bottom);
+                QuickView::UI::GeekIconRenderer::DrawCentered(dc, Icons::Check, mark, 14.0f * s, brush.Get());
+                textRect.left += 17.0f * s;
+            }
+            const auto& label = itemNames[i];
+            dc->DrawText(label.data(), static_cast<UINT32>(label.size()), textFormat, textRect, brush.Get());
         }
     }
 }

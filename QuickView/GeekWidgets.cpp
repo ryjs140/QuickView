@@ -77,22 +77,34 @@ std::vector<float> CalculateSegmentWidths(
 
 void DrawChevronLeft(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, ID2D1Brush* brush, float uiScale) {
     const float s = uiScale > 0.0f ? uiScale : 1.0f;
-    const float cx = (rect.left + rect.right) * 0.5f;
-    const float cy = (rect.top + rect.bottom) * 0.5f;
-    const float w2 = 2.0f * s;
-    const float h2 = 4.0f * s;
-    dc->DrawLine(D2D1::Point2F(cx + w2, cy - h2), D2D1::Point2F(cx - w2, cy), brush, 1.4f * s);
-    dc->DrawLine(D2D1::Point2F(cx - w2, cy), D2D1::Point2F(cx + w2, cy + h2), brush, 1.4f * s);
+    GeekIconRenderer::DrawCentered(dc, Icons::ChevronLeft, rect, 12.0f * s, brush);
 }
 
 void DrawChevronRight(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, ID2D1Brush* brush, float uiScale) {
     const float s = uiScale > 0.0f ? uiScale : 1.0f;
-    const float cx = (rect.left + rect.right) * 0.5f;
-    const float cy = (rect.top + rect.bottom) * 0.5f;
-    const float w2 = 2.0f * s;
-    const float h2 = 4.0f * s;
-    dc->DrawLine(D2D1::Point2F(cx - w2, cy - h2), D2D1::Point2F(cx + w2, cy), brush, 1.4f * s);
-    dc->DrawLine(D2D1::Point2F(cx + w2, cy), D2D1::Point2F(cx - w2, cy + h2), brush, 1.4f * s);
+    GeekIconRenderer::DrawCentered(dc, Icons::Chevron, rect, 12.0f * s, brush);
+}
+
+void DrawCenteredLabel(ID2D1DeviceContext* dc, IDWriteFactory* factory, IDWriteTextFormat* format,
+                       float uiScale, const D2D1_RECT_F& rect, Icons::IconGlyph icon,
+                       std::wstring_view text, ID2D1Brush* brush) {
+    if (!dc || !factory || !format || !brush) return;
+    const float slot = icon ? 19.0f * uiScale : 0.0f;
+    const float width = rect.right - rect.left - slot;
+    if (width <= 0 || rect.bottom <= rect.top) return;
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(factory->CreateTextLayout(text.data(), static_cast<UINT32>(text.size()), format,
+            width, rect.bottom - rect.top, &layout))) return;
+    layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    if (icon) {
+        DWRITE_TEXT_METRICS metrics{};
+        layout->GetMetrics(&metrics);
+        const float x = rect.left + metrics.left;
+        GeekIconRenderer::DrawCentered(dc, icon, D2D1::RectF(x, rect.top, x + slot, rect.bottom),
+            16.0f * uiScale, brush);
+    }
+    dc->DrawTextLayout(D2D1::Point2F(rect.left + slot, rect.top), layout.Get(), brush);
 }
 
 void DrawPillButton(
@@ -104,7 +116,8 @@ void DrawPillButton(
     IDWriteTextFormat* textFormat,
     float uiScale,
     const WidgetPalette& palette,
-    const GeekIcons::VectorIcon* icon) {
+    const GeekIcons::VectorIcon* icon,
+    float iconRotation) {
     if (!dc) return;
     const float s = uiScale > 0.0f ? uiScale : 1.0f;
     const float h = rect.bottom - rect.top;
@@ -165,15 +178,18 @@ void DrawPillButton(
         dc->DrawRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brush.Get(), 1.0f * s);
     }
 
-    // 3. Text and Icon
-    if (textFormat) {
+    // 3. Icons share the same palette in icon-only and labelled controls.
+    if (icon && text.empty()) {
+        brush->SetColor(textClr);
+        GeekIconRenderer::DrawCentered(dc, icon, rect, (std::min)(h * 0.65f, 18.0f * s), brush.Get(), iconRotation);
+    } else if (textFormat) {
         brush->SetColor(textClr);
         if (icon != nullptr) {
             const float iconPad = 12.0f * s;
             const float iconSize = (std::min)(h * 0.55f, 18.0f * s);
             D2D1_RECT_F iconRect = D2D1::RectF(rect.left + iconPad, (rect.top + rect.bottom - iconSize) * 0.5f,
                                                rect.left + iconPad + iconSize, (rect.top + rect.bottom + iconSize) * 0.5f);
-            QuickView::UI::GeekIconRenderer::DrawVectorIcon(dc, *icon, iconRect, brush.Get());
+            GeekIconRenderer::DrawVectorIcon(dc, *icon, iconRect, brush.Get(), iconRotation);
 
             D2D1_RECT_F textRect = D2D1::RectF(iconRect.right + 8.0f * s, rect.top, rect.right - iconPad, rect.bottom);
             textFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -442,16 +458,24 @@ bool EndMarqueePass() {
 
 void DrawMarqueeText(
     ID2D1DeviceContext* dc,
-    const D2D1_RECT_F& visibleRect,
+    const D2D1_RECT_F& bounds,
     std::wstring_view text,
     bool isHovered,
     bool isDisabled,
     IDWriteTextFormat* textFormat,
     ID2D1Brush* brush,
     float uiScale,
-    IDWriteFactory* dwriteFactory) {
+    IDWriteFactory* dwriteFactory,
+    Icons::IconGlyph icon) {
     if (!dc || !textFormat || !brush || text.empty()) return;
     const float s = uiScale > 0.0f ? uiScale : 1.0f;
+    auto visibleRect = bounds;
+    if (icon) {
+        const float side = 15.0f * s;
+        const auto slot = D2D1::RectF(bounds.left, bounds.top, bounds.left + side, bounds.bottom);
+        GeekIconRenderer::DrawCentered(dc, icon, slot, side, brush);
+        visibleRect.left += side + 4.0f * s;
+    }
     const float visibleW = visibleRect.right - visibleRect.left;
     const float visibleH = visibleRect.bottom - visibleRect.top;
     if (visibleW <= 0.0f || visibleH <= 0.0f) return;
@@ -516,7 +540,8 @@ void DrawPillComboBox(
     IDWriteTextFormat* textFormat,
     float uiScale,
     const WidgetPalette& palette,
-    IDWriteFactory* dwriteFactory) {
+    IDWriteFactory* dwriteFactory,
+    Icons::IconGlyph icon) {
     if (!dc) return;
     const float s = uiScale > 0.0f ? uiScale : 1.0f;
     const float h = rect.bottom - rect.top;
@@ -533,7 +558,7 @@ void DrawPillComboBox(
     if (textFormat) {
         D2D1_RECT_F textRect = D2D1::RectF(rect.left + 14.0f * s, rect.top, rect.right - 30.0f * s, rect.bottom);
         brush->SetColor(isDisabled ? palette.textDim : palette.text);
-        DrawMarqueeText(dc, textRect, text, isHovered, isDisabled, textFormat, brush.Get(), s, dwriteFactory);
+        DrawMarqueeText(dc, textRect, text, isHovered, isDisabled, textFormat, brush.Get(), s, dwriteFactory, icon);
     }
 
     D2D1_RECT_F arrowRect = D2D1::RectF(rect.right - 28.0f * s, rect.top, rect.right - 4.0f * s, rect.bottom);
@@ -550,7 +575,6 @@ void DrawResetButton(
     ID2D1DeviceContext* dc,
     const D2D1_RECT_F& rect,
     bool isHovered,
-    IDWriteTextFormat* textFormat,
     float uiScale,
     const WidgetPalette& palette) {
     if (!dc) return;
@@ -567,15 +591,8 @@ void DrawResetButton(
         dc->DrawRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brush.Get(), 1.0f * s);
     }
 
-    if (textFormat) {
-        textFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        textFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        D2D1_RECT_F emojiRect = rect;
-        emojiRect.top += 1.0f * s;
-        brush->SetColor(isHovered ? palette.text : palette.textDim);
-        dc->DrawText(L"↺", 1, textFormat, emojiRect, brush.Get());
-        textFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-    }
+    brush->SetColor(isHovered ? palette.text : palette.textDim);
+    GeekIconRenderer::DrawCentered(dc, Icons::RotateLeft, rect, 16.0f * s, brush.Get());
 }
 
 void DrawCircleCheckbox(
@@ -629,46 +646,8 @@ void DrawLockIcon(
     ID2D1Brush* brush,
     float uiScale) {
     if (!dc || !brush) return;
-    const float s = uiScale;
-    const float cx = (rect.left + rect.right) * 0.5f;
-    const float cy = (rect.top + rect.bottom) * 0.5f;
-
-    // Lock Body
-    const float bodyHalfW = 6.0f * s;
-    const float bodyTop = cy - 1.0f * s;
-    const float bodyBottom = cy + 7.0f * s;
-    D2D1_RECT_F bodyRect = D2D1::RectF(cx - bodyHalfW, bodyTop, cx + bodyHalfW, bodyBottom);
-    dc->FillRoundedRectangle(D2D1::RoundedRect(bodyRect, 2.0f * s, 2.0f * s), brush);
-
-    // Lock Keyhole dot
-    ComPtr<ID2D1SolidColorBrush> holeBrush;
-    if (SUCCEEDED(dc->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.35f), &holeBrush))) {
-        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy + 2.5f * s), 1.2f * s, 1.2f * s), holeBrush.Get());
-    }
-
-    // Lock Shackle
-    const float shackleHalfW = 3.5f * s;
-    const float strokeW = 1.6f * s;
-
-    if (isLocked) {
-        D2D1_POINT_2F leftBase = D2D1::Point2F(cx - shackleHalfW, bodyTop + 0.5f * s);
-        D2D1_POINT_2F leftTop = D2D1::Point2F(cx - shackleHalfW, cy - 5.5f * s);
-        D2D1_POINT_2F rightTop = D2D1::Point2F(cx + shackleHalfW, cy - 5.5f * s);
-        D2D1_POINT_2F rightBase = D2D1::Point2F(cx + shackleHalfW, bodyTop + 0.5f * s);
-
-        dc->DrawLine(leftBase, leftTop, brush, strokeW);
-        dc->DrawLine(leftTop, rightTop, brush, strokeW);
-        dc->DrawLine(rightTop, rightBase, brush, strokeW);
-    } else {
-        D2D1_POINT_2F leftBase = D2D1::Point2F(cx - shackleHalfW, bodyTop + 0.5f * s);
-        D2D1_POINT_2F leftTop = D2D1::Point2F(cx - shackleHalfW, cy - 7.5f * s);
-        D2D1_POINT_2F rightTop = D2D1::Point2F(cx + shackleHalfW, cy - 7.5f * s);
-        D2D1_POINT_2F rightOpen = D2D1::Point2F(cx + shackleHalfW, cy - 4.0f * s);
-
-        dc->DrawLine(leftBase, leftTop, brush, strokeW);
-        dc->DrawLine(leftTop, rightTop, brush, strokeW);
-        dc->DrawLine(rightTop, rightOpen, brush, strokeW);
-    }
+    const float s = uiScale > 0.0f ? uiScale : 1.0f;
+    GeekIconRenderer::DrawCentered(dc, isLocked ? Icons::Lock : Icons::Unlock, rect, 18.0f * s, brush);
 }
 
 void DrawPillStepper(
@@ -717,20 +696,11 @@ void DrawPillStepper(
     dc->DrawLine(D2D1::Point2F(rect.right - btnW, rect.top + H * 0.5f), D2D1::Point2F(rect.right, rect.top + H * 0.5f), brush.Get(), 1.0f * s);
     dc->PopAxisAlignedClip();
 
-    // 5. Pure Vector Up/Down Arrows
-    const float arrX = rect.right - btnW * 0.5f;
-    const float upY = rect.top + H * 0.25f;
-    const float downY = rect.top + H * 0.75f;
-    const float arrHalfW = 3.0f * s;
-    const float arrHalfH = 2.0f * s;
-
+    // 5. Stepper arrows
     brush->SetColor((hoverSubPart == 1) ? palette.white : palette.textDim);
-    dc->DrawLine(D2D1::Point2F(arrX - arrHalfW, upY + arrHalfH), D2D1::Point2F(arrX, upY - arrHalfH), brush.Get(), 1.3f * s);
-    dc->DrawLine(D2D1::Point2F(arrX, upY - arrHalfH), D2D1::Point2F(arrX + arrHalfW, upY + arrHalfH), brush.Get(), 1.3f * s);
-
+    GeekIconRenderer::DrawCentered(dc, Icons::ComboUp, incRect, 11.0f * s, brush.Get());
     brush->SetColor((hoverSubPart == 2) ? palette.white : palette.textDim);
-    dc->DrawLine(D2D1::Point2F(arrX - arrHalfW, downY - arrHalfH), D2D1::Point2F(arrX, downY + arrHalfH), brush.Get(), 1.3f * s);
-    dc->DrawLine(D2D1::Point2F(arrX, downY + arrHalfH), D2D1::Point2F(arrX + arrHalfW, downY - arrHalfH), brush.Get(), 1.3f * s);
+    GeekIconRenderer::DrawCentered(dc, Icons::ComboDown, decRect, 11.0f * s, brush.Get());
 
     // 6. Label and Value Text (Zero heap allocation)
     if (textFormat) {

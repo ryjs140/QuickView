@@ -1291,8 +1291,19 @@ struct AppConfig {
     float GlassCustomTintG = 0.5f;
     float GlassCustomTintB = 0.5f;
 
-    int CanvasColor = 2;                // 0=Black, 1=White, 2=Grid, 3=Custom, 4=Effects
-    int CanvasEffectStyle = 0;          // 0=Mica, 1=Mica Alt, 2=Acrylic
+    static constexpr int MirrorBlur = 3;
+    int CanvasColor = 4;                // 0=Black, 1=White, 2=Grid, 3=Custom, 4=Effects
+    int CanvasEffectStyle = MirrorBlur; // 0=Mica, 1=Mica Alt, 2=Acrylic, 3=Mirror blur
+    bool IsMirrorCanvas() const { return CanvasColor == 4 && CanvasEffectStyle == MirrorBlur; }
+
+    void LoadCanvasStyle(int color, int effect) {
+        // Legacy INIs used 5/6 for Mica Alt/Acrylic, and 4 alone for Mica.
+        CanvasColor = (color >= 0 && color <= 3) ? color : 4;
+        if (color == 5 || color == 6) CanvasEffectStyle = color - 4;
+        else if (effect >= 0 && effect <= MirrorBlur) CanvasEffectStyle = effect;
+        else CanvasEffectStyle = (color == 4) ? 0 : MirrorBlur;
+    }
+
     float CanvasCustomR = 0.2f;         // Custom color RGB (0.0-1.0)
     float CanvasCustomG = 0.2f;
     float CanvasCustomB = 0.2f;

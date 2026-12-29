@@ -7,6 +7,7 @@
 #include "QuickView.h" // For VisualState
 #include "DisplayColorInfo.h"
 #include "Motion.h"
+#include "MirrorBackdrop.h"
 #include <algorithm>
 #include "TileTypes.h" // Resolve QuickView namespace
 
@@ -22,6 +23,7 @@ using Microsoft::WRL::ComPtr;
 // Visual Tree (Z-Order from back to front):
 //   Root Visual
 //     ├── ImageContainer (Scale/Translate Transforms)
+//     │     ├── Mirror backdrop (optional, behind both image layers)
 //     │     ├── TileVisual (Bottom - Titan Tiled Layer)
 //     │     ├── ImageVisual B (Pong - Hidden/Pending)
 //     │     └── ImageVisual A (Ping - Visible/Active)
@@ -52,7 +54,8 @@ public:
     HRESULT EndPendingUpdate();
     
     // SwapLayers: Instantly swap Active and Pending layers (0ms GPU layer swap, zero crossfade latency).
-    HRESULT SwapLayers();
+    HRESULT SwapLayers(ID2D1Bitmap* source = nullptr, D2D1_RECT_F crop = {}, uint64_t animationId = 0);
+    void UpdateMirrorBackdrop(bool enabled);
     
     // HideActiveImage: Instantly set all image layer opacities to 0.0f and commit, used during transitions.
     HRESULT HideActiveImage();
@@ -241,6 +244,12 @@ private:
     // Image Layers (Ping-Pong)
     ImageLayer m_imageA;
     ImageLayer m_imageB;
+    QuickView::MirrorBackdrop m_mirror;
+    ComPtr<IDCompositionVisual2> m_mirrorVisual;
+    ComPtr<IDCompositionSurface> m_mirrorSurface;
+    D2D1_SIZE_U m_mirrorSize{};
+    bool m_mirrorVisible = false;
+    HRESULT DrawMirrorBackdrop();
     // [Refactor] TileLayer removed. Titan mode uses m_imageA/B internal structure.
     int m_activeLayerIndex = 0; // 0 = A is active, 1 = B is active
     

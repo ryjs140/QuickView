@@ -6,6 +6,7 @@
 #include "OSDState.h"
 #include "AppStrings.h"
 #include "GeekWidgets.h"
+#include "GeekIconRenderer.h"
 #include "ThemePalette.h"
 #include <dwrite.h>
 #include <dwmapi.h>
@@ -225,7 +226,8 @@ void PrintPreviewUI::Hide() {
     if (m_hwnd) InvalidateRect(m_hwnd, NULL, FALSE);
 }
 
-void PrintPreviewUI::DrawButton(ID2D1DeviceContext* ctx, const D2D1_RECT_F& rect, const wchar_t* text, bool isHovered, bool isSelected) {
+void PrintPreviewUI::DrawButton(ID2D1DeviceContext* ctx, const D2D1_RECT_F& rect, const wchar_t* text, bool isHovered,
+                                bool isSelected, Icons::IconGlyph icon) {
     bool isLight = IsLightTheme();
 
     using namespace QuickView::UI;
@@ -249,7 +251,7 @@ void PrintPreviewUI::DrawButton(ID2D1DeviceContext* ctx, const D2D1_RECT_F& rect
         pDW->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0f, AppStrings::g.CurrentLocale, &fmt);
     }
 
-    GeekWidgets::DrawPillButton(ctx, rect, text, style, state, fmt.Get(), 1.0f, pal);
+    GeekWidgets::DrawPillButton(ctx, rect, text, style, state, fmt.Get(), 1.0f, pal, icon);
 }
 
 void PrintPreviewUI::RenderAlignmentGrid(
@@ -266,7 +268,8 @@ void PrintPreviewUI::RenderAlignmentGrid(
         ctx->DrawText(strs.alignment, static_cast<UINT32>(wcslen(strs.alignment)), fmtHeader, D2D1::RectF(cx, cy, cx + panelWidth, cy + 20), panelTextBrush);
     }
     cy += 22;
-    const wchar_t* alignArrows[9] = { L"↖", L"↑", L"↗", L"←", L"•", L"→", L"↙", L"↓", L"↘" };
+    // Clockwise degrees from the right-pointing source arrow.
+    constexpr float rotations[9] = { -135, -90, -45, 180, 0, 0, 135, 90, 45 };
     PrintAlignment aligns[9] = {
         PrintAlignment::TopLeft, PrintAlignment::TopCenter, PrintAlignment::TopRight,
         PrintAlignment::CenterLeft, PrintAlignment::Center, PrintAlignment::CenterRight,
@@ -292,7 +295,8 @@ void PrintPreviewUI::RenderAlignmentGrid(
         QuickView::UI::ButtonState btnState = QuickView::UI::ButtonState::Normal;
         QuickView::UI::ButtonStyle style = isSelected ? QuickView::UI::ButtonStyle::Primary : QuickView::UI::ButtonStyle::Secondary;
         
-        QuickView::UI::GeekWidgets::DrawPillButton(ctx, m_ui.alignGrid[i], alignArrows[i], style, btnState, fmtBtn, 1.0f, pal);
+        QuickView::UI::GeekWidgets::DrawPillButton(ctx, m_ui.alignGrid[i], {}, style, btnState, fmtBtn, 1.0f, pal,
+            i == 4 ? Icons::Dot : Icons::ArrowRight, rotations[i]);
     }
     cy += 3 * (cellSize + gap) + 12.0f;
 }
@@ -617,11 +621,6 @@ void PrintPreviewUI::Render(ID2D1DeviceContext* ctx, float winW, float winH) {
         fmtPage->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         fmtPage->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         
-        ComPtr<IDWriteTextFormat> fmtCheck;
-        pDW->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 20.0f, AppStrings::g.CurrentLocale, &fmtCheck);
-        fmtCheck->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        fmtCheck->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        
         ComPtr<ID2D1SolidColorBrush> pageTextBrush;
         ctx->CreateSolidColorBrush(D2D1::ColorF(0.1f, 0.1f, 0.1f, 1.0f), &pageTextBrush);
         ComPtr<ID2D1SolidColorBrush> outlineBrush;
@@ -650,7 +649,7 @@ void PrintPreviewUI::Render(ID2D1DeviceContext* ctx, float winW, float winH) {
                 } else {
                     // Draw checkmark
                     D2D1_RECT_F checkRect = { cellRect.right - 28, cellRect.bottom - 28, cellRect.right - 4, cellRect.bottom - 4 };
-                    ctx->DrawText(L"☑", 1, fmtCheck.Get(), checkRect, checkBrush.Get());
+                    QuickView::UI::GeekIconRenderer::DrawCentered(ctx, Icons::CheckSquare, checkRect, 20.0f, checkBrush.Get());
                 }
 
                 wchar_t buf[16];
@@ -716,7 +715,7 @@ void PrintPreviewUI::Render(ID2D1DeviceContext* ctx, float winW, float winH) {
     m_ui.rectCombo = D2D1::RectF(cx, cy, cx + panelWidth - 40, cy + 28);
     m_ui.btnProperties = D2D1::RectF(cx + panelWidth - 35, cy, cx + panelWidth, cy + 28);
     DrawButton(ctx, m_ui.rectCombo, m_settings.printerName.empty() ? L"No Printer" : m_settings.printerName.c_str(), false);
-    DrawButton(ctx, m_ui.btnProperties, L"⚙", false);
+    DrawButton(ctx, m_ui.btnProperties, L"", false, false, Icons::Settings);
     cy += 35;
 
     // 2. Copies Capsule and Rotate Button on same row

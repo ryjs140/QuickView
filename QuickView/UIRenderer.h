@@ -42,7 +42,8 @@ enum class TruncateMode {
 };
 
 struct InfoRow {
-    const wchar_t* icon = nullptr; // Emoji icon (e.g., L"📄")
+    const GeekIcons::VectorIcon* icon = nullptr;
+    const GeekIcons::VectorIcon* trailingIcon = nullptr;
     const wchar_t* label = nullptr; // Label (e.g., L"File")
     std::wstring valueMain{};      // Main value (e.g., "f/1.6")
     std::wstring valueSub{};       // Secondary value in gray (e.g., "(1,138,997 B)")
@@ -163,7 +164,8 @@ public:
     D2D1_RECT_F GetPanelCloseRect() const { return m_panelCloseRect; }
     
     // ===== UI State Updates =====
-    void SetOSD(const std::wstring& text, float opacity, D2D1_COLOR_F color = D2D1::ColorF(D2D1::ColorF::White), OSDPosition pos = OSDPosition::Bottom, float progress = -1.0f);
+    void SetOSD(const std::wstring& text, float opacity, D2D1_COLOR_F color = D2D1::ColorF(D2D1::ColorF::White), OSDPosition pos = OSDPosition::Bottom,
+                float progress = -1.0f, OSDMark mark = OSDMark::None);
     void SetCompareOSD(const std::wstring& left, const std::wstring& right, float opacity, D2D1_COLOR_F color = D2D1::ColorF(D2D1::ColorF::White));
     void SetDebugHUDVisible(bool visible) { if (m_showDebugHUD != visible) { m_showDebugHUD = visible; MarkDynamicDirty(); } }
     void SetTileGridVisible(bool visible) { m_showTileGrid = visible; MarkDynamicDirty(); }
@@ -345,13 +347,15 @@ private:
     D2D1_RECT_F m_lastInfoPanelRect = {};   // Cached bounds of the Info Panel
     
     // Grid Layout Constants
-    static constexpr float GRID_ICON_WIDTH = 16.0f;
+    static constexpr float GRID_ICON_SIZE = 16.0f;
+    static constexpr float GRID_ICON_WIDTH = GRID_ICON_SIZE + 4.0f; // include the gap before the label
     static constexpr float GRID_LABEL_WIDTH = 60.0f;
     static constexpr float GRID_ROW_HEIGHT = 20.0f;
     static constexpr float GRID_PADDING = 6.0f;
     
     // OSD state
     std::wstring m_osdText;
+    OSDMark m_osdMark = OSDMark::None;
     std::wstring m_osdTextLeft;  // For compare mode
     std::wstring m_osdTextRight; // For compare mode
     bool m_isCompareOSD = false;

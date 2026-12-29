@@ -215,7 +215,7 @@ void HelpOverlay::Render(ID2D1RenderTarget* pRT, float winW, float winH) {
     const float ccx = (m_closeRect.left + m_closeRect.right) * 0.5f;
     const float ccy = (m_closeRect.top + m_closeRect.bottom) * 0.5f;
     D2D1_RECT_F closeIconRect = D2D1::RectF(ccx - cside * 0.5f, ccy - cside * 0.5f, ccx + cside * 0.5f, ccy + cside * 0.5f);
-    QuickView::UI::GeekIconRenderer::DrawVectorIcon(pRT, *Icons::HelpClose, closeIconRect, m_brushText.Get());
+    QuickView::UI::GeekIconRenderer::DrawVectorIcon(pRT, *Icons::Close, closeIconRect, m_brushText.Get());
     
     // Reset Header fmt (if we used it, but we used fmtIcon)
     m_fmtHeader->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);

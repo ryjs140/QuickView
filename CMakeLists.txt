@@ -108,6 +108,7 @@ set(QUICKVIEW_SOURCES
     QuickView/PreviewExtractor.cpp
     QuickView/ImageEngine.cpp
     QuickView/CompositionEngine.cpp
+    QuickView/MirrorBackdrop.cpp
     QuickView/GeekWidgets.cpp
     QuickView/UIRenderer.cpp
     QuickView/HeavyLanePool.cpp
@@ -508,8 +509,11 @@ add_executable(QuickViewTests
     tests/SettingsSliderMathTests.cpp
     tests/UiFontTests.cpp
     tests/PhotoSeekTests.cpp
+    tests/MirrorBackdropTests.cpp
+    QuickView/MirrorBackdrop.cpp
     tests/SvgNeedsFallbackTests.cpp
     tests/MetafileCodecTests.cpp
+    tests/GeekIconTests.cpp
     tests/GeekWidgetsTests.cpp
     tests/PluginHostTests.cpp
     tests/RatingMetadataTests.cpp

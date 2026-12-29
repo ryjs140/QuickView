@@ -1305,7 +1305,7 @@ namespace {
             s_aiUi.profileHybridModelOptions[i].clear();
             s_aiUi.profileHybridModelOptionViews[i].clear();
 
-            std::wstring customOpt = AppStrings::g.Settings_AiModelCustom ? AppStrings::g.Settings_AiModelCustom : L"✎ Custom Model Identifier...";
+            std::wstring customOpt = AppStrings::g.Settings_AiModelCustom ? AppStrings::g.Settings_AiModelCustom : L"Custom Model Identifier...";
             if (!p.defaultModel.empty()) {
                 customOpt += L" [" + Utf8ToWide(p.defaultModel) + L"]";
             }
@@ -1314,8 +1314,8 @@ namespace {
             int hybridSel = 0; // Default to Option 0 (Custom / Current model)
             if (p.fetchedModels.empty()) {
                 std::wstring fetchOpt = IsProfileFetching(p.id) ? 
-                    (AppStrings::g.Settings_AiModelFetching ? AppStrings::g.Settings_AiModelFetching : L"⏳ Fetching available models...") : 
-                    (AppStrings::g.Settings_AiModelFetchAuto ? AppStrings::g.Settings_AiModelFetchAuto : L"↻ Fetch models from endpoint...");
+                    (AppStrings::g.Settings_AiModelFetching ? AppStrings::g.Settings_AiModelFetching : L"Fetching available models...") :
+                    (AppStrings::g.Settings_AiModelFetchAuto ? AppStrings::g.Settings_AiModelFetchAuto : L"Fetch models from endpoint...");
                 s_aiUi.profileHybridModelOptions[i].push_back(fetchOpt);
             } else {
                 for (size_t mi = 0; mi < p.fetchedModels.size(); ++mi) {
@@ -1450,12 +1450,13 @@ namespace {
         for (size_t i = 0; i < profiles.size(); ++i) {
             auto& p = profiles[i];
             bool isDefault = (p.id == mgr.GetDefaultProfileId());
-            std::wstring cardTitle = (isDefault ? L"★ " : L"") + 
+            std::wstring cardTitle =
                 ((!p.defaultModel.empty()) ? 
                 (p.displayName + L" - " + Utf8ToWide(p.defaultModel)) : 
                 (p.displayName.empty() ? (AppStrings::g.Settings_Header_AiProviders ? AppStrings::g.Settings_Header_AiProviders : L"AI Provider") : p.displayName));
 
             SettingsItem itemProfCard = { cardTitle, OptionType::AccordionCardHeader, nullptr };
+            itemProfCard.buttonIcon = isDefault ? Icons::Star : nullptr;
             itemProfCard.isActivated = s_aiUi.profileExpanded[i];
             itemProfCard.pIntVal = reinterpret_cast<int*>(i);
             itemProfCard.onChange = []([[maybe_unused]] SettingsOverlay* ov, [[maybe_unused]] SettingsItem* it) {
@@ -1583,6 +1584,8 @@ namespace {
                 itemHybridModel.type = OptionType::ComboBox;
                 itemHybridModel.pIntVal = &s_aiUi.profileHybridModelSelection[i];
                 itemHybridModel.options = s_aiUi.profileHybridModelOptionViews[i];
+                itemHybridModel.optionIcons = { Icons::Edit };
+                if (p.fetchedModels.empty()) itemHybridModel.optionIcons.push_back(Icons::Refresh);
                 itemHybridModel.onChange = []([[maybe_unused]] SettingsOverlay* ov, [[maybe_unused]] SettingsItem* it) {
                     if (!it || !it->pIntVal) return;
                     size_t pIdx = static_cast<size_t>(it->pIntVal - s_aiUi.profileHybridModelSelection.data());
@@ -1703,13 +1706,15 @@ namespace {
                 // Default Profile Marker & Switch Button
                 if (isDefault) {
                     SettingsItem itemDefStatus = { AppStrings::g.Settings_Label_AiDefaultProfile ? AppStrings::g.Settings_Label_AiDefaultProfile : L"Default Provider", OptionType::ActionButton };
-                    itemDefStatus.buttonText = AppStrings::g.Settings_Label_AiDefaultProfile ? AppStrings::g.Settings_Label_AiDefaultProfile : L"★ Default Provider";
+                    itemDefStatus.buttonIcon = Icons::Star;
+                    itemDefStatus.buttonText = AppStrings::g.Settings_Label_AiDefaultProfile ? AppStrings::g.Settings_Label_AiDefaultProfile : L"Default Provider";
                     itemDefStatus.isDisabled = true;
                     itemDefStatus.isActivated = true;
                     tabAi.items.push_back(std::move(itemDefStatus));
                 } else {
                     SettingsItem itemSetDef = { AppStrings::g.Settings_Label_AiDefaultProfile ? AppStrings::g.Settings_Label_AiDefaultProfile : L"Default Provider", OptionType::ActionButton };
-                    itemSetDef.buttonText = AppStrings::g.Settings_Button_AiSetDefault ? AppStrings::g.Settings_Button_AiSetDefault : L"★ Set as Default Provider";
+                    itemSetDef.buttonIcon = Icons::Star;
+                    itemSetDef.buttonText = AppStrings::g.Settings_Button_AiSetDefault ? AppStrings::g.Settings_Button_AiSetDefault : L"Set as Default Provider";
                     itemSetDef.pIntVal = reinterpret_cast<int*>(i);
                     itemSetDef.onChange = []([[maybe_unused]] SettingsOverlay* ov, [[maybe_unused]] SettingsItem* it) {
                         if (!it) return;
@@ -1825,7 +1830,7 @@ namespace {
                             s_aiUi.profileExpanded[pIdx] = false;
                         }
                         const wchar_t* succSaved = AppStrings::g.OSD_AiSaveProfileSuccess ? AppStrings::g.OSD_AiSaveProfileSuccess : L"Provider configuration saved";
-                        ::g_osd.Show(::g_mainHwnd, succSaved, false, false, D2D1::ColorF(D2D1::ColorF::LightGreen), OSDPosition::Bottom, 2500);
+                        ::g_osd.Show(::g_mainHwnd, succSaved, false, false, D2D1::ColorF(D2D1::ColorF::LightGreen), OSDPosition::Bottom, 2500, -1.0f, OSDMark::Success);
                     }
                     if (ov) ov->RequestRebuild();
                 };
@@ -2552,7 +2557,7 @@ void SettingsOverlay::DrawAccentPicker(ID2D1DeviceContext* rt, SettingsItem& ite
 
 void SettingsOverlay::BuildThemeTab(SettingsTab& tabTheme) {
     tabTheme.name = AppStrings::g.Settings_Tab_Theme;
-    tabTheme.icon = Icons::Personalize;
+    tabTheme.icon = Icons::Color;
 
     // Base Theme Modes
     SettingsItem itemThemeMode = {
@@ -2900,11 +2905,12 @@ void SettingsOverlay::BuildVisualsTab(SettingsTab& tabVisuals) {
     tabVisuals.items.push_back(std::move(itemColor));
     
     if (g_config.CanvasColor == 4) {
-        // Effects mode: Show sub-segment for selecting effect (Mica, Mica Alt, Acrylic)
-        SettingsItem itemCanvasEffectStyle = { AppStrings::g.Settings_Label_CanvasEffectStyle, OptionType::Segment, nullptr, nullptr, BindEnum(&g_config.CanvasEffectStyle), nullptr, 0, 0, {L"Mica", L"Mica Alt", L"Acrylic"} };
-        itemCanvasEffectStyle.tooltipText = AppStrings::g.Settings_Tooltip_BackdropEffectsTip;
+        SettingsItem itemCanvasEffectStyle = { AppStrings::g.Settings_Label_CanvasEffectStyle, OptionType::Segment, nullptr, nullptr, BindEnum(&g_config.CanvasEffectStyle), nullptr, 0, 0, {L"Mica", L"Mica Alt", L"Acrylic", AppStrings::GetMirrorBlurLabel()} };
+        itemCanvasEffectStyle.tooltipText = g_config.IsMirrorCanvas()
+            ? AppStrings::GetMirrorBlurTip() : AppStrings::g.Settings_Tooltip_BackdropEffectsTip;
         itemCanvasEffectStyle.onChange = []([[maybe_unused]] SettingsOverlay* overlay, [[maybe_unused]] SettingsItem* item) {
             ApplyWindowTheme(overlay->m_hwnd);
+            overlay->m_pendingRebuild = true;
         };
         tabVisuals.items.push_back(std::move(itemCanvasEffectStyle));
         // ShowGrid toggle for overlaying grid on backdrop effects
@@ -3987,13 +3993,14 @@ void SettingsOverlay::BuildImageTab(SettingsTab& tabImage) {
 
 void SettingsOverlay::BuildPluginsTab(SettingsTab& tabPlugins) {
     tabPlugins.name = AppStrings::g.Settings_Tab_Plugins;
-    tabPlugins.icon = Icons::FixExt;
+    tabPlugins.icon = Icons::Plugins;
 
     auto& pluginHost = QuickView::PluginHost::Instance();
 
     static std::atomic<float> s_srDownloadProgress{ -1.0f };
     static std::atomic<bool> s_srIsDownloading{ false };
     static std::wstring s_srDownloadText;
+    static Icons::IconGlyph s_srDownloadIcon = nullptr;
     static std::string s_srDownloadingModelId;
     static std::mutex s_srDlMutex;
 
@@ -4105,7 +4112,7 @@ void SettingsOverlay::BuildPluginsTab(SettingsTab& tabPlugins) {
                                 } else {
                                     it->isDownloading = false;
                                     it->progress = -1.0f;
-                                    it->statusText = ctx->isUpdate ? L"✗ Update Failed" : L"✗ Failed (Retry)";
+                                    it->statusText = ctx->isUpdate ? L"Update Failed" : L"Failed (Retry)";
                                 }
                             } else {
                                 it->progress = (progress >= 0.0f) ? progress : 0.5f;
@@ -4362,6 +4369,7 @@ void SettingsOverlay::BuildPluginsTab(SettingsTab& tabPlugins) {
                         {
                             std::lock_guard<std::mutex> lock(s_srDlMutex);
                             snapText = s_srDownloadText;
+                            if (s_srDownloadingModelId == curModelId) itemDl.buttonIcon = s_srDownloadIcon;
                             snapModelId = s_srDownloadingModelId;
                         }
                         if (s_srIsDownloading.load(std::memory_order_acquire) && snapModelId == curModelId) {
@@ -4387,6 +4395,7 @@ void SettingsOverlay::BuildPluginsTab(SettingsTab& tabPlugins) {
                                     s_srDownloadingModelId = curModelId;
                                     s_srDownloadProgress.store(0.0f, std::memory_order_release);
                                     s_srDownloadText = L"Connecting (0%)...";
+                                    s_srDownloadIcon = nullptr;
                                 }
 
                                 if (overlay) overlay->RequestRebuild();
@@ -4401,10 +4410,12 @@ void SettingsOverlay::BuildPluginsTab(SettingsTab& tabPlugins) {
                                                 s_srIsDownloading.store(false, std::memory_order_release);
                                                 if (success) {
                                                     s_srDownloadProgress.store(1.0f, std::memory_order_release);
-                                                    s_srDownloadText = L"✓ Download Complete";
+                                                    s_srDownloadText = L"Download Complete";
+                                                    s_srDownloadIcon = Icons::Check;
                                                 } else {
                                                     s_srDownloadProgress.store(-1.0f, std::memory_order_release);
-                                                    s_srDownloadText = L"✗ Download Failed (Retry)";
+                                                    s_srDownloadText = L"Download Failed (Retry)";
+                                                    s_srDownloadIcon = Icons::Close;
                                                 }
                                             } else {
                                                 const float p = (progress >= 0.0f) ? progress : 0.5f;
@@ -4747,6 +4758,7 @@ void SettingsOverlay::BuildPluginsTab(SettingsTab& tabPlugins) {
             // Common / Public Storage Settings (Always accessible outside accordion)
             AddSeparator(tabPlugins, L"");
             SettingsItem itemOpenFolder = { AppStrings::g.Settings_Label_SrStorageFolder, OptionType::ActionButton };
+            itemOpenFolder.buttonIcon = Icons::Open;
             itemOpenFolder.buttonText = AppStrings::g.Settings_Button_OpenModelFolder;
             itemOpenFolder.onChange = []([[maybe_unused]] SettingsOverlay* overlay, [[maybe_unused]] SettingsItem* item) {
                 QuickView::PluginHost::Instance().OpenModelsDirectory();
@@ -4769,6 +4781,7 @@ void SettingsOverlay::BuildPluginsTab(SettingsTab& tabPlugins) {
                     if (QuickView::PluginHost::Instance().UninstallSrPlugin()) {
                         s_srPluginEnabled = false;
                         s_srDownloadText.clear();
+                        s_srDownloadIcon = nullptr;
                         SaveConfig();
                         if (overlay) {
                             overlay->m_pluginsProbeValid = false;
@@ -4791,6 +4804,7 @@ void SettingsOverlay::BuildPluginsTab(SettingsTab& tabPlugins) {
             tabPlugins.items.push_back(std::move(itemEmptyHeader));
 
             SettingsItem itemQuickInstall = { AppStrings::g.Settings_Label_QuickEnableEngine, OptionType::ActionButton };
+            itemQuickInstall.buttonIcon = Icons::Lightning;
             itemQuickInstall.buttonText = AppStrings::g.Settings_Button_QuickEnableNcnn;
             itemQuickInstall.onChange = [](SettingsOverlay* overlay, [[maybe_unused]] SettingsItem* item) {
                 auto& host = QuickView::PluginHost::Instance();
@@ -4808,6 +4822,7 @@ void SettingsOverlay::BuildPluginsTab(SettingsTab& tabPlugins) {
 
             if (!isPackaged) {
                 SettingsItem itemGoMarket = { AppStrings::g.Settings_Label_OnlineExtensions, OptionType::ActionButton };
+                itemGoMarket.buttonIcon = Icons::Plugins;
                 itemGoMarket.buttonText = AppStrings::g.Settings_Button_BrowseMarketplace;
                 itemGoMarket.onChange = [](SettingsOverlay* overlay, [[maybe_unused]] SettingsItem* item) {
                     s_pluginViewMode = 1;
@@ -4839,6 +4854,7 @@ void SettingsOverlay::BuildPluginsTab(SettingsTab& tabPlugins) {
 
         // Refresh action button
         SettingsItem itemRefresh = { AppStrings::g.Settings_Label_MarketManifest, OptionType::ActionButton };
+        itemRefresh.buttonIcon = Icons::Refresh;
         itemRefresh.buttonText = isFetching ? AppStrings::g.Settings_Button_SyncingManifest : AppStrings::g.Settings_Button_RefreshManifest;
         itemRefresh.isDisabled = isFetching;
         itemRefresh.onChange = [](SettingsOverlay* overlay, SettingsItem* item) {
@@ -4903,6 +4919,7 @@ void SettingsOverlay::BuildPluginsTab(SettingsTab& tabPlugins) {
                     itemMarketAction.buttonText = AppStrings::g.Settings_Button_InstalledUpToDate;
                     itemMarketAction.isDisabled = true;
                     itemMarketAction.isSuccess = true;
+                    itemMarketAction.buttonIcon = Icons::Check;
                 } else {
                     if (isUpdate) {
                         wchar_t updBuf[128] = { 0 };
@@ -4912,13 +4929,16 @@ void SettingsOverlay::BuildPluginsTab(SettingsTab& tabPlugins) {
                         itemMarketAction.buttonText = AppStrings::g.Settings_Button_InstallPlugin;
                     }
 
+                    itemMarketAction.buttonIcon = Icons::Lightning;
                     const MarketDownloadEntry dlSnap = findMarketDl(rp.downloadUrl);
                     if (dlSnap.isDownloading) {
+                        itemMarketAction.buttonIcon = nullptr;
                         itemMarketAction.progress = dlSnap.progress;
                         itemMarketAction.buttonText = dlSnap.statusText;
                         itemMarketAction.isDisabled = true;
                     } else if (!dlSnap.statusText.empty()) {
                         itemMarketAction.buttonText = dlSnap.statusText;
+                        itemMarketAction.buttonIcon = Icons::Close;
                     }
                     itemMarketAction.onChange = startMarketDownload;
                 }
@@ -5722,10 +5742,10 @@ void SettingsOverlay::HandleUiEventMessage(WPARAM wParam, LPARAM lParam) {
                 wchar_t connBuf[128] = { 0 };
                 const wchar_t* connFmt = AppStrings::g.OSD_AiConnSuccessFormat ? AppStrings::g.OSD_AiConnSuccessFormat : L"Connected successfully! Latency: %dms (HTTP %d)";
                 swprintf_s(connBuf, connFmt, payload->latencyMs, payload->statusCode);
-                ::g_osd.Show(::g_mainHwnd, connBuf, false, false, D2D1::ColorF(D2D1::ColorF::LightGreen), OSDPosition::Bottom, 4000);
+                ::g_osd.Show(::g_mainHwnd, connBuf, false, false, D2D1::ColorF(D2D1::ColorF::LightGreen), OSDPosition::Bottom, 4000, -1.0f, OSDMark::Success);
             } else {
-                std::wstring msg = L"✗ " + payload->message + (payload->latencyMs > 0 ? (L" (" + std::to_wstring(payload->latencyMs) + L"ms)") : L"");
-                ::g_osd.Show(::g_mainHwnd, msg.c_str(), false, false, D2D1::ColorF(D2D1::ColorF::OrangeRed), OSDPosition::Bottom, 5000);
+                std::wstring msg = payload->message + (payload->latencyMs > 0 ? (L" (" + std::to_wstring(payload->latencyMs) + L"ms)") : L"");
+                ::g_osd.Show(::g_mainHwnd, msg.c_str(), false, false, D2D1::ColorF(D2D1::ColorF::OrangeRed), OSDPosition::Bottom, 5000, -1.0f, OSDMark::Failure);
             }
             break;
         }
@@ -6231,7 +6251,7 @@ void SettingsOverlay::Render(ID2D1DeviceContext* pRT, float winW, float winH) {
         
         // Back Button (Top of Sidebar)
         D2D1_RECT_F backIconRect = D2D1::RectF(hudX + 15.0f * s, hudY, hudX + 45.0f * s, hudY + 50.0f * s);
-        QuickView::UI::GeekIconRenderer::DrawVectorIcon(pRT, *Icons::Back, FitSquareIcon(backIconRect, 0.47f), m_brushText.Get());
+        QuickView::UI::GeekIconRenderer::DrawVectorIcon(pRT, *Icons::Back, FitSquareIcon(backIconRect, 16.0f / 30.0f), m_brushText.Get());
         
         m_textFormatItem->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         m_textFormatItem->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -6259,7 +6279,7 @@ void SettingsOverlay::Render(ID2D1DeviceContext* pRT, float winW, float winH) {
             D2D1_RECT_F iconRect = D2D1::RectF(hudX + 15.0f * s, tabY, hudX + 15.0f * s + 40.0f * s, tabY + 40.0f * s);
             if (tab.icon) {
                 QuickView::UI::GeekIconRenderer::DrawVectorIcon(
-                    pRT, *tab.icon, FitSquareIcon(iconRect, 0.36f), isActive ? m_brushAccentText.Get() : m_brushText.Get());
+                    pRT, *tab.icon, FitSquareIcon(iconRect, 0.40f), isActive ? m_brushAccentText.Get() : m_brushText.Get());
             }
 
             // Text
@@ -6498,6 +6518,12 @@ void SettingsOverlay::Render(ID2D1DeviceContext* pRT, float winW, float winH) {
                     m_textFormatItemBold->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                     m_textFormatItemBold->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                     ID2D1SolidColorBrush* titleBrush = (hasToggle ? (isEnabled && !item.isDisabled) : !item.isDisabled) ? m_brushText.Get() : m_brushTextDim.Get();
+                    if (item.buttonIcon) {
+                        const float side = 15.0f * s;
+                        const auto iconRect = D2D1::RectF(titleLeft, contentY, titleLeft + side, contentY + headerH);
+                        QuickView::UI::GeekIconRenderer::DrawCentered(pRT, item.buttonIcon, iconRect, side, titleBrush);
+                        titleLeft = titleRect.left = iconRect.right + 4.0f * s;
+                    }
                     pRT->DrawText(item.label.c_str(), (UINT32)item.label.length(), m_textFormatItemBold.Get(), titleRect, titleBrush);
 
                     if (item.isNewOption) {
@@ -7216,18 +7242,7 @@ void SettingsOverlay::Render(ID2D1DeviceContext* pRT, float winW, float winH) {
                         const float resetGap = 6.0f * s;
                         item.interactRect2 = D2D1::RectF(controlRect.left - resetW - resetGap, cy - inputH * 0.5f, controlRect.left - resetGap, cy + inputH * 0.5f);
                         
-                        float resetR = inputH * 0.5f;
-                        if (item.isHovered2) {
-                            pRT->FillRoundedRectangle(D2D1::RoundedRect(item.interactRect2, resetR, resetR), m_brushControlBg.Get());
-                            pRT->DrawRoundedRectangle(D2D1::RoundedRect(item.interactRect2, resetR, resetR), m_brushAccent.Get(), 1.0f * s);
-                        }
-
-                        m_textFormatItem->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                        m_textFormatItem->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                        D2D1_RECT_F emojiRect = item.interactRect2;
-                        emojiRect.top += 1.0f * s;
-                        pRT->DrawText(L"↺", 1, m_textFormatItem.Get(), emojiRect, item.isHovered2 ? m_brushText.Get() : m_brushTextDim.Get());
-                        m_textFormatItem->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                        QuickView::UI::GeekWidgets::DrawResetButton(pRT, item.interactRect2, item.isHovered2, s, ToWidgetPalette(palette));
                     } else {
                         item.interactRect2 = {};
                     }
@@ -7270,29 +7285,7 @@ void SettingsOverlay::Render(ID2D1DeviceContext* pRT, float winW, float winH) {
                   if (hasReset) {
                     item.interactRect2 = pillGeom.resetRect;
 
-                    float resetH = item.interactRect2.bottom - item.interactRect2.top;
-                    float resetR = resetH * 0.5f;
-                    
-                    if (item.isHovered2) {
-                        pRT->FillRoundedRectangle(D2D1::RoundedRect(item.interactRect2, resetR, resetR), m_brushControlBg.Get());
-                        pRT->DrawRoundedRectangle(D2D1::RoundedRect(item.interactRect2, resetR, resetR), m_brushAccent.Get(), 1.0f * s);
-                    }
-
-                    m_textFormatItem->SetTextAlignment(
-                        DWRITE_TEXT_ALIGNMENT_CENTER);
-                    m_textFormatItem->SetParagraphAlignment(
-                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-                    D2D1_RECT_F emojiRect = item.interactRect2;
-                    emojiRect.top += 1.0f * s;
-                    pRT->DrawText(L"↺", 1, m_textFormatItem.Get(), emojiRect,
-                                  item.isHovered2 ? m_brushText.Get()
-                                                  : m_brushTextDim.Get());
-
-                    m_textFormatItem->SetTextAlignment(
-                        DWRITE_TEXT_ALIGNMENT_LEADING);
-                    m_textFormatItem->SetParagraphAlignment(
-                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    QuickView::UI::GeekWidgets::DrawResetButton(pRT, item.interactRect2, item.isHovered2, s, ToWidgetPalette(palette));
                   }
 
                   int subPart = (&item == m_pHoverItem) ? m_hoverSliderSubPart : 0;
@@ -7354,7 +7347,9 @@ void SettingsOverlay::Render(ID2D1DeviceContext* pRT, float winW, float winH) {
                      ButtonState state = item.isDisabled ? ButtonState::Disabled : (isHovered ? ButtonState::Hovered : ButtonState::Normal);
                      const auto palette = GetSettingsThemePalette();
 
-                     GeekWidgets::DrawPillButton(pRT, btnRect, btnText, style, state, m_textFormatItem.Get(), s, ToWidgetPalette(palette));
+                     const bool feedback = item.progress >= 0.0f || item.isSuccess || item.isFailed;
+                     GeekWidgets::DrawPillButton(pRT, btnRect, btnText, style, state,
+                         feedback ? nullptr : m_textFormatItem.Get(), s, ToWidgetPalette(palette), feedback ? nullptr : item.buttonIcon);
 
                      float btnR = (btnRect.bottom - btnRect.top) * 0.5f;
 
@@ -7411,19 +7406,15 @@ void SettingsOverlay::Render(ID2D1DeviceContext* pRT, float winW, float winH) {
                          }
                      }
 
-                     // Re-draw centered text if progress or feedback is active so it sits clearly on top of the fill
-                     if (item.progress >= 0.0f || item.isSuccess || item.isFailed) {
+                     // Draw the label once, above the progress or feedback fill.
+                     if (feedback) {
                          Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushText;
                          D2D1::ColorF textColor = D2D1::ColorF(D2D1::ColorF::White);
                          if (item.isSuccess) textColor = D2D1::ColorF(0.85f, 1.0f, 0.85f);
                          if (item.isFailed) textColor = D2D1::ColorF(1.0f, 0.85f, 0.85f);
                          pRT->CreateSolidColorBrush(textColor, &brushText);
-                         if (brushText && m_textFormatItem) {
-                             m_textFormatItem->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                             m_textFormatItem->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                             pRT->DrawText(btnText.c_str(), static_cast<UINT32>(btnText.length()), m_textFormatItem.Get(), btnRect, brushText.Get());
-                             m_textFormatItem->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-                         }
+                         GeekWidgets::DrawCenteredLabel(pRT, m_dwriteFactory.Get(), m_textFormatItem.Get(), s,
+                             btnRect, item.buttonIcon, btnText, brushText.Get());
                      }
 
                      if (isFocused) {
@@ -7547,9 +7538,7 @@ void SettingsOverlay::Render(ID2D1DeviceContext* pRT, float winW, float winH) {
 
                   // Render Closed State
                   bool isOpen = (m_pActiveCombo == &item);
-                  DrawComboBox(pRT, comboRect,
-                               (item.pIntVal ? *item.pIntVal : 0), item.options,
-                               isOpen);
+                  DrawComboBox(pRT, comboRect, item, isOpen);
                   if (isFocused) {
                       float cbR = (comboRect.bottom - comboRect.top) * 0.5f;
                       pRT->DrawRoundedRectangle(D2D1::RoundedRect(comboRect, cbR, cbR), m_brushAccent.Get(), 1.5f * s);
@@ -7660,7 +7649,7 @@ void SettingsOverlay::Render(ID2D1DeviceContext* pRT, float winW, float winH) {
                             if (!pills[idx].isAdd) {
                                 if (isPillHover) {
                                     // Hover state: Warning red background with center delete mark '✕'
-                                    GeekWidgets::DrawPillButton(pRT, rPill, L"\u2715", ButtonStyle::Destructive, ButtonState::Hovered, m_textFormatItem.Get(), s, ToWidgetPalette(palette));
+                                    GeekWidgets::DrawPillButton(pRT, rPill, {}, ButtonStyle::Destructive, ButtonState::Hovered, m_textFormatItem.Get(), s, ToWidgetPalette(palette), Icons::Close);
                                 } else {
                                     // Normal state: Clean & minimal, displays only the key combo name without clutter
                                     GeekWidgets::DrawPillButton(pRT, rPill, pills[idx].text, ButtonStyle::Secondary, ButtonState::Normal, m_textFormatItem.Get(), s, ToWidgetPalette(palette));
@@ -7791,10 +7780,7 @@ void SettingsOverlay::Render(ID2D1DeviceContext* pRT, float winW, float winH) {
                         float arrowX = rTrigPill.right + 10.0f * s;
                         float arrowW = 20.0f * s;
                         D2D1_RECT_F rArrow = D2D1::RectF(arrowX, top, arrowX + arrowW, bot);
-                        m_textFormatItem->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                        m_textFormatItem->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                        pRT->DrawText(L"\u2794", 1, m_textFormatItem.Get(), rArrow, m_brushAccentText.Get());
-                        m_textFormatItem->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                        GeekIconRenderer::DrawCentered(pRT, Icons::ArrowRight, rArrow, 16.0f * s, m_brushAccentText.Get());
 
                         float actX = rArrow.right + 10.0f * s;
                         float actW = (controlX + controlW - delBtnW - padRight) - actX;
@@ -7803,7 +7789,7 @@ void SettingsOverlay::Render(ID2D1DeviceContext* pRT, float winW, float winH) {
                             pRT->DrawText(actDesc.c_str(), (UINT32)actDesc.length(), m_textFormatItem.Get(), rAct, m_brushText.Get());
                         }
 
-                        GeekWidgets::DrawPillButton(pRT, rDel, L"\u2715", ButtonStyle::Secondary, ButtonState::Normal, m_textFormatItem.Get(), s, ToWidgetPalette(palette));
+                        GeekWidgets::DrawPillButton(pRT, rDel, {}, ButtonStyle::Secondary, ButtonState::Normal, m_textFormatItem.Get(), s, ToWidgetPalette(palette), Icons::Close);
                     } else {
                         // 2. Active Editing View: 4 Detailed Dropdown Columns
                         std::wstring mod1Text = AppStrings::GetMouseModifierName(rule.mod1);
@@ -7838,7 +7824,7 @@ void SettingsOverlay::Render(ID2D1DeviceContext* pRT, float winW, float winH) {
                         }
 
                         // Delete Button (×)
-                        GeekWidgets::DrawPillButton(pRT, rDel, L"\u2715", ButtonStyle::Destructive, isDelHover ? ButtonState::Hovered : ButtonState::Normal, m_textFormatItem.Get(), s, ToWidgetPalette(palette));
+                        GeekWidgets::DrawPillButton(pRT, rDel, {}, ButtonStyle::Destructive, isDelHover ? ButtonState::Hovered : ButtonState::Normal, m_textFormatItem.Get(), s, ToWidgetPalette(palette), Icons::Close);
                     }
 
                     // Subtle bottom divider line
@@ -10053,7 +10039,7 @@ D2D1_RECT_F SettingsOverlay::ComputeDropdownPopupRect(const D2D1_RECT_F& anchorR
 void SettingsOverlay::DrawDropdownPopup(
     ID2D1DeviceContext* pRT, const D2D1_RECT_F& dropRect, int count,
     int selectedIdx, int hoverIdx, int scrollOffset,
-    std::wstring_view (*getLabel)(int, void*), void* userData) {
+    std::wstring_view (*getLabel)(int, void*), void* userData, std::span<const Icons::IconGlyph> icons) {
     if (!pRT || !getLabel || count <= 0 || dropRect.right <= dropRect.left) return;
     const auto palette = GetSettingsThemePalette();
 
@@ -10111,7 +10097,8 @@ void SettingsOverlay::DrawDropdownPopup(
         if (m_textFormatItem && textBrush) {
             QuickView::UI::GeekWidgets::DrawMarqueeText(
                 pRT, textRect, getLabel(idx, userData), isHover, false,
-                m_textFormatItem.Get(), textBrush, s, m_dwriteFactory.Get());
+                m_textFormatItem.Get(), textBrush, s, m_dwriteFactory.Get(),
+                static_cast<size_t>(idx) < icons.size() ? icons[idx] : nullptr);
         }
     }
 
@@ -10130,15 +10117,14 @@ void SettingsOverlay::DrawDropdownPopup(
     pRT->PopAxisAlignedClip();
 }
 
-void SettingsOverlay::DrawComboBox(ID2D1DeviceContext* pRT, const D2D1_RECT_F& rect, [[maybe_unused]] int selectedIdx, const std::vector<std::wstring_view>& options, bool isOpen) {
-    std::wstring_view text = L"";
-    if (selectedIdx >= 0 && selectedIdx < (int)options.size()) {
-        text = options[selectedIdx];
-    }
+void SettingsOverlay::DrawComboBox(ID2D1DeviceContext* pRT, const D2D1_RECT_F& rect, const SettingsItem& item, bool isOpen) {
+    const auto idx = item.pIntVal ? static_cast<size_t>(*item.pIntVal) : 0;
+    const auto text = idx < item.options.size() ? item.options[idx] : std::wstring_view{};
+    const auto icon = idx < item.optionIcons.size() ? item.optionIcons[idx] : nullptr;
     const auto palette = GetSettingsThemePalette();
     bool isHover = (m_lastMouseX >= rect.left && m_lastMouseX <= rect.right && m_lastMouseY >= rect.top && m_lastMouseY <= rect.bottom);
     QuickView::UI::GeekWidgets::DrawPillComboBox(
-        pRT, rect, text, isOpen, isHover, false, m_textFormatItem.Get(), m_uiScale, ToWidgetPalette(palette), m_dwriteFactory.Get());
+        pRT, rect, text, isOpen, isHover, false, m_textFormatItem.Get(), m_uiScale, ToWidgetPalette(palette), m_dwriteFactory.Get(), icon);
 }
 
 D2D1_RECT_F SettingsOverlay::GetComboDropdownRect(const SettingsItem* item) const {
@@ -10166,7 +10152,7 @@ void SettingsOverlay::DrawComboDropdown(ID2D1DeviceContext* pRT) {
         return (idx >= 0 && idx < static_cast<int>(item->options.size())) ? item->options[idx] : std::wstring_view{};
     };
     DrawDropdownPopup(pRT, dropRect, static_cast<int>(m_pActiveCombo->options.size()),
-                      selIdx, m_comboHoverIdx, m_comboScrollOffset, getLabel, m_pActiveCombo);
+                      selIdx, m_comboHoverIdx, m_comboScrollOffset, getLabel, m_pActiveCombo, m_pActiveCombo->optionIcons);
 }
 
 

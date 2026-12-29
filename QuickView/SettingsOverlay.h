@@ -2,6 +2,7 @@
 #include "Motion.h"
 #include "pch.h"
 #include <vector>
+#include <span>
 #include <string>
 #include <functional>
 #include <atomic>
@@ -106,6 +107,8 @@ struct SettingsItem {
     bool isSuccess = false; // Green indicator
     bool isFailed = false;  // Red indicator
     bool isMultiLine = false; // Multi-line input mode for dialog
+    Icons::IconGlyph buttonIcon = nullptr;
+    std::vector<Icons::IconGlyph> optionIcons{}; // Optional leading marks for commands in a combo box
 };
 
 struct SettingsTab {
@@ -251,7 +254,7 @@ private:
     void DrawSegment(ID2D1DeviceContext *pRT, const D2D1_RECT_F &rect,
                      int selectedIdx, const std::vector<std::wstring_view> &options,
                      bool isDisabled = false, const float* customColorRGB = nullptr);
-    void DrawComboBox(ID2D1DeviceContext* pRT, const D2D1_RECT_F& rect, int selectedIdx, const std::vector<std::wstring_view>& options, bool isOpen);
+    void DrawComboBox(ID2D1DeviceContext* pRT, const D2D1_RECT_F& rect, const SettingsItem& item, bool isOpen);
     void DrawComboDropdown(ID2D1DeviceContext* pRT); 
     D2D1_RECT_F GetComboDropdownRect(const SettingsItem* item) const;
     void RenderUpdateToast(ID2D1DeviceContext* pRT, float hudX, float hudY, float hudW, float hudH);
@@ -414,7 +417,8 @@ private:
     D2D1_RECT_F ComputeDropdownPopupRect(const D2D1_RECT_F& anchorRect, float dropW, int count) const;
     void DrawDropdownPopup(ID2D1DeviceContext* pRT, const D2D1_RECT_F& dropRect, int count,
                            int selectedIdx, int hoverIdx, int scrollOffset,
-                           std::wstring_view (*getLabel)(int, void*), void* userData);
+                           std::wstring_view (*getLabel)(int, void*), void* userData,
+                           std::span<const Icons::IconGlyph> icons = {});
     D2D1_RECT_F GetGestureDropdownRect() const;
     void DrawGestureDropdown(ID2D1DeviceContext* pRT);
 

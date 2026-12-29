@@ -1248,8 +1248,8 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
             pPinBrush = m_brushBg.Get();
         }
         if (pPinBrush) {
-            const auto& icon = m_isPinned ? GeekIcons::UnpinVector : GeekIcons::PinVector;
-            QuickView::UI::GeekIconRenderer::DrawVectorIcon(pDC, icon, pinRect, pPinBrush);
+            const auto icon = m_isPinned ? Icons::Unpin : Icons::Pin;
+            QuickView::UI::GeekIconRenderer::DrawVectorIcon(pDC, *icon, pinRect, pPinBrush);
         }
         m_brushSelection->SetOpacity(1.0f); // Reset opacity
     }
@@ -1364,12 +1364,12 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
         
         if (m_gridCloseHover) {
             m_brushSelection->SetOpacity(opacityFinal);
-            QuickView::UI::GeekIconRenderer::DrawVectorIcon(pDC, GeekIcons::CloseVector, closeRect, m_brushSelection.Get());
+            QuickView::UI::GeekIconRenderer::DrawVectorIcon(pDC, *Icons::Close, closeRect, m_brushSelection.Get());
         } else {
             D2D1_COLOR_F closeClr = isLight ? D2D1::ColorF(0.12f, 0.12f, 0.15f, 0.65f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.65f);
             m_brushText->SetColor(closeClr);
             m_brushText->SetOpacity(opacityFinal);
-            QuickView::UI::GeekIconRenderer::DrawVectorIcon(pDC, GeekIcons::CloseVector, closeRect, m_brushText.Get());
+            QuickView::UI::GeekIconRenderer::DrawVectorIcon(pDC, *Icons::Close, closeRect, m_brushText.Get());
         }
         
         // Reset brush states
