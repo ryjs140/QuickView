@@ -6305,6 +6305,24 @@ static inline const wchar_t* PickLang(const wchar_t* const (&t)[8]) noexcept {
     return t[g_activeLangIndex < 8 ? g_activeLangIndex : 0];
 }
 
+const wchar_t* GetMirrorBlurLabel() noexcept {
+    return PickLang({ L"Mirror blur", L"镜像模糊", L"鏡像模糊", L"鏡像ぼかし",
+                      L"Зеркало", L"Spiegelung", L"Reflejo", L"Miroir" });
+}
+
+const wchar_t* GetMirrorBlurTip() noexcept {
+    return PickLang({
+        L"Extend the image edges into the margins with a soft, fading reflection.",
+        L"沿图片边缘向外镜像，在留白处模糊并逐渐淡出。原图保持清晰。",
+        L"沿圖片邊緣向外鏡像，在留白處模糊並逐漸淡出。原圖保持清晰。",
+        L"画像の端を余白に反転して映し、ぼかしながら徐々に薄くします。",
+        L"Размытое отражение краёв изображения плавно исчезает на полях.",
+        L"Die Bildränder werden weichgezeichnet in den freien Bereich gespiegelt und ausgeblendet.",
+        L"Refleja los bordes de la imagen en los márgenes con un desenfoque gradual.",
+        L"Prolonge les bords de l’image dans les marges par un reflet flou qui s’estompe."
+    });
+}
+
 std::wstring GetHotkeyActionName(HotkeyAction action) {
     const wchar_t* raw = nullptr;
     bool needsCleaning = true;

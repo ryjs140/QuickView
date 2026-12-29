@@ -2986,6 +2986,7 @@ bool RenderImageToDComp(HWND hwnd, ImageResource& res, [[maybe_unused]] bool isF
     ctx->SetTarget(cmdList.Get());
     ctx->SetTransform(D2D1::Matrix3x2F::Identity());
 
+    D2D1_RECT_F mirrorRect{};
     if (useSvgViewport) {
         // === SVG Viewport Path ===
         VisualState vs = GetVisualState();
@@ -3170,6 +3171,7 @@ bool RenderImageToDComp(HWND hwnd, ImageResource& res, [[maybe_unused]] bool isF
         };
 
         DrawBitmapWithFsr(destRect, srcRect, interpMode, cropW, cropH);
+        mirrorRect = srcRect;
 
         g_lastFitOffset = D2D1::Point2F((surfW - effectiveW * scale)/2.0f, (surfH - effectiveH * scale)/2.0f);
         
@@ -3191,7 +3193,8 @@ bool RenderImageToDComp(HWND hwnd, ImageResource& res, [[maybe_unused]] bool isF
     g_lastSurfaceSize = D2D1::SizeF((float)surfW, (float)surfH);
     
     // Instant GPU Layer Swap (0ms latency, zero cross-fade overhead)
-    g_compEngine->SwapLayers();
+    g_compEngine->SwapLayers(useSvgViewport ? nullptr : res.bitmap.Get(), mirrorRect,
+        res.IsAnimated() ? g_currentImageId.load(std::memory_order_relaxed) : 0);
     if (g_compEngine->IsInitialized()) {
         SyncDCompState(hwnd, (float)winW, (float)winH);
     }
@@ -5247,7 +5250,7 @@ void ApplyWindowTheme(HWND hwnd) {
 
     // DWM_SYSTEMBACKDROP_TYPE: 2=Mica, 3=Acrylic (Transient), 4=Mica Alt (Tabbed)
     // In Overlay (Tracing) mode, backdrop must be disabled so window is 100% transparent to desktop
-    if (!IsOverlayModeActive() && g_config.CanvasColor == 4) {
+    if (!IsOverlayModeActive() && g_config.CanvasColor == 4 && !g_config.IsMirrorCanvas()) {
         int backdropType = DWMSBT_DISABLE;
         if (g_config.CanvasEffectStyle == 0) backdropType = DWMSBT_MAINWINDOW;      // Mica
         else if (g_config.CanvasEffectStyle == 1) backdropType = DWMSBT_TABBEDWINDOW; // Mica Alt
@@ -6039,8 +6042,6 @@ void LoadConfig() {
         { L"GeekGlass",L"GlassVectorStrokeWeightIndex", &AppConfig::GlassVectorStrokeWeightIndex, 0,    1,    0,    false },
         { L"GeekGlass",L"GlassTintProfile",             &AppConfig::GlassTintProfile,             0,    1,    0,    false },
         { L"View",     L"MenuBackdropStyle",            &AppConfig::MenuBackdropStyle,            0,    1,    0,    false },
-        { L"View",     L"CanvasColor",                  &AppConfig::CanvasColor,                  2,    1,    0,    false },
-        { L"View",     L"CanvasEffectStyle",            &AppConfig::CanvasEffectStyle,            0,    1,    0,    false },
         { L"View",     L"OpenFullScreenMode",           &AppConfig::OpenFullScreenMode,           0,    1,    0,    false },
         { L"View",     L"FullScreenZoomMode",           &AppConfig::FullScreenZoomMode,           1,    0,    1,    true  },
         { L"View",     L"ShowBorderIndicator",          &AppConfig::ShowBorderIndicator,          1,    1,    0,    false },
@@ -6225,13 +6226,8 @@ void LoadConfig() {
     g_config.AccentMode = loadedAccentMode;
     QuickView::UI::Theme::RefreshThemePalette(g_config);
 
-    if (g_config.CanvasColor == 5) {
-        g_config.CanvasColor = 4;
-        g_config.CanvasEffectStyle = 1;
-    } else if (g_config.CanvasColor == 6) {
-        g_config.CanvasColor = 4;
-        g_config.CanvasEffectStyle = 2;
-    }
+    g_config.LoadCanvasStyle(ReadIniInt(ini, L"View", L"CanvasColor", -1),
+                             ReadIniInt(ini, L"View", L"CanvasEffectStyle", -1));
     if (ReadIniInt(ini, L"View", L"ResizeWindowOnZoom", 1) == 0) {
         g_config.LockWindowSize = true;
     }
@@ -8381,6 +8377,7 @@ static D2D1_COLOR_F ResolveCanvasColor() {
         case 2: return D2D1::ColorF(0.18f, 0.18f, 0.18f); // Grid
         case 3: return D2D1::ColorF(g_config.CanvasCustomR, g_config.CanvasCustomG, g_config.CanvasCustomB);
         case 4: 
+            if (g_config.IsMirrorCanvas()) return QuickView::MirrorBackdrop::BaseColor(IsLightThemeActive());
             if (!SystemInfo::IsWindows11OrGreater()) {
                 return D2D1::ColorF(0.18f, 0.18f, 0.18f); // Windows 10 fallback to standard dark background
             }
@@ -8415,6 +8412,7 @@ void SyncDCompState([[maybe_unused]] HWND hwnd, float winW, float winH, [[maybe_
     g_compEngine->UpdateBackground(winW, winH, bgColor, showGrid);
 
     if (IsCompareModeActive()) {
+        g_compEngine->UpdateMirrorBackdrop(false);
         AppContext::GetInstance().ZoomAnimCtrl->Reset();
         VisualState vs{};
         vs.PhysicalSize = D2D1::SizeF(winW, winH);
@@ -8428,6 +8426,7 @@ void SyncDCompState([[maybe_unused]] HWND hwnd, float winW, float winH, [[maybe_
     }
 
     // 2. Update Image Transforms
+    bool showMirror = false;
     if (GetPaneContext(PaneSlot::Primary).resource) {
         VisualState vs = GetVisualState();
         if (vs.VisualSize.width > 0 && vs.VisualSize.height > 0) {
@@ -8509,6 +8508,10 @@ void SyncDCompState([[maybe_unused]] HWND hwnd, float winW, float winH, [[maybe_
                 g_compEngine->SetImageInterpolationMode(interpMode);
             } else {
                 g_compEngine->UpdateTransformMatrix(vs, winW, winH, displayZoom, displayPanX, displayPanY);
+                // Do no effect work for a filled viewport or a transparent canvas.
+                showMirror = g_config.IsMirrorCanvas() && bgColor.a > 0.0f && !g_cropState.IsActive &&
+                    (vs.VisualSize.width * displayZoom + 0.5f < winW + 2.0f * std::abs(displayPanX) ||
+                     vs.VisualSize.height * displayZoom + 0.5f < effWinH + 2.0f * std::abs(displayPanY - galleryH / 2.0f));
 
                 float origW = 0.0f;
                 float origH = 0.0f;
@@ -8526,6 +8529,7 @@ void SyncDCompState([[maybe_unused]] HWND hwnd, float winW, float winH, [[maybe_
     } else {
         AppContext::GetInstance().ZoomAnimCtrl->Reset();
     }
+    g_compEngine->UpdateMirrorBackdrop(showMirror);
 }
 
 // [Fix] Draw Internal Background (Grid/Color) explicitly.

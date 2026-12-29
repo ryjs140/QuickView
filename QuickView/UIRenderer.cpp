@@ -4576,6 +4576,9 @@ float UIRenderer::EstimateCanvasLuminance() const {
         case 1: bgColor = D2D1::ColorF(0.95f, 0.95f, 0.95f); break;
         case 2: bgColor = D2D1::ColorF(0.18f, 0.18f, 0.18f); break;
         case 3: bgColor = D2D1::ColorF(g_config.CanvasCustomR, g_config.CanvasCustomG, g_config.CanvasCustomB); break;
+        case 4:
+            if (g_config.IsMirrorCanvas()) bgColor = QuickView::MirrorBackdrop::BaseColor(IsLightThemeActive());
+            break;
         default: break;
     }
     return bgColor.r * 0.299f + bgColor.g * 0.587f + bgColor.b * 0.114f;
