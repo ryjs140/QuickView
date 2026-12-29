@@ -2180,18 +2180,14 @@ void UIRenderer::DrawWindowControls(ID2D1DeviceContext* dc, HWND hwnd) {
         }
     };
 
+    const auto& controlsPalette = QuickView::UI::Theme::GetThemePalette();
     if (m_winCtrlHover == 0) {
-        // macOS Red
-        DrawHover(closeRect, D2D1::ColorF(1.0f, 0.37f, 0.34f, 0.85f));
-    } else if (m_winCtrlHover == 1) {
-        // macOS Green
-        DrawHover(maxRect, D2D1::ColorF(0.15f, 0.79f, 0.25f, 0.85f));
-    } else if (m_winCtrlHover == 2) {
-        // Vibrant Blue for Min
-        DrawHover(minRect, D2D1::ColorF(0.0f, 0.48f, 1.0f, 0.85f));
-    } else if (m_winCtrlHover == 3) {
-        // macOS Yellow for Pin
-        DrawHover(pinRect, D2D1::ColorF(1.0f, 0.74f, 0.18f, 0.85f));
+        auto close = controlsPalette.error;
+        close.a = .85f;
+        DrawHover(closeRect, close);
+    } else if (m_winCtrlHover >= 1 && m_winCtrlHover <= 3) {
+        const auto& rect = m_winCtrlHover == 1 ? maxRect : m_winCtrlHover == 2 ? minRect : pinRect;
+        DrawHover(rect, controlsPalette.accentGlow);
     }
 
     ComPtr<ID2D1SolidColorBrush> foregroundBrush, accentBrush;

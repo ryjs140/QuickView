@@ -87,6 +87,7 @@ void Toolbar::SetUIScale(float scale) {
   if (fabsf(m_uiScale - scale) < 0.001f)
     return;
   m_uiScale = scale;
+  m_railGeometry.Reset();
   m_textFormatUI.Reset();
 }
 
@@ -104,10 +105,6 @@ void Toolbar::CreateResources(ID2D1RenderTarget *pRT) {
                                &m_brushWarning); // Red for warning
     pRT->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.1f),
                                &m_brushHover); // Hover highlight
-    pRT->CreateSolidColorBrush(D2D1::ColorF(0.2f, 0.85f, 0.4f, 1.0f),
-                               &m_brushGreen); // Green for Apply/Confirm
-    pRT->CreateSolidColorBrush(D2D1::ColorF(1.0f, 0.3f, 0.3f, 1.0f),
-                               &m_brushRed);   // Red for Cancel/Close
     pRT->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f),
                                &m_brushWork);  // Reusable working brush
 
@@ -145,9 +142,10 @@ void Toolbar::UpdateLayout(float winW, float winH) {
   const float buttonSize = BUTTON_SIZE * m_uiScale;
   const bool photoMode = g_navigator.Count() > 1 && !m_compareMode && !m_overlayMode &&
       !m_cropMode && !m_slideshowMode;
-  const float gap = (photoMode ? 2.0f : GAP) * m_uiScale;
+  float gap = (photoMode ? 2.0f : GAP) * m_uiScale;
+  float buttonWidth = buttonSize;
   const float padX = PADDING_X * m_uiScale;
-  const float padY = PADDING_Y * m_uiScale;
+  const float padY = (photoMode ? PhotoSeek::HitBelow : PADDING_Y) * m_uiScale;
   const float bottomMargin = BOTTOM_MARGIN * m_uiScale;
 
   auto isCompareButton = [](ToolbarButtonID id) {
@@ -398,29 +396,37 @@ void Toolbar::UpdateLayout(float winW, float winH) {
     return true;
   };
 
+  // Text width is based on the total frame count, never the current frame.
+  m_compactFrameCounter = false;
+  float counterWidth = m_animMode && !m_slideshowMode && !m_overlayMode && !m_cropMode && !m_compareMode
+      ? PhotoSeek::FrameCounterWidth(m_totalFrames) * m_uiScale : 0.f;
+  bool withSpeed = true;
+  bool withCounter = counterWidth > 0;
   // Helper: calculate total toolbar width for the current visible button set
   auto calcTotalWidth = [&]() -> float {
     int count = 0;
     bool hasZoom = false;
-    bool hasSpeed = (m_animMode || m_slideshowMode) && !m_overlayMode;
+    bool hasFrameTools = false;
     for (const auto &btn : m_buttons) {
-      if (isVisibleButton(btn)) count++;
+      if (isVisibleButton(btn)) {
+        count++;
+        if (btn.id == ToolbarButtonID::AnimNextFrame) hasFrameTools = true;
+      }
       if ((m_compareMode || m_overlayMode) && (btn.id == ToolbarButtonID::CompareZoomIn || btn.id == ToolbarButtonID::CompareZoomOut)) {
         if (isVisibleButton(btn)) hasZoom = true;
       }
     }
-    // If AnimNextFrame is hidden (responsive), the speed capsule should also vanish
-    if (hasSpeed && isResponsiveHidden(ToolbarButtonID::AnimNextFrame)) hasSpeed = false;
-
-    float w = padX * 2 + (count * buttonSize);
+    float w = padX * 2 + (count * buttonWidth);
     if (count > 1) w += (count - 1) * gap;
     if ((m_compareMode || m_overlayMode) && hasZoom) {
       const float zoomGap = 2.0f * m_uiScale;
       w += (56.0f * m_uiScale) + (zoomGap * 2.0f) - gap;
     }
-    if ((m_animMode || m_slideshowMode) && hasSpeed) {
+    if (hasFrameTools && (withSpeed || withCounter)) {
       const float speedGap = 2.0f * m_uiScale;
-      w += (56.0f * m_uiScale) + (speedGap * 2.0f) - gap;
+      w += speedGap - gap;
+      if (withCounter) w += counterWidth + speedGap;
+      if (withSpeed) w += 56.f * m_uiScale + speedGap;
     }
     return w;
   };
@@ -429,10 +435,32 @@ void Toolbar::UpdateLayout(float winW, float winH) {
   m_responsiveHiddenSet = 0;
   m_windowTooNarrow = false;
   float totalW = calcTotalWidth();
+  if (totalW > winW && withCounter) {
+    withSpeed = false;
+    totalW = calcTotalWidth();
+  }
 
   if (totalW > winW) {
     // Progressively hide groups until it fits or we exhaust all groups
     for (int g = 0; g < hideOrderCount; ++g) {
+      // Auto-fit can shrink a small GIF to the minimum viewer width. Keep
+      // all three playback buttons, the counter and the independent file rail.
+      if (withCounter && hideOrder[g].ids[0] == ToolbarButtonID::AnimPrevFrame) {
+        gap = 2.f * m_uiScale;
+        buttonWidth = 24.f * m_uiScale;
+        counterWidth = PhotoSeek::FrameCounterWidth(m_totalFrames, true) * m_uiScale;
+        totalW = calcTotalWidth();
+        if (totalW <= winW) {
+          m_compactFrameCounter = true;
+          break;
+        }
+        // Very long counters can still overflow. Preserve direct stepping.
+        buttonWidth = buttonSize;
+        gap = (photoMode ? 2.f : GAP) * m_uiScale;
+        withCounter = false;
+        totalW = calcTotalWidth();
+        if (totalW <= winW) break;
+      }
       // Mark all buttons in this group as responsively hidden
       for (int k = 0; k < 4 && hideOrder[g].ids[k] != ToolbarButtonID::None; ++k) {
         auto idx = static_cast<unsigned>(hideOrder[g].ids[k]);
@@ -455,27 +483,24 @@ void Toolbar::UpdateLayout(float winW, float winH) {
   m_layoutWidth = winW;
   m_layoutHeight = winH;
   m_multiplePhotos = g_navigator.Count() > 1;
-  const bool showSeek = photoMode && totalW >= 220 * m_uiScale && effectiveBottom >= 130 * m_uiScale;
-  const float row = showSeek ? 14 * m_uiScale : 0;
-  float startY = (std::max)(4.0f * m_uiScale, effectiveBottom - bottomMargin - buttonSize - padY * 2 - row);
-  if (!showSeek) m_photoHover = -1;
+  const float height = buttonSize + padY * 2;
+  const float radius = height * .5f;
+  const bool showSeek = photoMode && PhotoSeek::HasRailSpace(totalW - 2*radius, effectiveBottom, m_uiScale);
+  const float startY = std::round((std::max)(4.f * m_uiScale, effectiveBottom - bottomMargin - height));
+  if (m_bgRect.rect.left != startX || m_bgRect.rect.right != startX + totalW ||
+      m_bgRect.rect.top != startY || m_bgRect.radiusX != radius) m_railGeometry.Reset();
+  if (!showSeek) ClearPhotoHover();
   m_photoTrack = {};
   if (showSeek) {
-      // Leave the top 2 DIPs to the animation timeline; buttons start below this hit area.
-      const float inset = padX + buttonSize / 2;
-      m_photoTrack = D2D1::RectF(startX + inset, startY + 3 * m_uiScale,
-                                 startX + totalW - inset, startY + row + padY);
+      m_photoTrack = D2D1::RectF(startX + radius, startY - PhotoSeek::HitAbove * m_uiScale,
+                                 startX + totalW - radius, startY + padY);
   }
 
-  m_bgRect =
-      D2D1::RoundedRect(D2D1::RectF(startX, startY, startX + totalW,
-                                    startY + buttonSize + padY * 2 + row),
-                        20.0f * m_uiScale, 20.0f * m_uiScale // Capsule radius
-      );
+  m_bgRect = D2D1::RoundedRect(D2D1::RectF(startX, startY, startX + totalW, startY + height), radius, radius);
 
   // Layout Buttons
   float cx = startX + padX;
-  float cy = startY + row + padY;
+  float cy = startY + padY;
   const float stepW = 56.0f * m_uiScale;
   const float stepH = buttonSize * 0.78f;
   const float stepY = cy + (buttonSize - stepH) * 0.5f;
@@ -490,11 +515,6 @@ void Toolbar::UpdateLayout(float winW, float winH) {
   bool stepInserted = false;
   bool speedInserted = false;
   
-  if (m_animMode) {
-      // Expand upwards to capture pointer tip and frame text, contract downwards to avoid buttons (+2.0f)
-      m_animProgressRect = D2D1::RectF(m_bgRect.rect.left + 20.0f * m_uiScale, m_bgRect.rect.top - 28.0f * m_uiScale, m_bgRect.rect.right - 20.0f * m_uiScale, m_bgRect.rect.top + 2.0f * m_uiScale);
-  }
-
   for (auto &btn : m_buttons) {
     bool visible = isVisibleButton(btn);
     // Sync Pin State
@@ -512,8 +532,8 @@ void Toolbar::UpdateLayout(float winW, float winH) {
     }
 
     if (visible) {
-      btn.rect = D2D1::RectF(cx, cy, cx + buttonSize, cy + buttonSize);
-      cx += buttonSize + gap;
+      btn.rect = D2D1::RectF(cx, cy, cx + buttonWidth, cy + buttonSize);
+      cx += buttonWidth + gap;
 
       if ((m_compareMode || m_overlayMode) && btn.id == ToolbarButtonID::CompareZoomIn && !stepInserted) {
         cx -= gap; // Backtrack to remove standard gap
@@ -534,10 +554,15 @@ void Toolbar::UpdateLayout(float winW, float winH) {
       }
       
       if ((m_animMode || m_slideshowMode) && btn.id == ToolbarButtonID::AnimNextFrame &&
-          !speedInserted) {
+          !speedInserted && (withSpeed || withCounter)) {
         cx -= gap; // Backtrack standard gap
         const float speedGap = 2.0f * m_uiScale;
         cx += speedGap;
+        if (withCounter) {
+          m_animProgressRect = D2D1::RectF(cx, stepY, cx + counterWidth, stepY + stepH);
+          cx += counterWidth + speedGap;
+        }
+        if (!withSpeed) continue;
         m_animSpeedRect = D2D1::RectF(cx, stepY, cx + stepW, stepY + stepH);
         const float sBtnW = 14.0f * m_uiScale;
         m_animSpeedUpRect = D2D1::RectF(m_animSpeedRect.right - sBtnW,
@@ -655,15 +680,26 @@ const wchar_t *GetTooltipText(const ToolbarButton &btn) {
   }
 }
 
-static bool HitsPhotoTrack(const D2D1_RECT_F& r, float x, float y, float scale) {
-  const float padding = PhotoSeek::EndPadding * scale;
+bool Toolbar::HitsPhotoTrack(float x, float y) const {
+  const auto& r = m_photoTrack;
+  const float padding = m_bgRect.radiusX - 3.f * m_uiScale;
   return r.right > r.left && y >= r.top && y < r.bottom &&
          x >= r.left - padding && x <= r.right + padding;
 }
 
+bool Toolbar::OnPhotoPreviewWheel(float x, float y, int delta, float& percent) {
+  // Wheel events can arrive without a preceding move. Hit-test their actual
+  // coordinates, keeping the GIF timeline and the button row independent.
+  if (!IsInteractable() || IsSeekingPhoto() || m_isDraggingProgress || !HitTest(x, y) ||
+      !HitsPhotoTrack(x, y) || g_navigator.Count() < 2) return false;
+  OnMouseMove(x, y);
+  percent = m_previewWheel.Apply(percent, delta, WHEEL_DELTA);
+  return true; // Consume partial notches and input at either limit too.
+}
+
 bool Toolbar::BeginPhotoSeek(float x, float y) {
-  const auto& r = m_photoTrack;
-  if (!HitsPhotoTrack(r, x, y, m_uiScale) || g_navigator.Count() < 2) return false;
+  if (!HitsPhotoTrack(x, y) || g_navigator.Count() < 2) return false;
+  EndPhotoPreviewResize();
   m_seekCount = static_cast<int>(g_navigator.Count());
   m_seekStartX = x;
   UpdatePhotoSeek(x);
@@ -683,10 +719,125 @@ bool Toolbar::UpdatePhotoSeek(float x) {
 
 int Toolbar::EndPhotoSeek() {
   const int target = m_seekCount == static_cast<int>(g_navigator.Count()) ? m_seekIndex : -1;
-  m_photoHover = -1;
+  ClearPhotoHover();
   m_seekCount = 0;
   m_seekIndex = -1;
   return target;
+}
+
+bool Toolbar::HitsFrameCounter(float x, float y) const {
+  const auto& r = m_animProgressRect;
+  return ShowsFrameCounter() &&
+         x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+}
+
+bool Toolbar::BeginFrameSeek(float x, float y) {
+  if (!HitsFrameCounter(x, y)) return false;
+  OnMouseMove(x, y);
+  m_isDraggingProgress = m_animProgressHover = true;
+  m_frameWheelRemainder = 0;
+  UpdateFrameSeek(x);
+  return true;
+}
+
+bool Toolbar::UpdateFrameSeek(float x) {
+  if (!m_isDraggingProgress || m_animProgressRect.right <= m_animProgressRect.left) return false;
+  m_animSeekHoverProgress = PhotoSeek::FrameProgress(x, m_animProgressRect.left, m_animProgressRect.right, m_uiScale);
+  return true;
+}
+
+bool Toolbar::OnFrameWheel(float x, float y, int delta, int& steps) {
+  if (!IsInteractable() || IsSeekingPhoto() || m_isDraggingProgress || !HitTest(x, y) || !HitsFrameCounter(x, y)) return false;
+  m_frameWheelRemainder -= delta;
+  steps = m_frameWheelRemainder / WHEEL_DELTA;
+  m_frameWheelRemainder %= WHEEL_DELTA;
+  return true;
+}
+
+void Toolbar::DrawPhotoRail(ID2D1RenderTarget* rt, float x, const PhotoSeek::Rail& rail) {
+  const auto& rect = m_bgRect.rect;
+  const float r = m_bgRect.radiusX;
+  // Cache the silhouette, not the progress. Mouse movement only changes the
+  // clip and dot, and a palette change only changes the brushes.
+  if (!m_railGeometry) {
+    ComPtr<ID2D1Factory> factory;
+    rt->GetFactory(&factory);
+    ComPtr<ID2D1PathGeometry> path;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (!factory || FAILED(factory->CreatePathGeometry(&path)) || FAILED(path->Open(&sink))) return;
+    auto at = [&](float t, bool right, float dt = 0.f) {
+      const auto p = PhotoSeek::Shoulder(t, r, rail.thickness);
+      const float dx = p.x + dt * p.dx;
+      return D2D1::Point2F(right ? rect.right - dx : rect.left + dx, rect.top + p.y + dt * p.dy);
+    };
+    auto arc = [&](D2D1_POINT_2F end) {
+      sink->AddArc(D2D1::ArcSegment(end, D2D1::SizeF(r, r), 0.f,
+          D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+    };
+    auto shoulder = [&](bool right) {
+      constexpr int segments = 6;
+      for (int i = 0; i < segments; ++i) {
+        const float a = float(right ? i : segments - i) / segments;
+        const float b = float(right ? i + 1 : segments - i - 1) / segments;
+        const float d = (b - a) / 3;
+        sink->AddBezier(D2D1::BezierSegment(at(a, right, d), at(b, right, -d), at(b, right)));
+      }
+    };
+    sink->BeginFigure(at(0, false), D2D1_FIGURE_BEGIN_FILLED);
+    arc(D2D1::Point2F(rect.left + r, rect.top));
+    sink->AddLine(D2D1::Point2F(rect.right - r, rect.top));
+    arc(at(0, true));
+    shoulder(true);
+    sink->AddLine(at(1, false));
+    shoulder(false);
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    if (FAILED(sink->Close())) return;
+    m_railGeometry = std::move(path);
+    m_railInk.Reset();
+  }
+
+  const auto& palette = QuickView::UI::Theme::GetThemePalette();
+  // Add a small amount of fading only on the two curved tips. The full
+  // straight run uses exactly the same color as the selected pin.
+  const uint32_t rgb = QuickView::UI::Theme::AccentRgb(palette.accentText);
+  if (!m_railInk || m_railRgb != rgb) {
+    m_railInk.Reset();
+    const float shoulder = r / (rect.right - rect.left);
+    auto tip = palette.accentText, middle = palette.accentText;
+    tip.a = .33f;
+    middle.a = .91f;
+    const D2D1_GRADIENT_STOP stops[] = {
+        {0.f, tip}, {shoulder / 2, middle}, {shoulder, palette.accentText},
+        {1 - shoulder, palette.accentText}, {1 - shoulder / 2, middle}, {1.f, tip}
+    };
+    ComPtr<ID2D1GradientStopCollection> colors;
+    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, static_cast<UINT32>(std::size(stops)), &colors))) {
+      rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(
+          D2D1::Point2F(rect.left, rect.top), D2D1::Point2F(rect.right, rect.top)), colors.Get(), &m_railInk);
+    }
+    m_railRgb = rgb;
+  }
+  auto trail = palette.text;
+  trail.a = .19f;
+  m_brushWork->SetColor(trail);
+  rt->FillGeometry(m_railGeometry.Get(), m_brushWork.Get());
+  if (x > m_photoTrack.left) {
+    auto clip = rect;
+    if (x < m_photoTrack.right) clip.right = x;
+    rt->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_ALIASED);
+    ID2D1Brush* ink = m_brushIconActive.Get();
+    if (m_railInk) ink = m_railInk.Get();
+    rt->FillGeometry(m_railGeometry.Get(), ink);
+    rt->PopAxisAlignedClip();
+  }
+  const auto center = D2D1::Point2F(x, rail.centerY);
+  auto ring = palette.panelBg;
+  ring.a = 1.f;
+  m_brushWork->SetColor(ring);
+  const float outer = rail.dotRadius + rail.ring * .5f;
+  const float inner = rail.dotRadius - rail.ring * .5f;
+  rt->FillEllipse(D2D1::Ellipse(center, outer, outer), m_brushWork.Get());
+  rt->FillEllipse(D2D1::Ellipse(center, inner, inner), m_brushIconActive.Get());
 }
 
 void Toolbar::Render(ID2D1RenderTarget *pRT) {
@@ -712,8 +863,8 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
   m_brushIcon->SetColor(isLight ? D2D1::ColorF(D2D1::ColorF::Black) : D2D1::ColorF(D2D1::ColorF::White));
   m_brushIconActive->SetColor(tp.accentText);
   m_brushIconDisabled->SetColor(isLight ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.3f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.3f));
-  m_brushWarning->SetColor(D2D1::ColorF(1.0f, 0.3f, 0.3f, 1.0f));
-  m_brushHover->SetColor(isLight ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.05f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.1f));
+  m_brushWarning->SetColor(tp.error);
+  m_brushHover->SetColor(tp.hoverTint);
 
   ComPtr<ID2D1Layer> layer;
   if (SUCCEEDED(pRT->CreateLayer(&layer))) {
@@ -736,7 +887,7 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
     const float px = PhotoSeek::Position(preview, track.left, track.right, count);
     PhotoSeek::PreviewLayout frame{};
     if (showPreview) {
-      const float bottom = m_bgRect.rect.top - (m_animMode ? 12 : 8) * m_uiScale;
+      const float bottom = m_bgRect.rect.top - 12 * m_uiScale;
       frame = PhotoSeek::LayoutPreview(px, m_layoutWidth, bottom, m_uiScale, g_config.PhotoPreviewPercent);
       // Include the preview shadow at either end without allocating a window-sized layer.
       const float extent = frame.halfWidth + 2 * m_uiScale;
@@ -745,9 +896,6 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
       params.contentBounds.top = (std::min)(params.contentBounds.top, frame.top - m_uiScale);
     }
 
-    if (m_animMode) {
-      params.contentBounds.top -= 10.0f * m_uiScale; // Extra room for progress bar
-    }
     params.opacity = m_opacity;
 
     pRT->PushLayer(params, layer.Get());
@@ -802,25 +950,16 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
       const float s = m_uiScale;
       const int index = IsSeekingPhoto() && m_seekCount == count ? m_seekIndex : g_navigator.Index();
       const float x = PhotoSeek::Position(index, track.left, track.right, count);
-      const auto rail = PhotoSeek::RailAt(m_bgRect.rect.top, s, preview >= 0 && preview == index, IsSeekingPhoto());
-      // A neutral split rail leaves the theme accent for toggled toolbar actions.
-      auto capsule = [&](float left, float right, float height, float opacity) {
-          if (right <= left) return;
-          const float radius = (std::min)(right - left, height) / 2;
-          const auto rect = D2D1::RectF(left, rail.centerY - height / 2, right, rail.centerY + height / 2);
-          auto ink = tp.text;
-          ink.a *= opacity;
-          m_brushWork->SetColor(ink);
-          pRT->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), m_brushWork.Get());
-      };
-      capsule(track.left, x - rail.gapExtent, rail.thickness, 0.78f);
-      capsule(x + rail.gapExtent, track.right, rail.thickness, 0.26f);
-      capsule(x - rail.thumbWidth / 2, x + rail.thumbWidth / 2, rail.thumbHeight, 1.f);
+      const auto rail = PhotoSeek::RailAt(m_bgRect.rect.top, s, m_railHover, IsSeekingPhoto());
+      DrawPhotoRail(pRT, x, rail);
       if (showPreview) {
-        // Point to the prospective image without moving the current-image marker.
-        if (std::abs(px - x) > rail.gapExtent + 2 * s) {
-          capsule(px - s, px + s, 6 * s, 0.85f);
+        if (std::abs(px - x) > rail.dotRadius + 3 * s) {
+          auto ink = tp.accentText;
+          ink.a = .7f;
+          m_brushWork->SetColor(ink);
+          pRT->FillEllipse(D2D1::Ellipse(D2D1::Point2F(px, rail.centerY), 2*s, 2*s), m_brushWork.Get());
         }
+
         const float cx = frame.centerX, cy = frame.imageCenterY, bottom = frame.bottom;
         const auto panel = D2D1::RectF(cx - frame.halfWidth, frame.top, cx + frame.halfWidth, bottom);
         m_brushWork->SetColor(tp.shadow);
@@ -841,97 +980,28 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
           pRT->FillRoundedRectangle(D2D1::RoundedRect(slot, 5*s, 5*s), m_brushWork.Get());
         }
         wchar_t label[32];
-        swprintf_s(label, L"%d / %d", preview + 1, count);
+        if (m_previewWheel.Adjusting())
+          swprintf_s(label, L"%.0f%%", g_config.PhotoPreviewPercent);
+        else
+          swprintf_s(label, L"%d / %d", preview + 1, count);
         const auto box = D2D1::RectF(panel.left, frame.captionTop, panel.right, bottom);
         pRT->DrawText(label, static_cast<UINT32>(wcslen(label)), m_textFormatUI.Get(), box, m_brushIcon.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
       }
     }
 
-    // [v10.5] Animation Progress Bar - dynamic placement and thickness
-    if (m_animMode && m_animProgress >= 0.0f) {
-      float barLeft = m_bgRect.rect.left + 20.0f * m_uiScale;
-      float barRight = m_bgRect.rect.right - 20.0f * m_uiScale;
-      float barY = m_bgRect.rect.top - 1.0f * m_uiScale; // Draw outside the background rectangle
-      if (m_animProgressHover) barY -= 1.0f * m_uiScale; // Shift up slightly when hovered
-      float barW = barRight - barLeft;
-      float displayProgress = m_isDraggingProgress ? m_animSeekHoverProgress : m_animProgress;
-      float fillW = barW * displayProgress;
-      float lineThickness = m_animProgressHover ? 4.0f * m_uiScale : 2.0f * m_uiScale;
-      float halfH = lineThickness * 0.5f;
-      float cornerRadius = halfH;
-      
-      D2D1_RECT_F trackRect = D2D1::RectF(barLeft, barY - halfH, barRight, barY + halfH);
-      
-      // Track (subtle)
-      m_brushWork->SetColor(D2D1::ColorF(0.3f, 0.3f, 0.4f, 0.3f));
-      pRT->FillRoundedRectangle(D2D1::RoundedRect(trackRect, cornerRadius, cornerRadius), m_brushWork.Get());
-      
-      // Fill (theme accent when playing, caution orange when paused)
-      if (fillW > 0.5f) {
-        D2D1_COLOR_F accentColor = m_animPlaying
-          ? D2D1::ColorF(tp.accentFill.r, tp.accentFill.g, tp.accentFill.b, 0.88f)
-          : D2D1::ColorF(1.0f, 0.72f, 0.18f, 0.85f); // Caution orange when paused
-        m_brushWork->SetColor(accentColor);
-        
-        D2D1_RECT_F fillRect = D2D1::RectF(barLeft, barY - halfH, barLeft + fillW, barY + halfH);
-        pRT->FillRoundedRectangle(D2D1::RoundedRect(fillRect, cornerRadius, cornerRadius), m_brushWork.Get());
-        
-        // Playhead dot
-        float dotRadius = m_animProgressHover ? 4.0f * m_uiScale : 3.0f * m_uiScale;
-        D2D1_ELLIPSE dot = D2D1::Ellipse(D2D1::Point2F(barLeft + fillW, barY), dotRadius, dotRadius);
-        D2D1_COLOR_F dotColor = m_animPlaying
-          ? (m_animProgressHover ? tp.accentText : D2D1::ColorF(tp.accentFill.r, tp.accentFill.g, tp.accentFill.b, 0.95f))
-          : D2D1::ColorF(1.0f, 0.72f, 0.18f, 0.95f);
-        dotColor.a = 0.95f;
-        m_brushWork->SetColor(dotColor);
-        pRT->FillEllipse(dot, m_brushWork.Get());
+    // File selection owns the top edge. GIF frame selection lives beside playback.
+    if (ShowsFrameCounter() && m_textFormatUI) {
+      const auto& box = m_animProgressRect;
+      const bool active = m_animProgressHover || m_isDraggingProgress;
+      if (active) {
+        m_brushWork->SetColor(tp.accentSubtle);
+        pRT->FillRoundedRectangle(D2D1::RoundedRect(box, 6*m_uiScale, 6*m_uiScale), m_brushWork.Get());
       }
-      
-      // Frame Index Text (Show on hover)
-      if (m_totalFrames > 1 && m_animProgressHover) {
-        uint32_t displayFrame = m_currentFrame;
-        
-        // When paused, show the frame at the mouse cursor position
-        if (!m_animPlaying) {
-             const float clampedProgress = std::clamp(m_animSeekHoverProgress, 0.0f, 1.0f);
-             displayFrame = static_cast<uint32_t>(std::roundf(clampedProgress * static_cast<float>(m_totalFrames - 1)));
-             if (displayFrame >= m_totalFrames) displayFrame = m_totalFrames - 1;
-        }
-
-        wchar_t frameTxt[64];
-        swprintf_s(frameTxt, L"%u / %u", displayFrame + 1, m_totalFrames);
-        
-        // Draw text centered above the progress bar with a transparent background
-        if (m_textFormatUI && m_dwriteFactory) {
-            ComPtr<IDWriteTextLayout> textLayout;
-            if (SUCCEEDED(m_dwriteFactory->CreateTextLayout(frameTxt, (UINT32)wcslen(frameTxt), m_textFormatUI.Get(), 500.0f, 50.0f, &textLayout))) {
-                DWRITE_TEXT_METRICS metrics;
-                textLayout->GetMetrics(&metrics);
-                
-                float pillW = metrics.width + 16.0f * m_uiScale;
-                float pillH = 20.0f * m_uiScale;
-                float pillX = barLeft + (barW - pillW) * 0.5f;
-                float pillY = barY - pillH - 6.0f * m_uiScale;
-                
-                D2D1_RECT_F pillRect = D2D1::RectF(pillX, pillY, pillX + pillW, pillY + pillH);
-                
-                // Draw background pill
-                D2D1_COLOR_F tipBgBase = isLight 
-                    ? D2D1::ColorF(1.0f, 1.0f, 1.0f, g_config.GlassOsdOpacity / 100.0f)
-                    : D2D1::ColorF(0.15f, 0.15f, 0.15f, g_config.GlassOsdOpacity / 100.0f);
-                m_brushWork->SetColor(tipBgBase);
-                pRT->FillRoundedRectangle(D2D1::RoundedRect(pillRect, 4.0f * m_uiScale, 4.0f * m_uiScale), m_brushWork.Get());
-                
-                // Text color
-                D2D1_COLOR_F textColor = m_animPlaying
-                  ? D2D1::ColorF(tp.accentText.r, tp.accentText.g, tp.accentText.b, 0.95f) // Match active bar
-                  : D2D1::ColorF(1.0f, 0.72f, 0.18f, 0.95f); // Match paused bar
-                  
-                m_brushWork->SetColor(textColor);
-                pRT->DrawText(frameTxt, (UINT32)wcslen(frameTxt), m_textFormatUI.Get(), pillRect, m_brushWork.Get());
-            }
-        }
-      }
+      const unsigned frame = PhotoSeek::FrameAt(m_isDraggingProgress ? m_animSeekHoverProgress : m_animProgress, m_totalFrames);
+      wchar_t label[32];
+      swprintf_s(label, m_compactFrameCounter ? L"%u/%u" : L"%u / %u", frame + 1, m_totalFrames);
+      pRT->DrawText(label, static_cast<UINT32>(wcslen(label)), m_textFormatUI.Get(), box,
+                    active ? m_brushIconActive.Get() : m_brushIcon.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 
     for (const auto &btn : m_buttons) {
@@ -960,12 +1030,10 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
         pBrush = m_brushIconActive.Get();
       if (btn.id == ToolbarButtonID::AnimDirtyRect && m_animDirtyRect)
         pBrush = m_brushIconActive.Get();
-      if (btn.id == ToolbarButtonID::CropSave)
+      if (btn.id == ToolbarButtonID::CropSave || btn.id == ToolbarButtonID::CropApply)
         pBrush = m_brushIconActive.Get();
-      if (btn.id == ToolbarButtonID::CropApply && m_brushGreen)
-        pBrush = m_brushGreen.Get();
-      if (btn.id == ToolbarButtonID::CropCancel && m_brushRed)
-        pBrush = m_brushRed.Get();
+      if (btn.id == ToolbarButtonID::CropCancel)
+        pBrush = m_brushWarning.Get();
 
       // Scale down the vector icon to match original font sizes
       float targetSize = (btn.id == ToolbarButtonID::CompareExit) ? 14.0f * m_uiScale : 16.0f * m_uiScale;
@@ -1083,6 +1151,11 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
     }
   }
 
+  if (!activeTip && m_animProgressHover && !m_isDraggingProgress && m_animProgressRect.right > m_animProgressRect.left) {
+    activeTip = AppStrings::g.Toolbar_Tooltip_FrameCounter;
+    activeRect = m_animProgressRect;
+  }
+
   if (!activeTip && (m_animMode || m_slideshowMode) && m_animSpeedHover) {
     activeTip = AppStrings::g.Toolbar_Tooltip_AnimSpeed;
     activeRect = m_animSpeedRect;
@@ -1110,33 +1183,40 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
       size_t tipLen = wcslen(activeTip);
       ComPtr<IDWriteTextLayout> textLayout;
       float tipWidth = tipLen * 10.0f * m_uiScale + 16.0f * m_uiScale;
+      float tipHeight = 22.f * m_uiScale;
+      const float maxTextWidth = (std::max)(1.f, (std::min)(500.f * m_uiScale, m_layoutWidth - 26.f * m_uiScale));
       if (m_dwriteFactory) {
         m_dwriteFactory->CreateTextLayout(activeTip, (UINT32)tipLen,
-                                          tooltipFormat.Get(), 500.0f * m_uiScale,
-                                          40.0f * m_uiScale, &textLayout);
+                                          tooltipFormat.Get(), maxTextWidth,
+                                          80.f * m_uiScale, &textLayout);
         if (textLayout) {
-          DWRITE_TEXT_METRICS metrics;
-          textLayout->GetMetrics(&metrics);
-          tipWidth = metrics.width + 16.0f * m_uiScale;
+          DWRITE_TEXT_METRICS metrics{};
+          if (SUCCEEDED(textLayout->GetMetrics(&metrics))) {
+            tipWidth = metrics.width + 16.f * m_uiScale;
+            if (metrics.lineCount > 1) tipHeight = metrics.height + 6.f * m_uiScale;
+          }
         }
       }
-      float tipHeight = 22.0f * m_uiScale;
+      tipWidth = (std::min)(tipWidth, (std::max)(1.f, m_layoutWidth - 10.f * m_uiScale));
+      tipHeight = (std::min)(tipHeight, (std::max)(22.f * m_uiScale, m_bgRect.rect.top - 12.f * m_uiScale));
       float tipX = (activeRect.left + activeRect.right) / 2 - tipWidth / 2;
       float tipY = m_bgRect.rect.top - tipHeight - 8.0f * m_uiScale;
+      // In a tiny auto-sized window a normal tooltip can cover the entire
+      // animation. Leave the center clear while the frame tools are in use.
+      const float centerY = m_layoutHeight * .5f;
+      if (m_animMode && tipY < centerY + 12.f * m_uiScale)
+        tipY = (std::max)(4.f * m_uiScale, centerY - 12.f * m_uiScale - tipHeight);
+      tipX = (std::min)(tipX, m_layoutWidth - tipWidth - 5.f * m_uiScale);
       if (tipX < 5.0f * m_uiScale)
         tipX = 5.0f * m_uiScale;
       D2D1_RECT_F tipRect =
           D2D1::RectF(tipX, tipY, tipX + tipWidth, tipY + tipHeight);
-      ComPtr<ID2D1SolidColorBrush> tipBg;
-      D2D1_COLOR_F tipBgBase =
-          isLight ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.95f)
-                  : D2D1::ColorF(0.15f, 0.15f, 0.15f, 0.95f);
-      pRT->CreateSolidColorBrush(tipBgBase, &tipBg);
+      m_brushWork->SetColor(tp.tooltipBg);
       pRT->FillRoundedRectangle(
           D2D1::RoundedRect(tipRect, 4.0f * m_uiScale, 4.0f * m_uiScale),
-          tipBg.Get());
+          m_brushWork.Get());
       pRT->DrawText(activeTip, (UINT32)tipLen, tooltipFormat.Get(), tipRect,
-                    m_brushIcon.Get());
+                    m_brushIcon.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
   }
 }
@@ -1145,14 +1225,16 @@ bool Toolbar::OnMouseMove(float x, float y) {
   if (m_windowTooNarrow) return false;
   const auto& r = m_photoTrack;
   const int count = static_cast<int>(g_navigator.Count());
-  const int hover = IsVisible() && HitsPhotoTrack(r, x, y, m_uiScale)
+  const int hover = IsVisible() && !m_isDraggingProgress && HitsPhotoTrack(x, y)
       ? PhotoSeek::HoverIndex(x, r.left, r.right, count, g_navigator.Index(), PhotoSeek::ThumbHitRadius * m_uiScale) : -1;
   bool changed = m_photoHover != hover;
+  if (changed) EndPhotoPreviewResize();
   m_photoHover = hover;
+  if (!g_config.GlassUIAnimations) m_railHover = RailHoverTarget();
   bool stepHover = false, stepUpHover = false, stepDownHover = false;
   for (auto &btn : m_buttons) {
     bool wasHovered = btn.isHovered;
-    btn.isHovered = (btn.rect.right > 0 && x >= btn.rect.left && x < btn.rect.right && y >= btn.rect.top && y < btn.rect.bottom);
+    btn.isHovered = (!m_isDraggingProgress && btn.rect.right > 0 && x >= btn.rect.left && x < btn.rect.right && y >= btn.rect.top && y < btn.rect.bottom);
     if (btn.isHovered != wasHovered) changed = true;
   }
   if ((m_compareMode || m_overlayMode) && m_compareStepRect.right > m_compareStepRect.left) {
@@ -1182,34 +1264,16 @@ bool Toolbar::OnMouseMove(float x, float y) {
     m_animSpeedHover = sHover; m_animSpeedUpHover = sUpHover; m_animSpeedDownHover = sDownHover;
   }
   
-  bool progHover = false;
-  float newSeekHover = m_animSeekHoverProgress;
-  if (m_animMode && m_animProgressRect.right > m_animProgressRect.left) {
-      if ((x >= m_animProgressRect.left && x <= m_animProgressRect.right && y >= m_animProgressRect.top && y <= m_animProgressRect.bottom) || m_isDraggingProgress) {
-          progHover = true; // Still show hover highlight while dragging
-          newSeekHover = (x - m_animProgressRect.left) / (m_animProgressRect.right - m_animProgressRect.left);
-          newSeekHover = (std::max)(0.0f, (std::min)(1.0f, newSeekHover));
-      }
-  }
-  
-  if (progHover != m_animProgressHover || (progHover && !m_animPlaying && fabsf(newSeekHover - m_animSeekHoverProgress) > 0.0001f)) {
-      changed = true;
-  }
-  
+  const bool progHover = !IsSeekingPhoto() && (m_isDraggingProgress || HitsFrameCounter(x, y));
+  if (!progHover) m_frameWheelRemainder = 0;
+  if (progHover != m_animProgressHover) changed = true;
   m_animProgressHover = progHover;
-  m_animSeekHoverProgress = newSeekHover;
-  
+
   return changed;
 }
 
 bool Toolbar::OnClick(float x, float y, ToolbarButtonID &outId) {
   if (m_windowTooNarrow || !IsVisible()) return false;
-
-  // Progress bar click
-  if (m_animMode && m_animProgressHover) {
-    outId = ToolbarButtonID::AnimSeek;
-    return true;
-  }
 
   if (HitTest(x, y)) {
     if ((m_compareMode || m_overlayMode) && m_compareStepRect.right > m_compareStepRect.left) {
@@ -1232,11 +1296,6 @@ bool Toolbar::OnClick(float x, float y, ToolbarButtonID &outId) {
         m_animSpeedMult = (std::max)(0.25f, m_animSpeedMult - 0.25f);
         outId = ToolbarButtonID::AnimSpeedDown; return true;
       }
-    }
-    // Progress bar click
-    if (m_animMode && m_animProgressHover) {
-      outId = ToolbarButtonID::AnimSeek;
-      return true;
     }
     for (auto &btn : m_buttons) {
       if (btn.rect.right > 0 && x >= btn.rect.left && x < btn.rect.right && y >= btn.rect.top && y < btn.rect.bottom) {
@@ -1263,14 +1322,8 @@ bool Toolbar::HitTest(float x, float y) {
   // 1. Standard background capsule
   if (x >= m_bgRect.rect.left && x <= m_bgRect.rect.right && y >= m_bgRect.rect.top && y <= m_bgRect.rect.bottom) return true;
   
-  // 2. Animation progress bar (this area is floating outside the capsule)
-  if (m_animMode) {
-      if (x >= m_animProgressRect.left && x <= m_animProgressRect.right && 
-          y >= m_animProgressRect.top && y <= m_animProgressRect.bottom) {
-          return true;
-      }
-  }
-  
+  if (HitsPhotoTrack(x, y)) return true;
+
   return false;
 }
 
@@ -1283,10 +1336,7 @@ bool Toolbar::IsPointInTriggerZone(float x, float y, float winW, float winH, boo
   const float left = (std::max)(0.0f, m_bgRect.rect.left - padX);
   const float right = (std::min)(winW, m_bgRect.rect.right + padX);
 
-  float top = expanded ? (m_bgRect.rect.top - 36.0f * s) : (m_bgRect.rect.top - 8.0f * s);
-  if (expanded && m_animMode && m_animProgressRect.bottom > m_animProgressRect.top) {
-    top = (std::min)(top, m_animProgressRect.top - 24.0f * s);
-  }
+  float top = m_bgRect.rect.top - (expanded ? 36.f : PhotoSeek::HitAbove) * s;
   if (!expanded) {
     top = (std::max)(top, winH * 0.45f);
   }
@@ -1299,7 +1349,7 @@ bool Toolbar::IsPointInTriggerZone(float x, float y, float winW, float winH, boo
 }
 
 void Toolbar::SetVisible(bool visible, bool immediate) {
-  if (!visible) m_photoHover = -1;
+  if (!visible) ClearPhotoHover();
   if (m_cropMode) {
     m_targetVisible = true;
     m_opacity = 1.0f;
@@ -1334,12 +1384,14 @@ void Toolbar::SetVisible(bool visible, bool immediate) {
 bool Toolbar::UpdateAnimation() {
   const float target = m_targetVisible ? 1.0f : 0.0f;
   const float prevOpacity = m_opacity;
+  const float prevHover = m_railHover;
   if (!g_config.GlassUIAnimations) {
+    m_railHover = RailHoverTarget();
     m_opacity = target;
     m_lastAnimQpc = 0;
-    return fabsf(m_opacity - prevOpacity) > 0.0001f;
+    return m_railHover != prevHover || fabsf(m_opacity - prevOpacity) > 0.0001f;
   }
-  if (fabsf(m_opacity - target) <= 0.001f) {
+  if (!IsAnimating()) {
     m_opacity = target;
     m_lastAnimQpc = 0;
     return fabsf(m_opacity - prevOpacity) > 0.0001f;
@@ -1360,6 +1412,10 @@ bool Toolbar::UpdateAnimation() {
   }
   m_lastAnimQpc = now.QuadPart;
 
+  // Shared toolbar tick only. Progress and thumbnail positions never lag the pointer.
+  const float hoverStep = dt / .105f;
+  m_railHover += std::clamp(RailHoverTarget() - m_railHover, -hoverStep, hoverStep);
+
   constexpr float kFadeInDurationSec = 0.085f;
   constexpr float kFadeOutDurationSec = 0.110f;
   const float step = dt / (m_targetVisible ? kFadeInDurationSec : kFadeOutDurationSec);
@@ -1372,9 +1428,9 @@ bool Toolbar::UpdateAnimation() {
 
   if (fabsf(m_opacity - target) <= 0.001f) {
     m_opacity = target;
-    m_lastAnimQpc = 0;
+    if (m_railHover == RailHoverTarget()) m_lastAnimQpc = 0;
   }
-  return fabsf(m_opacity - prevOpacity) > 0.0001f;
+  return m_railHover != prevHover || fabsf(m_opacity - prevOpacity) > 0.0001f;
 }
 
 void Toolbar::SetLockState(bool locked) {
@@ -1481,6 +1537,11 @@ void Toolbar::SetSlideshowMode(bool enabled, bool playing) {
 }
 
 void Toolbar::SetAnimationMode(bool enabled, bool playing, bool dirtyRect, bool supportsDirtyRect) {
+  if (!enabled) {
+    m_totalFrames = 0;
+    m_animProgressHover = false;
+    m_frameWheelRemainder = 0;
+  }
   m_animMode = enabled;
   m_animDirtyRect = dirtyRect;
   if (!m_slideshowMode && !m_compareMode) {

@@ -88,22 +88,130 @@ TEST(PhotoSeek, DecodeFollowsPreviewSizeWithinGalleryLimit) {
     EXPECT_EQ(TargetPixels(PhotoSeek::PreferredImageWidth(2, 200), false), 384);
 }
 
-TEST(PhotoSeek, CompactRailAtDesktopScales) {
-    for (const float scale : {1.f, 1.25f, 1.5f, 1.75f, 2.f, 3.f}) {
-        const float top = 12.5f * scale;
-        const auto idle = PhotoSeek::RailAt(top, scale, false, false);
-        const auto hover = PhotoSeek::RailAt(top, scale, true, false);
-        const auto drag = PhotoSeek::RailAt(top, scale, false, true);
-        EXPECT_LT(idle.thumbWidth, hover.thumbWidth);
-        EXPECT_LT(hover.thumbWidth, drag.thumbWidth);
+TEST(PhotoSeek, PreviewWheelUsesSettingsStepsInBothDirections) {
+    PhotoSeek::PreviewWheel wheel;
+    float percent = wheel.Apply(100, WHEEL_DELTA, WHEEL_DELTA);
+    EXPECT_FLOAT_EQ(percent, 105);
+    EXPECT_TRUE(wheel.Adjusting());
+    percent = wheel.Apply(percent, 9 * WHEEL_DELTA, WHEEL_DELTA);
+    EXPECT_FLOAT_EQ(percent, 150);
+    EXPECT_FLOAT_EQ(wheel.Apply(percent, -2 * WHEEL_DELTA, WHEEL_DELTA), 140);
+    EXPECT_TRUE(wheel.Reset());
+    EXPECT_FALSE(wheel.Adjusting());
+}
+
+TEST(PhotoSeek, PreviewWheelAccumulatesFineDeltasOnlyWithinGesture) {
+    PhotoSeek::PreviewWheel wheel;
+    EXPECT_FLOAT_EQ(wheel.Apply(100, 60, WHEEL_DELTA), 100);
+    EXPECT_FALSE(wheel.Reset());
+    EXPECT_FLOAT_EQ(wheel.Apply(100, 60, WHEEL_DELTA), 100);
+    EXPECT_FLOAT_EQ(wheel.Apply(100, 30, WHEEL_DELTA), 100);
+    EXPECT_FLOAT_EQ(wheel.Apply(100, 30, WHEEL_DELTA), 105);
+    EXPECT_FLOAT_EQ(wheel.Apply(105, -150, WHEEL_DELTA), 100);
+    EXPECT_FLOAT_EQ(wheel.Apply(100, -90, WHEEL_DELTA), 95);
+}
+
+TEST(PhotoSeek, PreviewWheelDoesNotCarryExcessPastLimit) {
+    PhotoSeek::PreviewWheel wheel;
+    EXPECT_FLOAT_EQ(wheel.Apply(195, 350, WHEEL_DELTA), 200);
+    EXPECT_FLOAT_EQ(wheel.Apply(200, 60, WHEEL_DELTA), 200);
+    EXPECT_FLOAT_EQ(wheel.Apply(200, -WHEEL_DELTA, WHEEL_DELTA), 195);
+    EXPECT_FLOAT_EQ(wheel.Apply(195, -32768, WHEEL_DELTA), 75);
+    EXPECT_FLOAT_EQ(wheel.Apply(75, -60, WHEEL_DELTA), 75);
+    EXPECT_FLOAT_EQ(wheel.Apply(75, WHEEL_DELTA, WHEEL_DELTA), 80);
+}
+
+TEST(PhotoSeek, PreviewWheelKeepsSelectionAndCaptionAnchored) {
+    PhotoSeek::PreviewWheel wheel;
+    const auto before = PhotoSeek::LayoutPreview(320, 640, 380, 1, 100);
+    const float percent = wheel.Apply(100, 10 * WHEEL_DELTA, WHEEL_DELTA);
+    const auto after = PhotoSeek::LayoutPreview(320, 640, 380, 1, percent);
+    EXPECT_EQ(before.centerX, after.centerX);
+    EXPECT_EQ(before.captionTop, after.captionTop);
+    EXPECT_EQ(before.bottom, after.bottom);
+    EXPECT_FLOAT_EQ(after.halfWidth * 2, 240);
+    EXPECT_GT(after.imageHeight, before.imageHeight);
+}
+
+TEST(PhotoSeek, DotStaysCenteredOnTopEdgeAndClearOfButtons) {
+    for (const float scale : {.75f, 1.f, 1.25f, 1.5f, 1.75f, 2.f, 3.f, 4.f}) {
+        const float top = std::round(12.5f * scale);
+        const auto idle = PhotoSeek::RailAt(top, scale, 0, false);
+        const auto hover = PhotoSeek::RailAt(top, scale, 1, false);
+        const auto drag = PhotoSeek::RailAt(top, scale, 0, true);
+        EXPECT_LT(idle.dotRadius, hover.dotRadius);
+        EXPECT_LT(hover.dotRadius, drag.dotRadius);
         for (const auto& rail : {idle, hover, drag}) {
             EXPECT_EQ(idle.centerY, rail.centerY);
             const float edge = rail.centerY - rail.thickness / 2;
-            EXPECT_EQ(edge, std::round(edge));
-            EXPECT_GT(rail.gapExtent, rail.thumbWidth / 2);
-            EXPECT_LE(rail.thumbWidth / 2, PhotoSeek::ThumbHitRadius * scale);
-            EXPECT_GT(rail.centerY - rail.thumbHeight / 2, top + 2 * scale);
-            EXPECT_LT(rail.centerY + rail.thumbHeight / 2, top + 19 * scale);
+            EXPECT_EQ(edge, top);
+            EXPECT_LE(rail.dotRadius, PhotoSeek::ThumbHitRadius * scale);
+            EXPECT_GT(rail.centerY - rail.dotRadius - rail.ring / 2, top - PhotoSeek::HitAbove * scale);
+            EXPECT_LT(rail.centerY + rail.dotRadius + rail.ring / 2, top + 8 * scale);
         }
+    }
+}
+
+TEST(PhotoSeek, ShouldersAreTangentAndNarrowContinuously) {
+    for (float r : {16.5f, 22.f, 30.f, 44.f, 60.f, 88.f}) {
+        const float width = std::round(2.f * r / 22.f);
+        const auto start = PhotoSeek::Shoulder(0, r, width);
+        const auto end = PhotoSeek::Shoulder(1, r, width);
+        EXPECT_NEAR(std::hypot(r - start.x, r - start.y), r, .0001f);
+        EXPECT_NEAR((r - start.x) * start.dx + (r - start.y) * start.dy, 0, .001f);
+        EXPECT_FLOAT_EQ(end.x, r);
+        EXPECT_FLOAT_EQ(end.y, width);
+        EXPECT_FLOAT_EQ(end.dy, 0);
+        float last = -.001f;
+        for (int i = 0; i <= 100; ++i) {
+            const auto p = PhotoSeek::Shoulder(i * .01f, r, width);
+            const float distance = r - std::hypot(r - p.x, r - p.y);
+            EXPECT_GE(distance, last);
+            EXPECT_LE(distance, width + .0001f);
+            EXPECT_GT(p.dx, 0);
+            EXPECT_LE(p.dy, .0001f);
+            last = distance;
+        }
+    }
+}
+
+TEST(PhotoSeek, FrameStepWrapsInBothDirectionsIncludingBatchedInput) {
+    EXPECT_EQ(PhotoSeek::OffsetFrame(0, -1, 0), 0u);
+    EXPECT_EQ(PhotoSeek::OffsetFrame(0, 1, 1), 0u);
+    for (unsigned count : {2u, 15u, 380u, 10000u}) {
+        EXPECT_EQ(PhotoSeek::OffsetFrame(0, -1, count), count - 1);
+        EXPECT_EQ(PhotoSeek::OffsetFrame(count - 1, 1, count), 0u);
+        EXPECT_EQ(PhotoSeek::OffsetFrame(1, -int(count) * 2 - 2, count), count - 1);
+        EXPECT_EQ(PhotoSeek::OffsetFrame(0, int(count) * 2 + 1, count), 1u);
+        EXPECT_EQ(PhotoSeek::OffsetFrame(PhotoSeek::OffsetFrame(1, -273, count), 273, count), 1u);
+    }
+}
+
+TEST(PhotoSeek, SmallGifKeepsDirectoryAccessAndFrameControls) {
+    for (const float s : {.75f, 1.f, 1.25f, 1.5f, 2.f, 3.f, 4.f}) {
+        const float h = 152.f * s; // minimum viewer height
+        EXPECT_TRUE(PhotoSeek::HasRailSpace((86.f - 44.f) * s, h, s));
+        EXPECT_FALSE(PhotoSeek::HasRailSpace(8.f * s, h, s));
+        EXPECT_FALSE(PhotoSeek::HasRailSpace(90.f * s, 110.f * s, s));
+        for (unsigned count : {2u, 15u, 380u, 999u}) {
+            const float compact = PhotoSeek::FrameCounterWidth(count, true);
+            const float capsule = (2 * 10 + 3 * 24 + 3 * 2 + compact) * s;
+            EXPECT_LE(capsule, 152.f * s);
+            EXPECT_TRUE(PhotoSeek::HasRailSpace(capsule - 44.f * s, h, s));
+            EXPECT_EQ(PhotoSeek::FrameAt(PhotoSeek::FrameProgress((compact-1)*s, 0, compact*s, s), count), count - 1);
+        }
+    }
+}
+
+TEST(PhotoSeek, FrameCounterKeepsBothEndsReachableAndNumbersStable) {
+    EXPECT_EQ(PhotoSeek::FrameCounterWidth(1), 0);
+    for (unsigned count : {2u, 15u, 380u, 10000u}) {
+        const float w = PhotoSeek::FrameCounterWidth(count);
+        EXPECT_GE(w, 46);
+        EXPECT_EQ(PhotoSeek::FrameAt(PhotoSeek::FrameProgress(-40, 0, w, 1), count), 0u);
+        EXPECT_EQ(PhotoSeek::FrameAt(PhotoSeek::FrameProgress(w - 1, 0, w, 1), count), count - 1);
+        EXPECT_EQ(PhotoSeek::FrameAt(PhotoSeek::FrameProgress(w / 2, 0, w, 1), count), count / 2);
+        for (unsigned i = 0; i < count; ++i)
+            EXPECT_EQ(PhotoSeek::FrameAt(float(i) / (count - 1), count), i);
     }
 }

@@ -32,6 +32,7 @@ enum class OptionType {
     ComboBox, 
     ActionButton,
     DualActionButton,
+    AccentPicker,
     CustomColorRow, 
     Input,
     Header, 
@@ -236,6 +237,8 @@ private:
     void CancelSliderInputState();
     
     void DrawToggle(ID2D1DeviceContext* pRT, const D2D1_RECT_F& rect, bool isOn, bool isHovered);
+    void DrawAccentPicker(ID2D1DeviceContext* rt, SettingsItem& item, const D2D1_RECT_F& rect, bool focused);
+    void PickAccent(int option);
     void DrawSlider(ID2D1DeviceContext *pRT, const D2D1_RECT_F &rect, float val,
                     float minV, float maxV, bool isHovered,
                     const wchar_t* format = nullptr, bool isDisabled = false,

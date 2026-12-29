@@ -1,27 +1,70 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 namespace PhotoSeek {
-// The visible rail aligns with the outer icons. Keep the wider hit area
-// independent of the narrow playhead, including at the first and last image.
-inline constexpr float EndPadding = 15.f;
+// The handle travels between the two tangency points. The shoulder beyond
+// each endpoint remains clickable, without taking space from the buttons.
 inline constexpr float ThumbHitRadius = 5.f;
-inline constexpr float RailOffset = 12.f;
+inline constexpr float HitAbove = 10.f;
+inline constexpr float HitBelow = 6.f;
 
 struct Rail {
-    float centerY, thickness;
-    float thumbWidth, thumbHeight;
-    float gapExtent;
+    float centerY, thickness, dotRadius, ring;
 };
 
-inline Rail RailAt(float top, float scale, bool overThumb, bool dragging) {
-    // Snap the horizontal edges, not the index. Keep a sharp rail at fractional DPI.
-    const float thickness = std::round(2.f * scale);
-    const float center = std::round(top + RailOffset * scale - thickness / 2) + thickness / 2;
-    const float width = (dragging ? 5.f : overThumb ? 4.f : 3.f) * scale;
-    return {center, thickness, width, (dragging || overThumb ? 12.f : 10.f) * scale,
-            width / 2 + 2.5f * scale};
+inline float Smooth(float t) { return t * t * (3.f - 2.f * t); }
+
+inline Rail RailAt(float top, float scale, float hover, bool dragging) {
+    const float thickness = (std::max)(1.f, std::round(2.f * scale));
+    const float radius = dragging ? 5.f : 3.85f + .7f * Smooth(std::clamp(hover, 0.f, 1.f));
+    return {top + thickness / 2, thickness, radius * scale, (std::max)(1.f, 1.05f * scale)};
+}
+
+// Outer boundary is the capsule. The inner edge approaches it along the
+// circle normal with zero change in width at both ends. Tangents are with
+// respect to t, for the cubic segments used by Direct2D.
+struct ShoulderPoint { float x, y, dx, dy; };
+
+inline ShoulderPoint Shoulder(float t, float radius, float thickness) {
+    constexpr float sweep = 1.23f;
+    const float a = (1.f - t) * sweep;
+    const float u = std::sin(a), v = std::cos(a);
+    const float r = radius - thickness * Smooth(t);
+    const float d = thickness * 6.f * t * (1.f - t);
+    return {radius - r * u, radius - r * v, sweep * r * v + d * u, -sweep * r * u + d * v};
+}
+
+// A two-button capsule still has a useful straight run at the minimum window
+// size. Test the available travel, independent of how many actions are shown.
+inline bool HasRailSpace(float travel, float availableHeight, float scale) {
+    return travel >= 40.f * scale && availableHeight >= 130.f * scale;
+}
+
+inline float FrameCounterWidth(unsigned count, bool compact = false) {
+    if (count < 2) return 0;
+    int digits = 1;
+    for (; count >= 10; count /= 10) ++digits;
+    if (compact) return (std::max)(38.f, 12.f + 14.f * digits);
+    return (std::max)(46.f, 24.f + 14.f * digits);
+}
+
+inline float FrameProgress(float x, float left, float right, float scale) {
+    // A small dead zone at each end makes the first and last frame reachable.
+    const float inset = 4.f * scale;
+    return right > left + 2 * inset ? std::clamp((x - left - inset) / (right - left - 2 * inset), 0.f, 1.f) : 0.f;
+}
+
+inline unsigned FrameAt(float progress, unsigned total) {
+    return total < 2 ? 0u : static_cast<unsigned>(std::round(
+        double(std::clamp(progress, 0.f, 1.f)) * (total - 1)));
+}
+
+inline unsigned OffsetFrame(unsigned current, int steps, unsigned total) {
+    if (total < 2) return 0;
+    const auto offset = std::int64_t(steps) % total;
+    return static_cast<unsigned>((std::int64_t(current) + offset + total) % total);
 }
 
 inline int IndexAt(float x, float left, float right, int count) {
@@ -45,11 +88,41 @@ inline int HoverIndex(float x, float left, float right, int count, int current, 
 inline constexpr float PreviewMinPercent = 75.f;
 inline constexpr float PreviewMaxPercent = 200.f;
 inline constexpr float PreviewDefaultPercent = 100.f;
+inline constexpr float PreviewStepPercent = 5.f;
 
 inline float PreviewPercent(float value) {
     return std::isfinite(value) ? std::clamp(value, PreviewMinPercent, PreviewMaxPercent)
                                 : PreviewDefaultPercent;
 }
+
+// Keep fractional wheel input local to one Ctrl+wheel gesture. Discard
+// outward motion at a limit so that reversing works on the very next notch.
+class PreviewWheel {
+    int remainder = 0;
+    bool adjusting = false;
+
+public:
+    bool Adjusting() const { return adjusting; }
+
+    float Apply(float percent, int delta, int unitsPerNotch) {
+        if (!delta || unitsPerNotch <= 0) return percent;
+        const int total = remainder + delta;
+        const int steps = total / unitsPerNotch;
+        remainder = total % unitsPerNotch;
+        if (steps) adjusting = true;
+        const float next = PreviewPercent(percent + steps * PreviewStepPercent);
+        if ((next == PreviewMaxPercent && remainder > 0) ||
+            (next == PreviewMinPercent && remainder < 0)) remainder = 0;
+        return next;
+    }
+
+    bool Reset() {
+        const bool wasAdjusting = adjusting;
+        adjusting = false;
+        remainder = 0;
+        return wasAdjusting;
+    }
+};
 
 inline float PreferredImageWidth(float scale, float percent) {
     return (160 * PreviewPercent(percent) / 100 - 12) * scale;

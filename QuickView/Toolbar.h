@@ -5,6 +5,7 @@
 #include <cstdint>
 #include "GeekGlass.h"
 #include "GeekIconLibrary.h"
+#include "PhotoSeek.h"
 
 // IDs for button actions
 enum class ToolbarButtonID {
@@ -35,7 +36,6 @@ enum class ToolbarButtonID {
     AnimDirtyRect,
     AnimSpeedUp,
     AnimSpeedDown,
-    AnimSeek,
     // Overlay (Tracing) mode
     OverlayAlphaUp,
     OverlayAlphaDown,
@@ -74,6 +74,16 @@ public:
 
     void Init(ID2D1RenderTarget* pRT);
     int PhotoPreviewIndex() const { return IsSeekingPhoto() ? m_seekIndex : m_photoHover; }
+    bool OnPhotoPreviewWheel(float x, float y, int delta, float& percent);
+    bool OnFrameWheel(float x, float y, int delta, int& steps);
+    bool ShowsFrameCounter() const {
+        return IsVisible() && m_animMode && m_totalFrames > 1 && m_animProgressRect.right > m_animProgressRect.left;
+    }
+    bool HitsFrameCounter(float x, float y) const;
+    bool HitsPhotoTrack(float x, float y) const;
+    bool BeginFrameSeek(float x, float y);
+    bool UpdateFrameSeek(float x);
+    bool EndPhotoPreviewResize() { return m_previewWheel.Reset(); }
     bool BeginPhotoSeek(float x, float y);
     bool UpdatePhotoSeek(float x);
     int EndPhotoSeek();
@@ -86,22 +96,19 @@ public:
     bool OnMouseMove(float x, float y);
     bool OnClick(float x, float y, ToolbarButtonID& outId);
     bool HitTest(float x, float y); // New method to check if point is on toolbar
-    bool GetAnimSeekTarget(float& outProgress) const { 
-        if (m_animProgressHover) { outProgress = m_animSeekHoverProgress; return true; }
-        return false;
-    }
+    float FrameSeekProgress() const { return m_animSeekHoverProgress; }
     
     bool IsVisible() const { return m_opacity > 0.0f; }
     bool GetTargetVisible() const { return m_targetVisible; }
     bool IsAnimating() const {
         const float target = m_targetVisible ? 1.0f : 0.0f;
-        return fabsf(m_opacity - target) > 0.001f;
+        return fabsf(m_opacity - target) > 0.001f || m_railHover != RailHoverTarget();
     }
     bool IsInteractable() const {
         return !m_windowTooNarrow && (m_targetVisible || m_opacity >= 0.15f);
     }
     void SetVisible(bool visible, bool immediate = false);
-    void HideImmediately() { m_opacity = 0.0f; m_targetVisible = false; m_lastAnimQpc = 0; }
+    void HideImmediately() { ClearPhotoHover(); m_opacity = 0.0f; m_targetVisible = false; m_lastAnimQpc = 0; }
     bool IsPinned() const { return m_isPinned; }
     void TogglePin() { m_isPinned = !m_isPinned; }
     void SetPinned(bool pinned) { m_isPinned = pinned; }
@@ -139,13 +146,10 @@ public:
     void SetSlideshowMode(bool enabled, bool playing = true);
     bool IsSlideshowMode() const { return m_slideshowMode; }
     void SetAnimProgress(float progress) { m_animProgress = progress; }
-    void SetAnimFrameInfo(uint32_t currentFrame, uint32_t totalFrames) { 
-        m_currentFrame = currentFrame; 
-        m_totalFrames = totalFrames; 
-    }
+    void SetAnimFrameCount(uint32_t totalFrames) { m_totalFrames = totalFrames; }
     float GetAnimSpeedMult() const { return m_animSpeedMult; }
     void SetAnimSpeedMult(float mult) { m_animSpeedMult = mult; }
-    void SetDraggingProgress(bool dragging) { m_isDraggingProgress = dragging; }
+    void EndFrameSeek() { m_isDraggingProgress = false; m_animProgressHover = false; }
 
     // [Overlay Mode]
     void SetOverlayMode(bool enabled);
@@ -196,7 +200,6 @@ private:
     bool m_animDirtyRect = false;
     int  m_overlayAlphaPercent = 50;
     float m_animProgress = 0.0f;
-    uint32_t m_currentFrame = 0;
     uint32_t m_totalFrames = 0;
     float m_animSpeedMult = 1.0f;
     float m_minRequiredWidth = 0.0f;
@@ -221,6 +224,14 @@ private:
     bool m_animSpeedDownHover = false;
     
     D2D1_RECT_F m_photoTrack = {};
+    PhotoSeek::PreviewWheel m_previewWheel;
+    void ClearPhotoHover() { m_photoHover = -1; m_previewWheel.Reset(); m_railHover = 0; }
+    float RailHoverTarget() const { return m_photoHover >= 0 ? 1.f : 0.f; }
+    float m_railHover = 0;
+    ComPtr<ID2D1PathGeometry> m_railGeometry;
+    ComPtr<ID2D1LinearGradientBrush> m_railInk;
+    uint32_t m_railRgb = 0;
+    void DrawPhotoRail(ID2D1RenderTarget* rt, float x, const PhotoSeek::Rail& rail);
     int m_photoHover = -1;
     int m_seekCount = 0;
     int m_seekIndex = -1;
@@ -228,8 +239,10 @@ private:
     bool m_multiplePhotos = false;
     float m_layoutWidth = 0, m_layoutHeight = 0;
 
-    // Progress bar interaction
+    // GIF frame counter, separate from the directory rail.
     D2D1_RECT_F m_animProgressRect = {};
+    bool m_compactFrameCounter = false;
+    int m_frameWheelRemainder = 0;
     bool m_animProgressHover = false;
     bool m_isDraggingProgress = false;
     float m_animSeekHoverProgress = 0.0f;
@@ -241,8 +254,6 @@ private:
     ComPtr<ID2D1SolidColorBrush> m_brushIconDisabled;
     ComPtr<ID2D1SolidColorBrush> m_brushWarning;
     ComPtr<ID2D1SolidColorBrush> m_brushHover;
-    ComPtr<ID2D1SolidColorBrush> m_brushGreen;
-    ComPtr<ID2D1SolidColorBrush> m_brushRed;
     ComPtr<ID2D1SolidColorBrush> m_brushWork;
     
     ComPtr<IDWriteTextFormat> m_textFormatUI;

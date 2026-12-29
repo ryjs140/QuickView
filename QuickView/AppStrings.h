@@ -740,6 +740,9 @@ namespace AppStrings {
         const wchar_t* Settings_Label_AccentColor = nullptr;
         const wchar_t* Settings_Option_AccentSystem = nullptr;
         const wchar_t* Settings_Option_AccentCustom = nullptr;
+        const wchar_t* Settings_Label_AccentPicker = nullptr;
+        const wchar_t* Settings_Back = nullptr;
+        const wchar_t* Toolbar_Tooltip_FrameCounter = nullptr;
         const wchar_t* Settings_Label_WindowBorderAccent = nullptr;
         const wchar_t* Settings_Option_BorderFollowSystem = nullptr;
         const wchar_t* Settings_Option_BorderAccent = nullptr;

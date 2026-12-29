@@ -575,7 +575,9 @@ void PrintPreviewUI::Render(ID2D1DeviceContext* ctx, float winW, float winH) {
     } else {
         // Fallback for empty image
         ComPtr<ID2D1SolidColorBrush> imgBrush;
-        ctx->CreateSolidColorBrush(D2D1::ColorF(0.2f, 0.4f, 0.8f, 0.5f), &imgBrush);
+        auto placeholder = QuickView::UI::Theme::GetThemePalette().accentFill;
+        placeholder.a = .5f;
+        ctx->CreateSolidColorBrush(placeholder, &imgBrush);
         ctx->FillRectangle(paperRect, imgBrush.Get());
     }
     

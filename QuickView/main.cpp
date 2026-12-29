@@ -185,7 +185,7 @@ static bool g_startupDwmTransitionSuppressed = true;
 static const wchar_t* g_szClassName = L"QuickViewClass";
 static const wchar_t* g_szWindowTitle = L"QuickView";
 
-void HandleAnimFrameStep(HWND hwnd, bool forward); // [v10.5] fwd decl
+static void StepAnimationFrames(HWND hwnd, int steps);
 void PerformAnimSeek(HWND hwnd, float targetProgress);
 void RequestRepaint(QuickView::PaintLayer layer);
 static std::unique_ptr<CRenderEngine> g_renderEngine;
@@ -277,19 +277,23 @@ struct AsyncSeekRequest {
     float targetProgress = -1.0f;
     std::shared_ptr<QuickView::IAnimationDecoder> animator;
     HWND hwnd = nullptr;
+    uint64_t sequence = 0;
 };
 
 static std::mutex g_asyncSeekMutex;
 static std::condition_variable g_asyncSeekCV;
 static AsyncSeekRequest g_asyncSeekReq;
 static bool g_asyncSeekThreadStarted = false;
-float g_pendingAsyncSeekTarget = -1.0f;
+static float g_pendingAsyncSeekTarget = -1.0f;
+static std::weak_ptr<QuickView::IAnimationDecoder> g_pendingSeekAnimator;
+static uint64_t g_seekSequence = 0;
 
 std::mutex g_animatorMutex;
 
 struct AsyncSeekResult {
     std::shared_ptr<QuickView::RawImageFrame> nextFrame;
     float requestedProgress = -1.0f;
+    uint64_t sequence = 0;
 };
 static AsyncSeekResult g_asyncSeekRes;
 static std::mutex g_asyncSeekResMutex;
@@ -303,14 +307,16 @@ static void EnsureAsyncSeekThread() {
             {
                 std::unique_lock<std::mutex> lock(g_asyncSeekMutex);
                 g_asyncSeekCV.wait(lock, []{ return g_asyncSeekReq.targetProgress >= 0.0f; });
-                req = g_asyncSeekReq;
+                // Release the decoder after the worker is done, even if no
+                // further seek ever arrives for this (possibly large) file.
+                req = std::move(g_asyncSeekReq);
                 g_asyncSeekReq.targetProgress = -1.0f; // Consume
             }
             
             if (req.animator && req.hwnd) {
                 uint32_t total = req.animator->GetTotalFrames();
                 if (total > 1) {
-                    uint32_t targetFrame = (uint32_t)(std::round(req.targetProgress * (total - 1)));
+                    uint32_t targetFrame = PhotoSeek::FrameAt(req.targetProgress, total);
                     std::shared_ptr<QuickView::RawImageFrame> nextFrame;
                     {
                         std::lock_guard<std::mutex> animLock(g_animatorMutex);
@@ -321,6 +327,7 @@ static void EnsureAsyncSeekThread() {
                         std::lock_guard<std::mutex> resLock(g_asyncSeekResMutex);
                         g_asyncSeekRes.nextFrame = nextFrame;
                         g_asyncSeekRes.requestedProgress = req.targetProgress;
+                        g_asyncSeekRes.sequence = req.sequence;
                     }
                     PostMessageW(req.hwnd, WM_APP + 22, 0, 0); // WM_ANIM_SEEK_READY
                 }
@@ -8239,12 +8246,14 @@ static void SyncToolbarHoverFromCursor(HWND hwnd) {
     if (insideClient) {
         UpdateToolbarInteractionAtClientPt(hwnd, pt, winW, winH);
         if (g_toolbar.OnMouseMove(static_cast<float>(pt.x), static_cast<float>(pt.y))) {
+            SyncToolbarTimer(hwnd);
             SchedulePhotoPreview(hwnd);
             RequestRepaint(PaintLayer::Static);
         }
     } else {
         RequestToolbarHide(hwnd, true);
         if (g_toolbar.OnMouseMove(-9999.0f, -9999.0f)) {
+            SyncToolbarTimer(hwnd);
             RequestRepaint(PaintLayer::Static);
         }
     }
@@ -9701,6 +9710,7 @@ static void EnsureThumbMgrInitialized(HWND hwnd) {
 
 // Resolve Explorer paths only after the pointer settles. The render path is cache-only.
 static constexpr UINT_PTR TIMER_PHOTO_PREVIEW = 3017;
+static constexpr UINT_PTR TIMER_PHOTO_PREVIEW_SAVE = 3018;
 
 static int PhotoPreviewPixels() {
     return QuickView::Gallery::TargetPixels(
@@ -10116,7 +10126,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
     g_toolbar.SetLockState(g_runtime.LockWindowSize);
     g_toolbar.SetExifState(g_runtime.ShowInfoPanel);
     g_toolbar.SetPinned(g_config.LockBottomToolbar); // Lock toolbar from config
-    if (g_config.LockBottomToolbar) g_toolbar.SetVisible(true);
+    // A pinned toolbar is part of the first frame. No mouse move or animation
+    // tick is guaranteed between startup and the first paint.
+    if (g_config.LockBottomToolbar) g_toolbar.SetVisible(true, true);
     
     if (g_isBootingWithImage) {
         SetTimer(hwnd, TIMER_ID_STARTUP_SHOW, 1500, nullptr); // Safe 1500ms failsafe timeout for huge/RAW images
@@ -10467,6 +10479,7 @@ static inline bool IsInTopHotspot(POINT pt, float winW, float winH) {
 
 static inline int HitTestEdgeNavZone(HWND hwnd, POINT pt, float winW, float winH) {
     if (g_imagePath.empty() || !g_config.EdgeNavClick || winW <= 50.0f || winH <= 100.0f) return 0;
+    if (g_toolbar.HitTest((float)pt.x, (float)pt.y)) return 0;
     if (g_gallery.IsVisible() && g_gallery.GetMode() == GalleryMode::FullGrid) return 0;
     if (IsCompareModeActive()) {
         if (g_config.DisableEdgeNavInCompare || !AppContext::GetInstance().CompareCtrl) return 0;
@@ -13127,6 +13140,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 }
             }
         } else if (LOWORD(wParam) == WA_INACTIVE) {
+            if (g_toolbar.EndPhotoPreviewResize()) RequestRepaint(PaintLayer::Static);
             ViewPan_Stop(hwnd, true);
 
             // User switched away to another window/application -> invalidate clean desktop restore
@@ -13327,34 +13341,53 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
     // [Async Anim Seek]
     case WM_APP + 22: { // WM_ANIM_SEEK_READY
-        extern float g_pendingAsyncSeekTarget;
-        g_pendingAsyncSeekTarget = -1.0f; // Clear pending state
-        
         std::shared_ptr<QuickView::RawImageFrame> nextFrame;
         float prog = 0.0f;
         {
             std::lock_guard<std::mutex> resLock(g_asyncSeekResMutex);
-            nextFrame = g_asyncSeekRes.nextFrame;
+            nextFrame = std::move(g_asyncSeekRes.nextFrame);
+            if (g_asyncSeekRes.sequence != g_seekSequence || g_pendingAsyncSeekTarget < 0.f) return 0;
             prog = g_asyncSeekRes.requestedProgress;
         }
+        g_pendingAsyncSeekTarget = -1.f;
+        // A slow decode must not overwrite a newer selection or a different file.
+        const auto& currentAnimator = GetPaneContext(PaneSlot::Primary).resource.animator;
+        if (!currentAnimator || g_pendingSeekAnimator.lock() != currentAnimator || g_animPlaying)
+            return 0;
         
         if (nextFrame && nextFrame->pixels) {
             ComPtr<ID2D1Bitmap> newBitmap;
-            if (SUCCEEDED(g_renderEngine->UploadRawFrameToGPU(*nextFrame, &newBitmap))) {
+            if (SUCCEEDED(UploadFrameForSlot(hwnd, PaneSlot::Primary, *nextFrame, &newBitmap)) && newBitmap) {
                 GetPaneContext(PaneSlot::Primary).resource.bitmap = newBitmap;
                 GetPaneContext(PaneSlot::Primary).resource.frameMeta = nextFrame->frameMeta;
                 GetPaneContext(PaneSlot::Primary).currentFrame = nextFrame;
 
                 // Update Surface but defer DComp Commit to OnPaint to avoid stuttering
-                RenderImageToDComp(hwnd, GetPaneContext(PaneSlot::Primary).resource, true);
+                if (IsCompareModeActive()) {
+                    auto& left = GetPaneContext(PaneSlot::Left);
+                    if (left.valid && left.resource.animator == currentAnimator) {
+                        ComPtr<ID2D1Bitmap> bitmap;
+                        if (SUCCEEDED(UploadFrameForSlot(hwnd, PaneSlot::Left, *nextFrame, &bitmap)) && bitmap) {
+                            left.resource.bitmap = bitmap;
+                            left.resource.frameMeta = nextFrame->frameMeta;
+                            left.currentFrame = nextFrame;
+                        }
+                    }
+                    MarkCompareDirty();
+                } else {
+                    RenderImageToDComp(hwnd, GetPaneContext(PaneSlot::Primary).resource, true);
+                }
                 RequestRepaint(PaintLayer::Image | PaintLayer::Dynamic | PaintLayer::Static);
                 
                 // Only overwrite progress if user isn't currently dragging
                 if (!g_toolbar.IsSeekingPhoto() && !g_isDraggingAnimSeek) {
                     g_toolbar.SetAnimProgress(prog);
                 }
+                return 0;
             }
         }
+        // A failed seek leaves the previous bitmap visible. Restore its number.
+        RequestRepaint(PaintLayer::Static);
         return 0;
     }
     case WM_SR_PROGRESS: {
@@ -14066,6 +14099,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
     }
 
     case WM_TIMER: {
+        if (wParam == TIMER_PHOTO_PREVIEW_SAVE) {
+            KillTimer(hwnd, TIMER_PHOTO_PREVIEW_SAVE);
+            SaveConfig();
+            return 0;
+        }
         if (wParam == TIMER_PHOTO_PREVIEW) {
             KillTimer(hwnd, TIMER_PHOTO_PREVIEW);
             const int index = g_toolbar.PhotoPreviewIndex();
@@ -14853,6 +14891,14 @@ case WM_DESTROY: {
     
      // Mouse Interaction
      case WM_MOUSEMOVE: {
+          if (g_isDraggingAnimSeek) {
+              if (g_toolbar.UpdateFrameSeek(GET_X_LPARAM(lParam))) {
+                  PerformAnimSeek(hwnd, g_toolbar.FrameSeekProgress());
+                  RequestRepaint(PaintLayer::Static);
+              }
+              SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
+              return 0;
+          }
           if (g_toolbar.IsSeekingPhoto()) {
               if (g_toolbar.UpdatePhotoSeek((short)LOWORD(lParam))) {
                   SchedulePhotoPreview(hwnd);
@@ -15331,8 +15377,12 @@ case WM_DESTROY: {
               }
           }
           
-            // Edge Navigation Hover Detection
-            if (!g_imagePath.empty() && g_config.EdgeNavClick && (GetTickCount() - g_lastOverlayCloseTime >= 350) && (!g_gallery.IsVisible() || (g_gallery.GetMode() != GalleryMode::FullGrid && !g_gallery.HitTestArea(pt.x, pt.y, (float)winW, (float)winH))) && !g_settingsOverlay.IsVisible() && !g_helpOverlay.IsVisible() && !AppContext::GetInstance().Dialog.IsVisible) {
+            // On small windows the file rail and frame controls can overlap
+            // the edge zones. An active toolbar owns both hover and clicks.
+            if (!g_imagePath.empty() && g_config.EdgeNavClick && !g_toolbar.HitTest((float)pt.x, (float)pt.y) &&
+                (GetTickCount() - g_lastOverlayCloseTime >= 350) &&
+                (!g_gallery.IsVisible() || (g_gallery.GetMode() != GalleryMode::FullGrid && !g_gallery.HitTestArea(pt.x, pt.y, (float)winW, (float)winH))) &&
+                !g_settingsOverlay.IsVisible() && !g_helpOverlay.IsVisible() && !AppContext::GetInstance().Dialog.IsVisible) {
                 RECT rcv; GetClientRect(hwnd, &rcv);
                 int w = rcv.right - rcv.left;
                 int h = rcv.bottom - rcv.top;
@@ -15408,28 +15458,16 @@ SKIP_EDGE_NAV:;
 
           // Toolbar Mouse Move
           if (g_toolbar.OnMouseMove((float)pt.x, (float)pt.y)) {
+              SyncToolbarTimer(hwnd);
               SchedulePhotoPreview(hwnd);
               RequestRepaint(PaintLayer::Static); // Toolbar is on Static layer
           }
 
-          if (g_isDraggingAnimSeek) {
-              float prog = 0;
-              if (g_toolbar.GetAnimSeekTarget(prog)) {
-                  static DWORD lastSeekTime = 0;
-                  DWORD curTime = GetTickCount();
-                  if (curTime - lastSeekTime >= 33) {
-                      PerformAnimSeek(hwnd, prog);
-                      lastSeekTime = curTime;
-                  } else {
-                      g_toolbar.SetAnimProgress(prog);
-                  }
-                  RequestRepaint(PaintLayer::Static);
-              }
-          }
-
           // Set hand cursor only when toolbar is actively interactable
           if (g_toolbar.IsInteractable() && g_toolbar.HitTest((float)pt.x, (float)pt.y)) {
-              g_currentCursor = LoadCursor(nullptr, IDC_HAND);
+              const bool canSeek = g_toolbar.HitsPhotoTrack((float)pt.x, (float)pt.y) ||
+                                   g_toolbar.HitsFrameCounter((float)pt.x, (float)pt.y);
+              g_currentCursor = LoadCursor(nullptr, canSeek ? IDC_SIZEWE : IDC_HAND);
           }
 
           // Custom mouse drag detection for gestures
@@ -15846,6 +15884,7 @@ SKIP_EDGE_NAV:;
         }
         
         if (g_toolbar.OnMouseMove(-9999.0f, -9999.0f)) {
+            SyncToolbarTimer(hwnd);
             MarkStaticLayerDirty();
         }
         if (!g_toolbar.IsSeekingPhoto() && !g_isDraggingAnimSeek) {
@@ -16617,17 +16656,10 @@ SKIP_EDGE_NAV:;
                 RequestRepaint(PaintLayer::Static);
                 return 0;
             }
-            ToolbarButtonID tbId = ToolbarButtonID::None;
-            if (g_toolbar.OnClick((float)pt.x, (float)pt.y, tbId)) {
-                if (tbId == ToolbarButtonID::AnimSeek) {
-                    g_isDraggingAnimSeek = true;
-                    g_toolbar.SetDraggingProgress(true);
-                    SetCapture(hwnd);
-                    float prog = 0;
-                    if (g_toolbar.GetAnimSeekTarget(prog)) {
-                        PerformAnimSeek(hwnd, prog);
-                    }
-                }
+            if (g_toolbar.BeginFrameSeek((float)pt.x, (float)pt.y)) {
+                g_isDraggingAnimSeek = true;
+                SetCapture(hwnd);
+                PerformAnimSeek(hwnd, g_toolbar.FrameSeekProgress());
             }
             return 0; // Handled by LBUTTONUP (or LBUTTONDOWN for sliders)
         }
@@ -16897,6 +16929,17 @@ SKIP_EDGE_NAV:;
         return 0;
     }
     case WM_LBUTTONUP: {
+        if (g_isDraggingAnimSeek) {
+            if (g_toolbar.UpdateFrameSeek(GET_X_LPARAM(lParam)))
+                PerformAnimSeek(hwnd, g_toolbar.FrameSeekProgress());
+            g_isDraggingAnimSeek = false;
+            g_toolbar.EndFrameSeek();
+            ReleaseCapture();
+            g_toolbarHideDeadlineMs = GetTickCount64() + 800;
+            SyncToolbarTimer(hwnd);
+            RequestRepaint(PaintLayer::Static);
+            return 0;
+        }
         if (g_toolbar.IsSeekingPhoto()) {
             g_toolbar.UpdatePhotoSeek((short)LOWORD(lParam));
             const int target = g_toolbar.EndPhotoSeek();
@@ -17096,7 +17139,7 @@ SKIP_EDGE_NAV:;
                 case ToolbarButtonID::Pin: {
                     g_toolbar.TogglePin();
                     // [Fix] Force visible immediately if pinned
-                    if (g_toolbar.IsPinned()) g_toolbar.SetVisible(true);
+                    if (g_toolbar.IsPinned()) g_toolbar.SetVisible(true, true);
                     
                     // Refresh layout to update icon
                     RECT rc; GetClientRect(hwnd, &rc);
@@ -17299,14 +17342,14 @@ SKIP_EDGE_NAV:;
                     if (g_slideshowState.IsActive) {
                         Navigate(hwnd, -1);
                     } else {
-                        HandleAnimFrameStep(hwnd, false);
+                        StepAnimationFrames(hwnd, -1);
                     }
                     break;
                 case ToolbarButtonID::AnimNextFrame:
                     if (g_slideshowState.IsActive) {
                         Navigate(hwnd, 1);
                     } else {
-                        HandleAnimFrameStep(hwnd, true);
+                        StepAnimationFrames(hwnd, 1);
                     }
                     break;
                 case ToolbarButtonID::AnimDirtyRect:
@@ -17316,22 +17359,6 @@ SKIP_EDGE_NAV:;
                         RequestRepaint(PaintLayer::Dynamic);
                     }
                     break;
-                case ToolbarButtonID::AnimSeek: {
-                    if (g_isDraggingAnimSeek) {
-                        g_isDraggingAnimSeek = false;
-                        g_toolbar.SetDraggingProgress(false);
-                        ReleaseCapture();
-
-                        // Post-scrub grace period (800ms) so the user can inspect the seek result.
-                        g_toolbarHideDeadlineMs = GetTickCount64() + 800;
-                        SyncToolbarTimer(hwnd);
-                    }
-                    float targetProgress = 0.0f;
-                    if (GetPaneContext(PaneSlot::Primary).resource.animator && g_toolbar.GetAnimSeekTarget(targetProgress)) {
-                        PerformAnimSeek(hwnd, targetProgress);
-                    }
-                    break;
-                }
                 default:
                     break;
             }
@@ -17592,18 +17619,53 @@ SKIP_EDGE_NAV:;
              }
         }
         
-        float delta = GET_WHEEL_DELTA_WPARAM(wParam) / 120.0f;
-        if (g_config.InvertWheel) delta = -delta;
+        const int rawDelta = GET_WHEEL_DELTA_WPARAM(wParam);
+        const int signedDelta = g_config.InvertWheel ? -rawDelta : rawDelta;
+        const float delta = signedDelta / static_cast<float>(WHEEL_DELTA);
 
         bool isCtrl = (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) != 0;
         bool isAlt = (GetKeyState(VK_MENU) & 0x8000) != 0;
         bool isShift = (GET_KEYSTATE_WPARAM(wParam) & MK_SHIFT) != 0 || (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
-        // Minimap Hover Wheel Pan Feature:
-        // Rolling mouse wheel over the minimap (navigator overlay) ALWAYS pans the image directly.
         POINT ptScreen = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         POINT ptClient = ptScreen;
-        ScreenToClient(hwnd, &ptClient);
+        const bool haveClientPoint = ScreenToClient(hwnd, &ptClient) != FALSE;
+        // Give only plain Ctrl+wheel over the file rail priority over canvas gestures.
+        if (haveClientPoint && GET_KEYSTATE_WPARAM(wParam) == MK_CONTROL && !isAlt && !isShift &&
+            !QuickView::ExportPanel::GetInstance().IsVisible() &&
+            !QuickView::UI::AiActionOverlay::Instance().IsVisible()) {
+            const int oldIndex = g_toolbar.PhotoPreviewIndex();
+            const int oldPixels = PhotoPreviewPixels();
+            const float oldPercent = g_config.PhotoPreviewPercent;
+            if (g_toolbar.OnPhotoPreviewWheel(static_cast<float>(ptClient.x), static_cast<float>(ptClient.y),
+                                              signedDelta, g_config.PhotoPreviewPercent)) {
+                RequestToolbarShow(hwnd);
+                // Resizing a cached image is immediate. Only rearm the decode timer
+                // for a different file or a higher resolution thumbnail.
+                if (oldIndex != g_toolbar.PhotoPreviewIndex() || PhotoPreviewPixels() > oldPixels)
+                    SchedulePhotoPreview(hwnd);
+                if (oldPercent != g_config.PhotoPreviewPercent &&
+                    !SetTimer(hwnd, TIMER_PHOTO_PREVIEW_SAVE, 400, nullptr)) SaveConfig();
+                RequestRepaint(PaintLayer::Static);
+                return 0;
+            }
+        }
+        if (g_toolbar.EndPhotoPreviewResize()) RequestRepaint(PaintLayer::Static);
+
+        // Plain wheel over the numeric GIF counter steps frames, never files.
+        int frameSteps = 0;
+        if (haveClientPoint && GET_KEYSTATE_WPARAM(wParam) == 0 && !isAlt && !isShift &&
+            !QuickView::ExportPanel::GetInstance().IsVisible() &&
+            !QuickView::UI::AiActionOverlay::Instance().IsVisible() &&
+            g_toolbar.OnFrameWheel(static_cast<float>(ptClient.x), static_cast<float>(ptClient.y),
+                                   signedDelta, frameSteps)) {
+            RequestToolbarShow(hwnd);
+            StepAnimationFrames(hwnd, frameSteps);
+            return 0;
+        }
+
+        // Minimap Hover Wheel Pan Feature:
+        // Rolling mouse wheel over the minimap (navigator overlay) ALWAYS pans the image directly.
         MinimapHitResult miniHit = HitTestMinimaps(ptClient);
         if (miniHit.minimapIdx != -1 && !isCtrl && !isAlt) {
             PerformWheelPan(hwnd, delta, isShift);
@@ -17766,7 +17828,7 @@ SKIP_EDGE_NAV:;
         g_cropState.IsDragging = false;
         if (g_isDraggingAnimSeek) {
             g_isDraggingAnimSeek = false;
-            g_toolbar.SetDraggingProgress(false);
+            g_toolbar.EndFrameSeek();
         }
         if ((HWND)lParam != hwnd) {
             SyncToolbarHoverFromCursor(hwnd);
@@ -17796,6 +17858,7 @@ SKIP_EDGE_NAV:;
     case WM_SYSKEYUP:
     case WM_KEYUP:
         if (wParam == VK_CONTROL || wParam == VK_LCONTROL || wParam == VK_RCONTROL) {
+            if (g_toolbar.EndPhotoPreviewResize()) RequestRepaint(PaintLayer::Static);
             if (g_cropState.IsActive) {
                 RequestRepaint(PaintLayer::All);
             }
@@ -20772,13 +20835,12 @@ void OnPaint(HWND hwnd) {
         bool supportsDirtyRect = hasAnim ? GetPaneContext(PaneSlot::Primary).resource.animator->SupportsDirtyRect() : false;
         g_toolbar.SetAnimationMode(hasAnim, hasAnim && g_animPlaying, g_showAnimDirtyRect, supportsDirtyRect);
         g_toolbar.SetCompareAnimState(anyCompareAnim, anyCompareAnim && g_animPlaying);
+        g_toolbar.SetAnimFrameCount(hasAnim ? animState.TotalFrames : 0);
         if (hasAnim && animState.TotalFrames > 1) {
-            extern float g_pendingAsyncSeekTarget;
-            if (g_pendingAsyncSeekTarget < 0.0f) {
+            if (g_pendingAsyncSeekTarget < 0.0f || g_pendingSeekAnimator.lock() != GetPaneContext(PaneSlot::Primary).resource.animator) {
                 float progress = (float)animState.CurrentFrameIndex / (float)(animState.TotalFrames - 1);
                 g_toolbar.SetAnimProgress(progress);
             }
-            g_toolbar.SetAnimFrameInfo(animState.CurrentFrameIndex, animState.TotalFrames);
         }
         {
             RECT rc; GetClientRect(hwnd, &rc);
@@ -21100,65 +21162,44 @@ std::vector<std::wstring>& GetSystemIccProfiles() {
     return profiles;
 }
 
-// [v10.5] Animation Frame Stepping Helper
-void HandleAnimFrameStep(HWND hwnd, bool forward) {
-    if (!GetPaneContext(PaneSlot::Primary).resource.animator) return;
-    
-    // Pause if playing
-    if (g_animPlaying) {
-        g_animPlaying = false;
-        KillTimer(hwnd, IDT_ANIMATION);
-        g_osd.Show(hwnd, AppStrings::g.OSD_AnimPaused, true);
-    }
-    
-    uint32_t total = GetPaneContext(PaneSlot::Primary).resource.animator->GetTotalFrames();
-    if (total <= 1) return;
-    
-    uint32_t current = GetPaneContext(PaneSlot::Primary).resource.frameMeta.index;
-    uint32_t target = 0;
-    if (forward) {
-        target = (current + 1) % total;
-    } else {
-        target = (current > 0) ? current - 1 : total - 1;
-    }
-    
-    std::shared_ptr<QuickView::RawImageFrame> nextFrame;
-    {
-        extern std::mutex g_animatorMutex;
-        std::lock_guard<std::mutex> lock(g_animatorMutex);
-        nextFrame = GetPaneContext(PaneSlot::Primary).resource.animator->SeekToFrame(target);
-    }
-    if (nextFrame && nextFrame->pixels) {
-        ComPtr<ID2D1Bitmap> newBitmap;
-        if (SUCCEEDED(g_renderEngine->UploadRawFrameToGPU(*nextFrame, &newBitmap))) {
-            GetPaneContext(PaneSlot::Primary).resource.bitmap = newBitmap;
-            GetPaneContext(PaneSlot::Primary).resource.frameMeta = nextFrame->frameMeta;
-            RenderImageToDComp(hwnd, GetPaneContext(PaneSlot::Primary).resource, true);
-            if (g_compEngine) {
-                RECT rc; GetClientRect(hwnd, &rc);
-                SyncDCompState(hwnd, (float)rc.right, (float)rc.bottom, false);
-                g_compEngine->Commit();
-            }
-            RequestRepaint(PaintLayer::Image | PaintLayer::Dynamic | PaintLayer::Static);
-        }
-    }
+// Wheel, step buttons and keyboard all advance from the most recent request,
+// even while a slow animation decoder is still fetching the previous frame.
+static unsigned SelectedAnimationFrame(const ImageResource& resource, unsigned count) {
+    return g_pendingAsyncSeekTarget >= 0.f && g_pendingSeekAnimator.lock() == resource.animator
+        ? PhotoSeek::FrameAt(g_pendingAsyncSeekTarget, count) : resource.frameMeta.index;
+}
+
+static void StepAnimationFrames(HWND hwnd, int steps) {
+    const auto& resource = GetPaneContext(PaneSlot::Primary).resource;
+    if (!steps || !resource.animator) return;
+    const unsigned total = resource.animator->GetTotalFrames();
+    if (total < 2) return;
+    const auto target = PhotoSeek::OffsetFrame(SelectedAnimationFrame(resource, total), steps, total);
+    PerformAnimSeek(hwnd, float(target) / (total - 1));
 }
 
 
 void PerformAnimSeek(HWND hwnd, float targetProgress) {
-    if (!GetPaneContext(PaneSlot::Primary).resource.animator) return;
-    uint32_t total = GetPaneContext(PaneSlot::Primary).resource.animator->GetTotalFrames();
+    const auto& resource = GetPaneContext(PaneSlot::Primary).resource;
+    if (!resource.animator) return;
+    const unsigned total = resource.animator->GetTotalFrames();
     if (total <= 1) return;
 
-    // Pause if playing
+    // The inline counter already indicates the stopped frame. A second OSD
+    // would cover its tooltip and overflow a small GIF's auto-sized window.
     if (g_animPlaying) {
         g_animPlaying = false;
-        KillTimer(hwnd, IDT_ANIMATION);
-        g_osd.Show(hwnd, AppStrings::g.OSD_AnimPaused, true);
+        SyncAnimationPlaybackTimers(hwnd);
+        if (!g_toolbar.ShowsFrameCounter()) g_osd.Show(hwnd, AppStrings::g.OSD_AnimPaused, true);
     }
 
     // UI Update immediately without blocking
-    extern float g_pendingAsyncSeekTarget;
+    const auto target = PhotoSeek::FrameAt(targetProgress, total);
+    if (SelectedAnimationFrame(resource, total) == target) {
+        RequestRepaint(PaintLayer::Static);
+        return;
+    }
+    g_pendingSeekAnimator = resource.animator;
     g_pendingAsyncSeekTarget = targetProgress;
     g_toolbar.SetAnimProgress(targetProgress);
     RequestRepaint(PaintLayer::Static);
@@ -21168,8 +21209,9 @@ void PerformAnimSeek(HWND hwnd, float targetProgress) {
     {
         std::lock_guard<std::mutex> lock(g_asyncSeekMutex);
         g_asyncSeekReq.targetProgress = targetProgress;
-        g_asyncSeekReq.animator = GetPaneContext(PaneSlot::Primary).resource.animator;
+        g_asyncSeekReq.animator = resource.animator;
         g_asyncSeekReq.hwnd = hwnd;
+        g_asyncSeekReq.sequence = ++g_seekSequence;
     }
     g_asyncSeekCV.notify_one();
 }
@@ -21784,7 +21826,7 @@ bool HandleHotkeyAction(HWND hwnd, HotkeyAction action) {
     switch (action) {
     case HotkeyAction::NavNext:
         if (alt && GetPaneContext(PaneSlot::Primary).resource.animator) {
-            HandleAnimFrameStep(hwnd, true);
+            StepAnimationFrames(hwnd, 1);
         } else if (CheckUnsavedChanges(hwnd, QuickView::PendingAction::NavigateNext)) {
             Navigate(hwnd, 1);
         }
@@ -21792,7 +21834,7 @@ bool HandleHotkeyAction(HWND hwnd, HotkeyAction action) {
 
     case HotkeyAction::NavPrev:
         if (alt && GetPaneContext(PaneSlot::Primary).resource.animator) {
-            HandleAnimFrameStep(hwnd, false);
+            StepAnimationFrames(hwnd, -1);
         } else if (CheckUnsavedChanges(hwnd, QuickView::PendingAction::NavigatePrev)) {
             Navigate(hwnd, -1);
         }
@@ -21981,11 +22023,8 @@ bool HandleHotkeyAction(HWND hwnd, HotkeyAction action) {
         } else if (hasPrimaryAnim || hasLeftAnim) {
             g_animPlaying = !g_animPlaying;
             SyncAnimationPlaybackTimers(hwnd);
-            if (g_animPlaying) {
-                g_osd.Show(hwnd, L"[Animation] Playing", true);
-            } else {
-                g_osd.Show(hwnd, AppStrings::g.OSD_AnimPaused, true);
-            }
+            if (!g_toolbar.ShowsFrameCounter())
+                g_osd.Show(hwnd, g_animPlaying ? AppStrings::g.OSD_AnimPlaying : AppStrings::g.OSD_AnimPaused, true);
             RequestRepaint(PaintLayer::Dynamic | PaintLayer::Static);
         } else if (CheckUnsavedChanges(hwnd, QuickView::PendingAction::NavigateNext)) {
             Navigate(hwnd, 1);
@@ -21995,13 +22034,13 @@ bool HandleHotkeyAction(HWND hwnd, HotkeyAction action) {
 
     case HotkeyAction::AnimNextFrame:
         if (GetPaneContext(PaneSlot::Primary).resource.animator) {
-            HandleAnimFrameStep(hwnd, true);
+            StepAnimationFrames(hwnd, 1);
         }
         return true;
 
     case HotkeyAction::AnimPrevFrame:
         if (GetPaneContext(PaneSlot::Primary).resource.animator) {
-            HandleAnimFrameStep(hwnd, false);
+            StepAnimationFrames(hwnd, -1);
         }
         return true;
 
