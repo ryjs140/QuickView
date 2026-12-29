@@ -87,7 +87,7 @@ void DrawChevronRight(ID2D1DeviceContext* dc, const D2D1_RECT_F& rect, ID2D1Brus
 
 void DrawCenteredLabel(ID2D1DeviceContext* dc, IDWriteFactory* factory, IDWriteTextFormat* format,
                        float uiScale, const D2D1_RECT_F& rect, Icons::IconGlyph icon,
-                       std::wstring_view text, ID2D1Brush* brush) {
+                       std::wstring_view text, ID2D1Brush* brush, ButtonState state) {
     if (!dc || !factory || !format || !brush) return;
     const float slot = icon ? 19.0f * uiScale : 0.0f;
     const float width = rect.right - rect.left - slot;
@@ -95,11 +95,21 @@ void DrawCenteredLabel(ID2D1DeviceContext* dc, IDWriteFactory* factory, IDWriteT
     ComPtr<IDWriteTextLayout> layout;
     if (FAILED(factory->CreateTextLayout(text.data(), static_cast<UINT32>(text.size()), format,
             width, rect.bottom - rect.top, &layout))) return;
+    layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    DWRITE_TEXT_METRICS metrics{};
+    if (FAILED(layout->GetMetrics(&metrics))) return;
+    if (metrics.width > width) {
+        // Preserve the full translated action on hover, with the symbol stationary.
+        const auto alignment = format->GetTextAlignment();
+        format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        DrawMarqueeText(dc, rect, text, state == ButtonState::Hovered, state == ButtonState::Disabled,
+            format, brush, uiScale, factory, icon);
+        format->SetTextAlignment(alignment);
+        return;
+    }
     if (icon) {
-        DWRITE_TEXT_METRICS metrics{};
-        layout->GetMetrics(&metrics);
         const float x = rect.left + metrics.left;
         GeekIconRenderer::DrawCentered(dc, icon, D2D1::RectF(x, rect.top, x + slot, rect.bottom),
             16.0f * uiScale, brush);

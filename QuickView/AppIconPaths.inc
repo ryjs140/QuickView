@@ -2670,13 +2670,13 @@ static constexpr IconPathCommand CheckSquarePath[] = {
 static constexpr VectorIcon CheckSquareShape{CheckSquarePath, std::size(CheckSquarePath)};
 constinit const IconGlyph CheckSquare = &CheckSquareShape;
 
-// dot
+// QuickView alignment center (enlarged dot)
 static constexpr IconPathCommand DotPath[] = {
-    {'M', 16875, 15000, 0, 0, 0, 0},
-    {'B', 16875, 16036, 16036, 16875, 15000, 16875},
-    {'B', 13964, 16875, 13125, 16036, 13125, 15000},
-    {'B', 13125, 13964, 13964, 13125, 15000, 13125},
-    {'B', 16036, 13125, 16875, 13964, 16875, 15000},
+    {'M', 18750, 15000, 0, 0, 0, 0},
+    {'B', 18750, 17071, 17071, 18750, 15000, 18750},
+    {'B', 12929, 18750, 11250, 17071, 11250, 15000},
+    {'B', 11250, 12929, 12929, 11250, 15000, 11250},
+    {'B', 17071, 11250, 18750, 12929, 18750, 15000},
     {'Z', 0, 0, 0, 0, 0, 0},
 };
 static constexpr VectorIcon DotShape{DotPath, std::size(DotPath)};

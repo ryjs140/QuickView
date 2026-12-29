@@ -61,7 +61,7 @@ std::vector<float> CalculateSegmentWidths(
 // Center the icon and its caption as one group, including translated labels.
 void DrawCenteredLabel(ID2D1DeviceContext* dc, IDWriteFactory* factory, IDWriteTextFormat* format,
                        float uiScale, const D2D1_RECT_F& rect, Icons::IconGlyph icon,
-                       std::wstring_view text, ID2D1Brush* brush);
+                       std::wstring_view text, ID2D1Brush* brush, ButtonState state = ButtonState::Normal);
 
 // 1. Unified Pill Button
 void DrawPillButton(

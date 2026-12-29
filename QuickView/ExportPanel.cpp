@@ -1498,10 +1498,7 @@ void ExportPanel::Render(ID2D1DeviceContext* dc, float width, float height, IDWr
 
     QuickView::UI::GeekWidgets::DrawResetButton(dc, layout.heightResetRect, m_hoverState == HoverState::HeightResetBtn, s, widgetPal);
 
-    // 6. Format Selection Dropdown
-    DrawFormatDropdown(dc, layout.formatDropdownRect, layout, textFormat);
-
-    // 6.2 Lossless Checkbox (Conditional)
+    // 6. Lossless Checkbox (Conditional)
     if (layout.showLosslessCheckbox) {
         DrawCheckbox(dc, layout.losslessCheckboxRect, L"Save Lossless", m_isLossless, HoverState::LosslessCheckbox, textFormat);
     }
@@ -1548,18 +1545,17 @@ void ExportPanel::Render(ID2D1DeviceContext* dc, float width, float height, IDWr
         DrawButton(dc, layout.discardRect, AppStrings::g.Dialog_ButtonDiscard, HoverState::DiscardBtn, discardBtnColor, textFormat);
     }
 
-    // 9. Floating Dropdown Popups (Render active popup LAST for topmost Z-order)
+    // Draw each dropdown once. The open popup goes last, above the other controls.
+    if (textFormat) {
+        textFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        textFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
     if (m_iccDropdownOpen) {
         DrawFormatDropdown(dc, layout.formatDropdownRect, layout, textFormat);
         DrawIccDropdown(dc, layout.iccDropdownRect, layout, textFormat);
     } else {
         DrawIccDropdown(dc, layout.iccDropdownRect, layout, textFormat);
         DrawFormatDropdown(dc, layout.formatDropdownRect, layout, textFormat);
-    }
-
-    if (textFormat) {
-        textFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        textFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
 }
 

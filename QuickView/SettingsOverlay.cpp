@@ -7348,8 +7348,9 @@ void SettingsOverlay::Render(ID2D1DeviceContext* pRT, float winW, float winH) {
                      const auto palette = GetSettingsThemePalette();
 
                      const bool feedback = item.progress >= 0.0f || item.isSuccess || item.isFailed;
+                     const bool separateLabel = feedback || item.buttonIcon;
                      GeekWidgets::DrawPillButton(pRT, btnRect, btnText, style, state,
-                         feedback ? nullptr : m_textFormatItem.Get(), s, ToWidgetPalette(palette), feedback ? nullptr : item.buttonIcon);
+                         separateLabel ? nullptr : m_textFormatItem.Get(), s, ToWidgetPalette(palette));
 
                      float btnR = (btnRect.bottom - btnRect.top) * 0.5f;
 
@@ -7407,14 +7408,19 @@ void SettingsOverlay::Render(ID2D1DeviceContext* pRT, float winW, float winH) {
                      }
 
                      // Draw the label once, above the progress or feedback fill.
-                     if (feedback) {
-                         Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushText;
-                         D2D1::ColorF textColor = D2D1::ColorF(D2D1::ColorF::White);
-                         if (item.isSuccess) textColor = D2D1::ColorF(0.85f, 1.0f, 0.85f);
-                         if (item.isFailed) textColor = D2D1::ColorF(1.0f, 0.85f, 0.85f);
-                         pRT->CreateSolidColorBrush(textColor, &brushText);
+                     if (separateLabel) {
+                         auto* brush = item.isDisabled ? m_brushTextDim.Get() :
+                             (isHovered ? m_brushOnAccent.Get() : m_brushText.Get());
+                         ComPtr<ID2D1SolidColorBrush> feedbackBrush;
+                         if (feedback) {
+                             D2D1_COLOR_F color = D2D1::ColorF(D2D1::ColorF::White);
+                             if (item.isSuccess) color = D2D1::ColorF(0.85f, 1.0f, 0.85f);
+                             if (item.isFailed) color = D2D1::ColorF(1.0f, 0.85f, 0.85f);
+                             if (SUCCEEDED(pRT->CreateSolidColorBrush(color, &feedbackBrush))) brush = feedbackBrush.Get();
+                         }
+                         const auto label = D2D1::RectF(btnRect.left + 8 * s, btnRect.top, btnRect.right - 8 * s, btnRect.bottom);
                          GeekWidgets::DrawCenteredLabel(pRT, m_dwriteFactory.Get(), m_textFormatItem.Get(), s,
-                             btnRect, item.buttonIcon, btnText, brushText.Get());
+                             label, item.buttonIcon, btnText, brush, state);
                      }
 
                      if (isFocused) {
