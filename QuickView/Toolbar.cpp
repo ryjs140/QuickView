@@ -2,6 +2,7 @@
 #include "UiFont.h"
 #include "Toolbar.h"
 #include "PhotoSeek.h"
+#include "ToolbarIcons.h"
 #include <algorithm>
 #include <cmath>
 #include "AppStrings.h"
@@ -21,60 +22,58 @@ extern AppConfig g_config;
 extern FileNavigator& g_navigator;
 extern ComPtr<ID2D1Bitmap> LookupPhotoPreview(int index, ID2D1RenderTarget* rt);
 
-namespace Icons = GeekIcons;
-
 Toolbar::Toolbar() {
   // Define Buttons — each uses a pointer to vector icon data
   m_buttons = {
-      {ToolbarButtonID::Prev, Icons::ChevronLeft, {}, true},
-      {ToolbarButtonID::Next, Icons::Chevron, {}, true},
-      {ToolbarButtonID::RotateL, Icons::Transform, {}, true},
-      {ToolbarButtonID::RotateR, Icons::Transform, {}, true},
-      {ToolbarButtonID::FlipH, Icons::Flip, {}, true},
+      {ToolbarButtonID::Prev, ToolbarIcons::ChevronLeft, {}, true},
+      {ToolbarButtonID::Next, ToolbarIcons::Chevron, {}, true},
+      {ToolbarButtonID::RotateL, ToolbarIcons::Transform, {}, true},
+      {ToolbarButtonID::RotateR, ToolbarIcons::Transform, {}, true},
+      {ToolbarButtonID::FlipH, ToolbarIcons::Flip, {}, true},
 
-      {ToolbarButtonID::LockSize, Icons::Lock, {}, true, false},
-      {ToolbarButtonID::Gallery, Icons::Gallery, {}, true},
+      {ToolbarButtonID::LockSize, ToolbarIcons::Lock, {}, true, false},
+      {ToolbarButtonID::Gallery, ToolbarIcons::Gallery, {}, true},
 
-      {ToolbarButtonID::Exif, Icons::Info, {}, true, false},
-      {ToolbarButtonID::RawToggle, Icons::Raw, {}, false, false},
-      {ToolbarButtonID::FixExtension, Icons::Warning, {}, false, false, false},
-      {ToolbarButtonID::GamutWarning, Icons::Warning, {}, false, false},
+      {ToolbarButtonID::Exif, ToolbarIcons::Info, {}, true, false},
+      {ToolbarButtonID::RawToggle, ToolbarIcons::Raw, {}, false, false},
+      {ToolbarButtonID::FixExtension, ToolbarIcons::Warning, {}, false, false, false},
+      {ToolbarButtonID::GamutWarning, ToolbarIcons::Warning, {}, false, false},
 
-      {ToolbarButtonID::CompareToggle, Icons::CompareToggle, {}, true, false},
+      {ToolbarButtonID::CompareToggle, ToolbarIcons::CompareToggle, {}, true, false},
 
       // Compare mode buttons (hidden in normal mode)
-      {ToolbarButtonID::CompareOpen, Icons::Open, {}, true, false},
-      {ToolbarButtonID::CompareSwap, Icons::Swap, {}, true, false},
-      {ToolbarButtonID::CompareLayout, Icons::Layout, {}, true, false},
-      {ToolbarButtonID::CompareInfo, Icons::Info, {}, true, false},
-      {ToolbarButtonID::CompareRawToggle, Icons::Raw, {}, false, false},
-      {ToolbarButtonID::CompareDelete, Icons::Delete, {}, true, false},
-      {ToolbarButtonID::CompareZoomIn, Icons::ZoomIn, {}, true, false},
-      {ToolbarButtonID::CompareZoomOut, Icons::ZoomOut, {}, true, false},
-      {ToolbarButtonID::CompareSyncZoom, Icons::Link, {}, true, true},
-      {ToolbarButtonID::CompareSyncPan, Icons::Pan, {}, true, true},
-      {ToolbarButtonID::CompareSave, Icons::Save, {}, true, false},
+      {ToolbarButtonID::CompareOpen, ToolbarIcons::Open, {}, true, false},
+      {ToolbarButtonID::CompareSwap, ToolbarIcons::Swap, {}, true, false},
+      {ToolbarButtonID::CompareLayout, ToolbarIcons::Layout, {}, true, false},
+      {ToolbarButtonID::CompareInfo, ToolbarIcons::Info, {}, true, false},
+      {ToolbarButtonID::CompareRawToggle, ToolbarIcons::Raw, {}, false, false},
+      {ToolbarButtonID::CompareDelete, ToolbarIcons::Delete, {}, true, false},
+      {ToolbarButtonID::CompareZoomIn, ToolbarIcons::ZoomIn, {}, true, false},
+      {ToolbarButtonID::CompareZoomOut, ToolbarIcons::ZoomOut, {}, true, false},
+      {ToolbarButtonID::CompareSyncZoom, ToolbarIcons::Link, {}, true, true},
+      {ToolbarButtonID::CompareSyncPan, ToolbarIcons::Pan, {}, true, true},
+      {ToolbarButtonID::CompareSave, ToolbarIcons::Save, {}, true, false},
       // Animation mode buttons (hidden in normal mode; AnimPlayPause also used in Compare mode)
-      {ToolbarButtonID::AnimPrevFrame, Icons::SkipBack, {}, true, false},
-      {ToolbarButtonID::AnimPlayPause, Icons::Play, {}, true, false},
-      {ToolbarButtonID::AnimNextFrame, Icons::SkipFwd, {}, true, false},
-      {ToolbarButtonID::AnimDirtyRect, Icons::Diagnostic, {}, true, false},
-      {ToolbarButtonID::CompareExit, Icons::ExitToolbar, {}, true, false},
+      {ToolbarButtonID::AnimPrevFrame, ToolbarIcons::SkipBack, {}, true, false},
+      {ToolbarButtonID::AnimPlayPause, ToolbarIcons::Play, {}, true, false},
+      {ToolbarButtonID::AnimNextFrame, ToolbarIcons::SkipFwd, {}, true, false},
+      {ToolbarButtonID::AnimDirtyRect, ToolbarIcons::Diagnostic, {}, true, false},
+      {ToolbarButtonID::CompareExit, ToolbarIcons::ExitToolbar, {}, true, false},
       // Overlay mode buttons (hidden in normal mode)
-      {ToolbarButtonID::OverlayAlphaUp,     Icons::ComboUp,    {}, true, false},
-      {ToolbarButtonID::OverlayAlphaDown,   Icons::ComboDown,  {}, true, false},
-      {ToolbarButtonID::OverlayPassthrough, Icons::Passthrough,{}, true, false},
-      {ToolbarButtonID::OverlayExit,        Icons::ExitToolbar,  {}, true, false},
+      {ToolbarButtonID::OverlayAlphaUp,     ToolbarIcons::ComboUp,    {}, true, false},
+      {ToolbarButtonID::OverlayAlphaDown,   ToolbarIcons::ComboDown,  {}, true, false},
+      {ToolbarButtonID::OverlayPassthrough, ToolbarIcons::Passthrough,{}, true, false},
+      {ToolbarButtonID::OverlayExit,        ToolbarIcons::ExitToolbar,  {}, true, false},
       // Slideshow mode buttons
-      {ToolbarButtonID::SlideshowImmersiveToggle, Icons::Eye, {}, true, false},
-      {ToolbarButtonID::SlideshowExit,            Icons::ExitToolbar, {}, true, false},
+      {ToolbarButtonID::SlideshowImmersiveToggle, ToolbarIcons::Eye, {}, true, false},
+      {ToolbarButtonID::SlideshowExit,            ToolbarIcons::ExitToolbar, {}, true, false},
       // Crop mode buttons
-      {ToolbarButtonID::CropCopy,   Icons::Copy,        {}, true, false},
-      {ToolbarButtonID::CropSave,   Icons::Save,        {}, true, false},
-      {ToolbarButtonID::CropApply,  Icons::Check,       {}, true, false},
-      {ToolbarButtonID::CropCancel, Icons::ExitToolbar, {}, true, false},
+      {ToolbarButtonID::CropCopy,   ToolbarIcons::Copy,        {}, true, false},
+      {ToolbarButtonID::CropSave,   ToolbarIcons::Save,        {}, true, false},
+      {ToolbarButtonID::CropApply,  ToolbarIcons::Check,       {}, true, false},
+      {ToolbarButtonID::CropCancel, ToolbarIcons::ExitToolbar, {}, true, false},
       // Pin at the very end
-      {ToolbarButtonID::Pin, Icons::Pin, {}, true, false},
+      {ToolbarButtonID::Pin, ToolbarIcons::Pin, {}, true, false},
   };
 }
 
@@ -501,15 +500,15 @@ void Toolbar::UpdateLayout(float winW, float winH) {
     // Sync Pin State
     if (btn.id == ToolbarButtonID::Pin) {
       btn.isToggled = m_isPinned;
-      btn.iconGlyph = m_isPinned ? Icons::Unpin : Icons::Pin;
+      btn.iconGlyph = m_isPinned ? ToolbarIcons::Unpin : ToolbarIcons::Pin;
     }
     if (btn.id == ToolbarButtonID::LockSize) {
         btn.isToggled = g_runtime.LockWindowSize;
-        btn.iconGlyph = g_runtime.LockWindowSize ? Icons::Lock : Icons::Unlock;
+        btn.iconGlyph = g_runtime.LockWindowSize ? ToolbarIcons::Lock : ToolbarIcons::Unlock;
     }
 
     if (btn.id == ToolbarButtonID::CompareToggle) {
-      btn.iconGlyph = Icons::CompareToggle;
+      btn.iconGlyph = ToolbarIcons::CompareToggle;
     }
 
     if (visible) {
@@ -994,6 +993,14 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
     }
 
 
+    const auto drawChevron = [&](const D2D1_RECT_F &rect, const GeekIcons::VectorIcon &icon) {
+      const float cx = (rect.left + rect.right) * 0.5f;
+      const float cy = (rect.top + rect.bottom) * 0.5f;
+      const float half = 6.0f * m_uiScale;
+      GeekIconRenderer::DrawVectorIcon(pRT, icon,
+          D2D1::RectF(cx - half, cy - half, cx + half, cy + half), m_brushIcon.Get());
+    };
+
     if ((m_compareMode || m_overlayMode) && m_compareStepRect.right > m_compareStepRect.left) {
       D2D1_ROUNDED_RECT stepRect = D2D1::RoundedRect(
           m_compareStepRect, 6.0f * m_uiScale, 6.0f * m_uiScale);
@@ -1025,33 +1032,8 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
       // Use standard DrawText which handles standard fonts correctly
       pRT->DrawText(buf, (UINT32)wcslen(buf), stepFormat, textRect, m_brushIcon.Get());
 
-      ComPtr<ID2D1Factory> factory;
-      pRT->GetFactory(&factory);
-      if (factory) {
-        auto drawChevron = [&](const D2D1_RECT_F &rect, bool up) {
-          const float cx = (rect.left + rect.right) * 0.5f;
-          const float cy = (rect.top + rect.bottom) * 0.5f;
-          const float size = 3.5f * m_uiScale;
-          ComPtr<ID2D1PathGeometry> path;
-          factory->CreatePathGeometry(&path);
-          ComPtr<ID2D1GeometrySink> sink;
-          path->Open(&sink);
-          if (up) {
-            sink->BeginFigure(D2D1::Point2F(cx - size, cy + size), D2D1_FIGURE_BEGIN_HOLLOW);
-            sink->AddLine(D2D1::Point2F(cx, cy - size));
-            sink->AddLine(D2D1::Point2F(cx + size, cy + size));
-          } else {
-            sink->BeginFigure(D2D1::Point2F(cx - size, cy - size), D2D1_FIGURE_BEGIN_HOLLOW);
-            sink->AddLine(D2D1::Point2F(cx, cy + size));
-            sink->AddLine(D2D1::Point2F(cx + size, cy - size));
-          }
-          sink->EndFigure(D2D1_FIGURE_END_OPEN);
-          sink->Close();
-          pRT->DrawGeometry(path.Get(), m_brushIcon.Get(), 1.5f * m_uiScale);
-        };
-        drawChevron(m_compareStepUpRect, true);
-        drawChevron(m_compareStepDownRect, false);
-      }
+      drawChevron(m_compareStepUpRect, *ToolbarIcons::ComboUp);
+      drawChevron(m_compareStepDownRect, *ToolbarIcons::ComboDown);
     }
     
     // [v10.5] Animation speed capsule
@@ -1084,33 +1066,8 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
       IDWriteTextFormat *sFmt = m_textFormatUI.Get();
       pRT->DrawText(buf, (UINT32)wcslen(buf), sFmt, textRect, m_brushIcon.Get());
 
-      ComPtr<ID2D1Factory> factory;
-      pRT->GetFactory(&factory);
-      if (factory) {
-        auto drawChevron = [&](const D2D1_RECT_F &rect, bool up) {
-          const float cx = (rect.left + rect.right) * 0.5f;
-          const float cy = (rect.top + rect.bottom) * 0.5f;
-          const float size = 3.5f * m_uiScale;
-          ComPtr<ID2D1PathGeometry> path;
-          factory->CreatePathGeometry(&path);
-          ComPtr<ID2D1GeometrySink> sink;
-          path->Open(&sink);
-          if (up) {
-            sink->BeginFigure(D2D1::Point2F(cx - size, cy + size), D2D1_FIGURE_BEGIN_HOLLOW);
-            sink->AddLine(D2D1::Point2F(cx, cy - size));
-            sink->AddLine(D2D1::Point2F(cx + size, cy + size));
-          } else {
-            sink->BeginFigure(D2D1::Point2F(cx - size, cy - size), D2D1_FIGURE_BEGIN_HOLLOW);
-            sink->AddLine(D2D1::Point2F(cx, cy + size));
-            sink->AddLine(D2D1::Point2F(cx + size, cy - size));
-          }
-          sink->EndFigure(D2D1_FIGURE_END_OPEN);
-          sink->Close();
-          pRT->DrawGeometry(path.Get(), m_brushIcon.Get(), 1.5f * m_uiScale);
-        };
-        drawChevron(m_animSpeedUpRect, true);
-        drawChevron(m_animSpeedDownRect, false);
-      }
+      drawChevron(m_animSpeedUpRect, *ToolbarIcons::ComboUp);
+      drawChevron(m_animSpeedDownRect, *ToolbarIcons::ComboDown);
     }
     pRT->PopLayer();
   }
@@ -1421,7 +1378,7 @@ bool Toolbar::UpdateAnimation() {
 }
 
 void Toolbar::SetLockState(bool locked) {
-  for (auto &btn : m_buttons) { if (btn.id == ToolbarButtonID::LockSize) { btn.isToggled = locked; btn.iconGlyph = locked ? Icons::Lock : Icons::Unlock; } }
+  for (auto &btn : m_buttons) { if (btn.id == ToolbarButtonID::LockSize) { btn.isToggled = locked; btn.iconGlyph = locked ? ToolbarIcons::Lock : ToolbarIcons::Unlock; } }
 }
 
 void Toolbar::SetExifState(bool open) {
@@ -1469,7 +1426,7 @@ void Toolbar::SetCompareAnimState(bool hasAnim, bool playing) {
     m_animPlaying = playing;
     for (auto &btn : m_buttons) {
       if (btn.id == ToolbarButtonID::AnimPlayPause) {
-        btn.iconGlyph = playing ? Icons::Pause : Icons::Play;
+        btn.iconGlyph = playing ? ToolbarIcons::Pause : ToolbarIcons::Play;
         btn.isToggled = playing;
       }
     }
@@ -1511,7 +1468,7 @@ void Toolbar::SetSlideshowMode(bool enabled, bool playing) {
   m_animPlaying = playing;
   for (auto &btn : m_buttons) {
     if (btn.id == ToolbarButtonID::AnimPlayPause) {
-      btn.iconGlyph = playing ? Icons::Pause : Icons::Play;
+      btn.iconGlyph = playing ? ToolbarIcons::Pause : ToolbarIcons::Play;
       btn.isToggled = playing;
     }
     if (btn.id == ToolbarButtonID::SlideshowImmersiveToggle) {
@@ -1531,7 +1488,7 @@ void Toolbar::SetAnimationMode(bool enabled, bool playing, bool dirtyRect, bool 
   }
   for (auto &btn : m_buttons) {
     if (btn.id == ToolbarButtonID::AnimPlayPause && !m_slideshowMode && !m_compareMode) {
-      btn.iconGlyph = playing ? Icons::Pause : Icons::Play;
+      btn.iconGlyph = playing ? ToolbarIcons::Pause : ToolbarIcons::Play;
       btn.isToggled = playing;
     }
     if (btn.id == ToolbarButtonID::AnimPrevFrame || btn.id == ToolbarButtonID::AnimNextFrame) {
