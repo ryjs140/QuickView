@@ -161,6 +161,8 @@ public:
 
     // [Accessors for external windows like GeekContextMenu]
     IDCompositionDesktopDevice* GetDevice() const { return m_device.Get(); }
+    IDCompositionDesktopDevice* GetPopupDevice();
+    void DiscardPopupDevice() { m_popupDevice.Reset(); }
     ID2D1Device* GetD2DDevice() const { return m_d2dDevice.Get(); }
     UINT GetMaxStandardSurfaceSize() const { return m_maxStandardSurfaceSize; }
 
@@ -219,7 +221,9 @@ private:
     UINT m_height = 0;
 
     // DComp Device (V2 for Visual3 support)
+    ComPtr<IDXGIDevice> m_dxgiDevice;
     ComPtr<IDCompositionDesktopDevice> m_device;
+    ComPtr<IDCompositionDesktopDevice> m_popupDevice;
     ComPtr<IDCompositionTarget> m_target;
     
     // Visual Tree

@@ -419,14 +419,14 @@ HRESULT CompositionEngine::Initialize(HWND hwnd, ID3D11Device* d3dDevice, ID2D1D
     HRESULT hr = S_OK; (void)hr;
     
     // 1. Get DXGI Device
-    ComPtr<IDXGIDevice> dxgiDevice;
-    hr = d3dDevice->QueryInterface(IID_PPV_ARGS(&dxgiDevice));
+    m_popupDevice.Reset();
+    hr = d3dDevice->QueryInterface(IID_PPV_ARGS(&m_dxgiDevice));
     if (FAILED(hr)) return hr;
     
     RefreshDisplayColorState();
     
     // 2. Create DComp Device (V2 API for Visual3 support)
-    hr = DCompositionCreateDevice2(dxgiDevice.Get(), IID_PPV_ARGS(&m_device));
+    hr = DCompositionCreateDevice2(m_dxgiDevice.Get(), IID_PPV_ARGS(&m_device));
     if (FAILED(hr)) {
         return hr;
     }
@@ -1267,6 +1267,16 @@ HRESULT CompositionEngine::UpdateTransformMatrix(VisualState vs, float /*winW*/,
     m_currentPanY = effectivePanY;
     
     return S_OK;
+}
+
+// Popups share a UI-thread device for the lifetime of this renderer. A popup
+// Commit must never publish pending changes to the viewer's composition tree.
+IDCompositionDesktopDevice* CompositionEngine::GetPopupDevice() {
+    if (!m_popupDevice && m_dxgiDevice) {
+        if (FAILED(DCompositionCreateDevice2(m_dxgiDevice.Get(), IID_PPV_ARGS(&m_popupDevice))))
+            return nullptr;
+    }
+    return m_popupDevice.Get();
 }
 
 HRESULT CompositionEngine::Commit() {
