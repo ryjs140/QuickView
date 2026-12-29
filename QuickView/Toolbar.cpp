@@ -91,9 +91,7 @@ void Toolbar::SetUIScale(float scale) {
 }
 
 void Toolbar::CreateResources(ID2D1RenderTarget *pRT) {
-  if (!m_brushBg) {
-    pRT->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f),
-                               &m_brushBg); // Master placeholder
+  if (!m_brushIcon) {
     pRT->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f),
                                &m_brushIcon);
     pRT->CreateSolidColorBrush(QuickView::UI::Theme::GetThemePalette().accentText,
@@ -708,9 +706,10 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
 
   const auto& tp = QuickView::UI::Theme::GetThemePalette();
   bool isLight = tp.isLight;
-  m_brushBg->SetColor(isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f));
+  auto glass = QuickView::UI::GeekGlass::GetGlobalThemeConfig(
+      QuickView::UI::GeekGlass::Surface::Panel, m_bgRect.rect, m_bgRect.radiusX, m_uiScale);
   m_brushIcon->SetColor(isLight ? D2D1::ColorF(D2D1::ColorF::Black) : D2D1::ColorF(D2D1::ColorF::White));
-  m_brushIconActive->SetColor(tp.accentText);
+  m_brushIconActive->SetColor(QuickView::UI::GeekGlass::ReadableInk(tp, QuickView::UI::GeekGlass::GetSurfaceColor(glass), tp.accentText, 3.3f));
   m_brushIconDisabled->SetColor(isLight ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.3f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.3f));
   m_brushWarning->SetColor(D2D1::ColorF(1.0f, 0.3f, 0.3f, 1.0f));
   m_brushHover->SetColor(isLight ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.05f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.1f));
@@ -752,52 +751,10 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
 
     pRT->PushLayer(params, layer.Get());
 
-    ComPtr<ID2D1DeviceContext> dc;
-    if (SUCCEEDED(pRT->QueryInterface(IID_PPV_ARGS(&dc))) && m_bgCmdList) {
-        m_geekGlass.InitializeResources(dc.Get());
-        
-        QuickView::UI::GeekGlass::GeekGlassConfig config;
-        config.theme = IsLightThemeActive() ? QuickView::UI::GeekGlass::ThemeMode::Light : QuickView::UI::GeekGlass::ThemeMode::Dark;
-        config.panelBounds = m_bgRect.rect;
-        config.cornerRadius = m_bgRect.radiusX;
-        config.enableGeekGlass = g_config.EnableGeekGlass;
-        config.tintProfile = g_config.GlassTintProfile;
-        config.customTintColor = D2D1::ColorF(g_config.GlassCustomTintR, g_config.GlassCustomTintG, g_config.GlassCustomTintB, g_config.GlassTintAlpha);
-        config.tintAlpha = g_config.GlassTintAlpha;
-        config.specularOpacity = g_config.GlassSpecularOpacity;
-        config.blurStandardDeviation = g_config.GlassBlurSigma * m_uiScale;
-        config.opacity = g_config.GlassPanelsOpacity / 100.0f;
-        if (g_config.EnableGeekGlass) {
-            config.opacity = g_config.GlassPanelsOpacity / 100.0f;
-        } 
-        config.strokeWeight = g_config.GetVectorStrokeWeight();
-        config.shadowOpacity = g_config.GlassShadowOpacity;
-        config.pBackgroundCommandList = m_bgCmdList;
-        config.backgroundTransform = m_bgTransform;
-        
-        m_geekGlass.DrawGeekGlassPanel(dc.Get(), config);
+    glass.pBackgroundCommandList = m_bgCmdList;
+    glass.backgroundTransform = m_bgTransform;
+    m_geekGlass.DrawGeekGlassPanel(pRT, glass);
 
-        // [Material Boost] Consistency
-        if (g_config.EnableGeekGlass) {
-            float masterOpacity = g_config.GlassPanelsOpacity / 100.0f;
-            
-            // Theme-aware Material Filler
-            bool isLight = IsLightThemeActive();
-            D2D1_COLOR_F fillerColor = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f);
-            m_brushBg->SetColor(fillerColor);
-            m_brushBg->SetOpacity(masterOpacity); 
-
-            // [Fix] Match corner radius exactly to prevent straight-edge leaking
-            pRT->FillRoundedRectangle(D2D1::RoundedRect(m_bgRect.rect, config.cornerRadius, config.cornerRadius), m_brushBg.Get());
-            
-            // Restore High-end Reflexes
-            m_geekGlass.DrawGeekGlassToppings(dc.Get(), config);
-        }
-    } else {
-        m_brushBg->SetOpacity(g_config.GlassPanelsOpacity / 100.0f);
-        pRT->FillRoundedRectangle(m_bgRect, m_brushBg.Get());
-    }
-    
     if (track.right > track.left) {
       const float s = m_uiScale;
       const int index = IsSeekingPhoto() && m_seekCount == count ? m_seekIndex : g_navigator.Index();
@@ -915,18 +872,12 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
                 
                 D2D1_RECT_F pillRect = D2D1::RectF(pillX, pillY, pillX + pillW, pillY + pillH);
                 
-                // Draw background pill
-                D2D1_COLOR_F tipBgBase = isLight 
-                    ? D2D1::ColorF(1.0f, 1.0f, 1.0f, g_config.GlassOsdOpacity / 100.0f)
-                    : D2D1::ColorF(0.15f, 0.15f, 0.15f, g_config.GlassOsdOpacity / 100.0f);
-                m_brushWork->SetColor(tipBgBase);
-                pRT->FillRoundedRectangle(D2D1::RoundedRect(pillRect, 4.0f * m_uiScale, 4.0f * m_uiScale), m_brushWork.Get());
-                
-                // Text color
-                D2D1_COLOR_F textColor = m_animPlaying
-                  ? D2D1::ColorF(tp.accentText.r, tp.accentText.g, tp.accentText.b, 0.95f) // Match active bar
-                  : D2D1::ColorF(1.0f, 0.72f, 0.18f, 0.95f); // Match paused bar
-                  
+                auto frameTip = QuickView::UI::GeekGlass::GetGlobalThemeConfig(
+                    QuickView::UI::GeekGlass::Surface::Toast, pillRect, 4.0f * m_uiScale, m_uiScale);
+                frameTip.strokeWeight = 1.0f;
+                QuickView::UI::GeekGlass::DrawPlainPanel(pRT, frameTip);
+                const auto textColor = QuickView::UI::GeekGlass::ReadableInk(tp,
+                    QuickView::UI::GeekGlass::GetSurfaceColor(frameTip), m_animPlaying ? tp.accentText : tp.warning);
                 m_brushWork->SetColor(textColor);
                 pRT->DrawText(frameTxt, (UINT32)wcslen(frameTxt), m_textFormatUI.Get(), pillRect, m_brushWork.Get());
             }

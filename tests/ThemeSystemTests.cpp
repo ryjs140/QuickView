@@ -2,6 +2,8 @@
 #include <array>
 #include <cstdint>
 #include "ThemePalette.h"
+#include "GlassContrast.h"
+#include <cmath>
 
 namespace QuickView::UI::Theme {
 namespace {
@@ -234,6 +236,74 @@ TEST(ThemePaletteTest, ResolveWindowBorderColorRef_CoversModesAndStates) {
 
     // 6. Spotlight slideshow forces black border (0x00000000)
     EXPECT_EQ(ResolveWindowBorderColorRef(pal, 1, true, true, false, true), 0x00000000u);
+}
+
+// Independent sRGB calculation for the most adverse image beneath each film.
+static float Contrast(D2D1_COLOR_F a, D2D1_COLOR_F b) {
+    auto luminance = [](D2D1_COLOR_F color) {
+        auto linear = [](float v) {
+            return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+        };
+        return 0.2126f * linear(color.r) + 0.7152f * linear(color.g) + 0.0722f * linear(color.b);
+    };
+    const float x = luminance(a) + 0.05f, y = luminance(b) + 0.05f;
+    return (std::max)(x, y) / (std::min)(x, y);
+}
+
+TEST(GlassContrastTest, StableTextAcrossDensityTintAndImageExtremes) {
+    using namespace QuickView::UI::GeekGlass;
+    for (bool light : {true, false}) {
+        ThemeResolveInput input;
+        input.isLight = light;
+        const auto theme = ResolveThemePalette(input);
+        const D2D1_COLOR_F tint = light ? D2D1::ColorF(D2D1::ColorF::Black) : D2D1::ColorF(D2D1::ColorF::White);
+        for (Surface role : {Surface::Panel, Surface::Toast, Surface::Modal, Surface::Menu}) {
+            for (float frost : {0.0f, 0.65f, 1.0f}) {
+                float previous = 0.0f;
+                for (int percent = 0; percent <= 100; ++percent) {
+                    const auto film = SurfaceColor(light, role, percent * 0.01f, frost, &tint);
+                    for (const auto& stop : kBand) {
+                        const auto sample = FilmColor(light, role, percent * 0.01f, frost, &tint,
+                            D2D1::ColorF(light ? stop.day : stop.night));
+                        ASSERT_EQ(sample.a, film.a);
+                        ASSERT_TRUE(light ? sample.r >= film.r && sample.g >= film.g && sample.b >= film.b :
+                                            sample.r <= film.r && sample.g <= film.g && sample.b <= film.b);
+                    }
+                    ASSERT_GE(film.a, previous);
+                    previous = film.a;
+                    const float rest = light ? 0.0f : 1.0f - film.a + kMaxInteriorSheen;
+                    const D2D1_COLOR_F worst{film.r * film.a + rest, film.g * film.a + rest,
+                                             film.b * film.a + rest, 1.0f};
+                    ASSERT_GE(Contrast(theme.text, worst), 4.5f);
+                    if (role == Surface::Toast) {
+                        ASSERT_GE(Contrast(theme.text, worst), 7.0f);
+                        for (auto ink : {theme.accentText, theme.success, theme.error, theme.warning, tint}) {
+                            ASSERT_GE(Contrast(ReadableInk(theme, film, ink), worst), 4.5f);
+                            ASSERT_GE(Contrast(ReadableInk(theme, film, ink, 3.5f), worst), 3.0f);
+                        }
+                    }
+                }
+                EXPECT_FLOAT_EQ(previous, 1.0f);
+            }
+        }
+    }
+}
+
+TEST(GlassContrastTest, DensityStillControlsTranslucencyAndTint) {
+    using namespace QuickView::UI::GeekGlass;
+    const D2D1_COLOR_F blue{0.0f, 0.0f, 1.0f, 1.0f};
+    for (bool light : {true, false}) {
+        const auto thin = SurfaceColor(light, Surface::Panel, 0.0f);
+        const auto frosted = SurfaceColor(light, Surface::Panel, 0.45f, 0.65f);
+        const auto tinted = SurfaceColor(light, Surface::Panel, 0.45f, 0.65f, &blue);
+        EXPECT_GT(frosted.a, thin.a);
+        EXPECT_LT(frosted.a, 1.0f);
+        EXPECT_LT(tinted.r, frosted.r);
+        EXPECT_GT(tinted.b, frosted.b);
+        EXPECT_EQ(tinted.a, frosted.a);
+        EXPECT_EQ(SurfaceColor(light, Surface::Panel, -0.1f).a, thin.a);
+        EXPECT_EQ(SurfaceColor(light, Surface::Toast, 2.0f).a, 1.0f);
+    }
 }
 
 } // namespace

@@ -463,21 +463,18 @@ bool GeekContextMenu::CreateResources() {
     m_shortcutFont->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
 
     const bool L = m_isLight;
-    m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.92f, 0.22f, 0.20f), &m_dangerTextBrush);
+    const auto& tp = QuickView::UI::Theme::GetThemePalette();
+    const auto surface = m_backdrop == Backdrop::Acrylic ? GeekGlass::GetSurfaceColor(GeekGlass::Surface::Menu) : tp.tooltipBg;
+    m_d2dContext->CreateSolidColorBrush(GeekGlass::ReadableInk(tp, surface, tp.error, 3.5f), &m_dangerTextBrush);
     m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.85f, 0.15f, 0.10f, 0.25f), &m_dangerBrush);
-    m_d2dContext->CreateSolidColorBrush(
-        D2D1::ColorF(L ? 0.35f : 0.75f, L ? 0.40f : 0.75f, L ? 0.48f : 0.75f), &m_dimBrush);
+    m_d2dContext->CreateSolidColorBrush(GeekGlass::ReadableInk(tp, surface, tp.textDim), &m_dimBrush);
     m_d2dContext->CreateSolidColorBrush(
         D2D1::ColorF(L ? 0.55f : 0.40f, L ? 0.55f : 0.40f, L ? 0.57f : 0.42f), &m_disabledBrush);
     m_d2dContext->CreateSolidColorBrush(
         L ? D2D1::ColorF(0, 0, 0, 0.12f) : D2D1::ColorF(1, 1, 1, 0.10f), &m_sepBrush);
 
-    const auto& tp = QuickView::UI::Theme::GetThemePalette();
-    D2D1_COLOR_F accentClr = tp.accentText;
-    D2D1_COLOR_F textClr = tp.text;
-
-    m_d2dContext->CreateSolidColorBrush(accentClr, &m_accentBrush);
-    m_d2dContext->CreateSolidColorBrush(textClr, &m_textBrush);
+    m_d2dContext->CreateSolidColorBrush(GeekGlass::ReadableInk(tp, surface, tp.accentText, 3.5f), &m_accentBrush);
+    m_d2dContext->CreateSolidColorBrush(tp.text, &m_textBrush);
 
     D2D1_COLOR_F hoverClr = tp.accentFill;
     hoverClr.a = L ? 0.12f : 0.15f;
@@ -1016,21 +1013,18 @@ bool GeekContextMenu::RenderAndUI() {
     float opacity = 1.0f;
     if (m_backdrop != Backdrop::Solid) {
         m_d2dContext->Clear(D2D1::ColorF(0, 0, 0, 0.0f));
-        auto config = GeekGlass::GetGlobalThemeConfig();
-        // Acrylic already supplies blur. Composite the menu tint over the global
-        // frost instead of multiplying two opacities (65% * 15% was only 9.75%).
-        // Mica supplies its own tint. DWM supplies the shadow for all materials.
-        const float density = std::clamp(g_config.GlassMenusOpacity / 100.0f, 0.0f, 1.0f);
-        const float frost = std::clamp(config.tintAlpha, 0.0f, 1.0f);
-        opacity = m_backdrop == Backdrop::Acrylic ? frost + (1.0f - frost) * density : 0.0f;
-        config.opacity = opacity;
-        config.tintAlpha = 1.0f;
-        config.shadowOpacity = 0.0f;
-        config.strokeWeight = 0.0f; // RenderBevel owns the two aligned edge strokes.
-        config.panelBounds = bounds;
-        config.cornerRadius = PanelRadiusDIP();
-        config.track = GeekGlass::RenderTrack::TrackB_DWM;
-        m_glassEngine.DrawGeekGlassPanel(m_d2dContext.Get(), config);
+        // Mica supplies an opaque system surface. Acrylic still needs a film
+        // over the native blur, including when the menu density is set to zero.
+        if (m_backdrop == Backdrop::Acrylic) {
+            auto config = GeekGlass::GetGlobalThemeConfig(GeekGlass::Surface::Menu, bounds, PanelRadiusDIP(), 1.0f);
+            config.shadowOpacity = 0.0f;
+            config.strokeWeight = 0.0f; // RenderBevel owns both edge strokes.
+            config.track = GeekGlass::RenderTrack::TrackB_DWM;
+            opacity = GeekGlass::GetSurfaceColor(config).a;
+            m_glassEngine.DrawGeekGlassPanel(m_d2dContext.Get(), config);
+        } else {
+            opacity = 0.0f;
+        }
     } else {
         // Glass disabled or unsupported: never leave the text over the raw image.
         auto solid = Theme::GetThemePalette().panelBg;

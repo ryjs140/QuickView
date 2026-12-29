@@ -1,9 +1,29 @@
 #include "pch.h"
 #include <gtest/gtest.h>
 #include "EditState.h"
+#include "AppStrings.h"
 
 // Define a dummy g_hotkeys if the compiler/linker requires it due to EditState.h extern
 std::array<HotkeyBinding, static_cast<size_t>(HotkeyAction::Count)> g_hotkeys = {};
+
+TEST(HotkeyTest, CopyImageUsesTheSameChineseLabelInMenusAndBindings) {
+    using namespace AppStrings;
+    SetLanguage(Language::ChineseTraditional);
+    EXPECT_STREQ(g.Context_CopyPixels, L"複製圖片\tCtrl+C");
+    EXPECT_STREQ(g.OSD_PixelsExtracting, L"正在複製圖片…");
+    EXPECT_STREQ(g.OSD_PixelsCopied, L"圖片已複製到剪貼簿");
+    EXPECT_EQ(GetHotkeyActionName(HotkeyAction::CopyPixels), L"複製圖片");
+    EXPECT_EQ(GetMouseActionTargetName(MouseActionTarget::CopyPixels), L"複製圖片");
+    SetLanguage(Language::ChineseSimplified);
+    EXPECT_STREQ(g.Context_CopyPixels, L"复制图片\tCtrl+C");
+    EXPECT_STREQ(g.OSD_PixelsExtracting, L"正在复制图片…");
+    EXPECT_STREQ(g.OSD_PixelsCopied, L"图片已复制到剪贴板");
+    EXPECT_EQ(GetHotkeyActionName(HotkeyAction::CopyPixels), L"复制图片");
+    EXPECT_EQ(GetMouseActionTargetName(MouseActionTarget::CopyPixels), L"复制图片");
+    EXPECT_EQ(GetHotkeyActionName(HotkeyAction::CopyFileItem), L"复制文件");
+    EXPECT_EQ(GetHotkeyActionName(HotkeyAction::CopyPath), L"复制路径");
+    SetLanguage(Language::Auto);
+}
 
 TEST(HotkeyTest, KeyComboIsEmptyFiltersModifiers) {
     // Empty key combo

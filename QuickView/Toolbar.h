@@ -235,7 +235,6 @@ private:
     float m_animSeekHoverProgress = 0.0f;
     
     // Resources
-    ComPtr<ID2D1SolidColorBrush> m_brushBg;
     ComPtr<ID2D1SolidColorBrush> m_brushIcon;
     ComPtr<ID2D1SolidColorBrush> m_brushIconActive;
     ComPtr<ID2D1SolidColorBrush> m_brushIconDisabled;

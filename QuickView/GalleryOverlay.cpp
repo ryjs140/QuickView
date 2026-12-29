@@ -549,30 +549,13 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
     
     D2D1_RECT_F panelRect = D2D1::RectF(0.0f, 0.0f, size.width, galleryH);
     
-    // 1. D2D GeekGlass Background Rendering
-    m_geekGlass.InitializeResources(pDC);
-    QuickView::UI::GeekGlass::GeekGlassConfig glassConfig;
-    glassConfig.panelBounds = panelRect;
-    glassConfig.cornerRadius = 0.0f;
-    glassConfig.enableGeekGlass = g_config.EnableGeekGlass;
-    glassConfig.theme = IsLightThemeActive() ? QuickView::UI::GeekGlass::ThemeMode::Light : QuickView::UI::GeekGlass::ThemeMode::Dark;
-    glassConfig.tintProfile = g_config.GlassTintProfile;
-    
-    // Boost gallery background opacity by a coefficient (e.g. 1.3x) to improve readability over complex image details.
-    float galleryOpacityCoeff = 1.30f; 
-    float boostedTintAlpha = (std::min)(1.0f, g_config.GlassTintAlpha * galleryOpacityCoeff);
-    float boostedOpacity = (std::min)(1.0f, (g_config.GlassPanelsOpacity / 100.0f) * galleryOpacityCoeff);
-
-    glassConfig.customTintColor = D2D1::ColorF(g_config.GlassCustomTintR, g_config.GlassCustomTintG, g_config.GlassCustomTintB, boostedTintAlpha);
-    glassConfig.tintAlpha = boostedTintAlpha;
-    glassConfig.specularOpacity = g_config.GlassSpecularOpacity;
-    glassConfig.blurStandardDeviation = g_config.GlassBlurSigma * g_uiScale * m_transitionProgress;
-    glassConfig.opacity = boostedOpacity * m_transitionProgress;
-    glassConfig.strokeWeight = g_config.GetVectorStrokeWeight();
-    glassConfig.shadowOpacity = g_config.GlassShadowOpacity;
+    auto glassConfig = QuickView::UI::GeekGlass::GetGlobalThemeConfig(
+        QuickView::UI::GeekGlass::Surface::Panel, panelRect, 0.0f, g_uiScale);
+    glassConfig.visibility = m_transitionProgress;
+    glassConfig.blurStandardDeviation *= m_transitionProgress;
     glassConfig.pBackgroundCommandList = pBgCmdList;
     glassConfig.backgroundTransform = bgTransform;
-    
+
     bool isPinnedFilmstrip = (m_isPinned && m_mode == GalleryMode::Filmstrip);
     bool isLight = IsLightThemeActive();
 
@@ -632,22 +615,7 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
             m_geekGlass.DrawGeekGlassToppings(pDC, glassConfig);
         }
     } else {
-        // [Floating Mode] Normal GeekGlass sampling from background image
         m_geekGlass.DrawGeekGlassPanel(pDC, glassConfig);
-        
-        // Setup brushes
-        if (!m_brushBg) pDC->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f), &m_brushBg);
-        
-        D2D1_COLOR_F bgClr = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f);
-        
-        // Material Boost Fill - only if GeekGlass is enabled (matches InfoPanel and Toolbar)
-        if (g_config.EnableGeekGlass) {
-            m_brushBg->SetColor(bgClr);
-            m_brushBg->SetOpacity(glassConfig.opacity);
-            pDC->FillRectangle(panelRect, m_brushBg.Get());
-            
-            m_geekGlass.DrawGeekGlassToppings(pDC, glassConfig);
-        }
     }
 
     const auto& tp = QuickView::UI::Theme::GetThemePalette();
@@ -1097,16 +1065,9 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
                 }
             }
 
-            // [UX Design] Readability ceiling: we want 100% full opacity at 100% panels concentration,
-            // while retaining 60% minimum opacity at 0% panels concentration to protect text contrast.
-            float panelsOpacity = g_config.GlassPanelsOpacity / 100.0f;
-            float protectedOpacity = 0.60f + panelsOpacity * 0.40f;
-            float finalAlpha = protectedOpacity * m_transitionProgress;
-            
-            D2D1_COLOR_F tipBgClr = isLight 
-                ? D2D1::ColorF(0.96f, 0.96f, 0.98f, finalAlpha) 
-                : D2D1::ColorF(0.11f, 0.11f, 0.13f, finalAlpha);
-                
+            auto tipBgClr = QuickView::UI::GeekGlass::SurfaceColor(isLight,
+                QuickView::UI::GeekGlass::Surface::Toast, glassConfig.opacity, glassConfig.tintAlpha);
+            tipBgClr.a *= m_transitionProgress;
             m_brushOverlay->SetColor(tipBgClr);
             m_brushOverlay->SetOpacity(1.0f);
             

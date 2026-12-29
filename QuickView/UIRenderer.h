@@ -262,7 +262,20 @@ private:
     InfoRow m_hoverInfoRow; // Cached row for HUD tooltips
     
     // Drawing functions
-    void DrawOSD(ID2D1DeviceContext* dc, HWND hwnd);
+    QuickView::UI::GeekGlass::GeekGlassConfig PanelGlass(D2D1_RECT_F bounds, float radius,
+        QuickView::UI::GeekGlass::Surface surface = QuickView::UI::GeekGlass::Surface::Panel) const;
+    struct Toast {
+        ComPtr<IDWriteTextLayout> layout;
+        D2D1_RECT_F bounds{};
+        D2D1_POINT_2F origin{};
+        OSDMark mark = OSDMark::None;
+    };
+    struct OSDLayout {
+        std::array<Toast, 2> toasts{};
+        RECT dirty{};
+    };
+    OSDLayout LayoutOSD() const;
+    void DrawOSD(ID2D1DeviceContext* dc, const OSDLayout& layout);
     void DrawCropOverlay(ID2D1DeviceContext* dc, HWND hwnd);
     // [Loupe] press-and-hold magnifier overlay (shows the region at actual pixels)
     void DrawLoupe(ID2D1DeviceContext* dc, HWND hwnd);
@@ -290,10 +303,6 @@ public:
     std::wstring MakeEndEllipsis(float maxWidth, std::wstring_view text, IDWriteTextFormat* format = nullptr);
     float GetInfoPanelScale() const;
 
-private:
-    // Dirty Rects calculation
-    RECT CalculateOSDDirtyRect();
-    
 private:
     std::unordered_map<std::string, QuickView::UI::GeekGlass::GeekGlassEngine> m_glassCache;
 
@@ -387,7 +396,7 @@ private:
     bool m_dynamicFullDirty = true; // Need full update of Dynamic layer
     
     // OSD Dirty Rect calculation cache
-    D2D1_RECT_F m_lastOSDRect = {};
+    RECT m_lastOSDRect{};
     
     UINT m_width = 0;
     UINT m_height = 0;

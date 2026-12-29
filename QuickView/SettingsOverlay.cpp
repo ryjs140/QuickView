@@ -100,18 +100,19 @@ inline QuickView::UI::WidgetPalette ToWidgetPalette(const SettingsThemePalette& 
 
 SettingsThemePalette GetSettingsThemePalette() {
     const auto& tp = QuickView::UI::Theme::GetThemePalette();
+    const auto surface = QuickView::UI::GeekGlass::GetSurfaceColor(QuickView::UI::GeekGlass::Surface::Modal);
     return {
         .dimmer = tp.dimmer,
         .text = tp.text,
-        .textDim = tp.textDim,
+        .textDim = QuickView::UI::GeekGlass::ReadableInk(tp, surface, tp.textDim),
         .accent = tp.accentFill,
-        .accentText = tp.accentText,
+        .accentText = QuickView::UI::GeekGlass::ReadableInk(tp, surface, tp.accentText),
         .onAccentText = tp.onAccentText,
         .controlBg = tp.controlBg,
         .border = tp.border,
         .success = tp.success,
         .error = tp.error,
-        .panelBg = D2D1::ColorF(tp.panelBg.r, tp.panelBg.g, tp.panelBg.b, g_config.GlassModalsOpacity / 100.0f),
+        .panelBg = tp.panelBg,
         .hoverTint = tp.hoverTint,
         .disabledFill = tp.disabledFill,
         .subtleTint = tp.subtleTint,
@@ -6059,40 +6060,12 @@ void SettingsOverlay::Render(ID2D1DeviceContext* pRT, float winW, float winH) {
 
         D2D1_ROUNDED_RECT hudRounded = D2D1::RoundedRect(hudRect, radius, radius);
 
-        // 3. Draw HUD Panel Background (Geek Glass or Fallback)
-        if (m_bgCmdList) {
-            m_geekGlass.InitializeResources(pRT);
-            QuickView::UI::GeekGlass::GeekGlassConfig config = QuickView::UI::GeekGlass::GetGlobalThemeConfig();
-            config.panelBounds = hudRect;
-            config.cornerRadius = radius;
-            
-            // Override with local scale awareness for Settings UI if needed
-            config.blurStandardDeviation *= m_uiScale; 
-
-            config.shadowOpacity = g_config.GlassShadowOpacity;
-            config.pBackgroundCommandList = m_bgCmdList;
-            config.backgroundTransform = m_bgTransform;
-            m_geekGlass.DrawGeekGlassPanel(pRT, config);
-
-            // [Material Booster] Ensure visual parity with Info Panel
-            ComPtr<ID2D1SolidColorBrush> materialBrush;
-            bool isLight = (config.theme == QuickView::UI::GeekGlass::ThemeMode::Light);
-            D2D1_COLOR_F fillerColor = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f);
-            pRT->CreateSolidColorBrush(fillerColor, &materialBrush);
-            
-            if (materialBrush) {
-                materialBrush->SetOpacity(config.opacity); // Use global Modal opacity
-                // [Fix] Scaled Radius to match GeekGlass properly
-                pRT->FillRoundedRectangle(D2D1::RoundedRect(hudRect, config.cornerRadius, config.cornerRadius), materialBrush.Get());
-            }
-        } else {
-            ComPtr<ID2D1SolidColorBrush> brushPanelBg;
-            pRT->CreateSolidColorBrush(palette.panelBg, &brushPanelBg);
-            if (brushPanelBg) {
-                brushPanelBg->SetOpacity(g_config.GlassModalsOpacity / 100.0f);
-                pRT->FillRoundedRectangle(hudRounded, brushPanelBg.Get());
-            }
-        }
+        auto glass = QuickView::UI::GeekGlass::GetGlobalThemeConfig(
+            QuickView::UI::GeekGlass::Surface::Modal, hudRect, radius, m_uiScale);
+        glass.pBackgroundCommandList = m_bgCmdList;
+        glass.backgroundTransform = m_bgTransform;
+        glass.strokeWeight = 0.0f;
+        m_geekGlass.DrawGeekGlassPanel(pRT, glass);
 
         // 4. Draw Border
         if (m_brushBorder) {
@@ -6123,40 +6096,7 @@ void SettingsOverlay::Render(ID2D1DeviceContext* pRT, float winW, float winH) {
             layerPushed = true;
         }
 
-        // [Right Baseline] Material System
-        // Content area follows masterOpacity directly. 
-        // Sidebar is always 15% more opaque than content to maintain depth.
-        D2D1_RECT_F sidebarRect = D2D1::RectF(hudX, hudY, hudX + sidebarW, hudY + hudH);
-        D2D1_RECT_F contentRect = D2D1::RectF(hudX + sidebarW, hudY, hudX + hudW, hudY + hudH);
-
-        float masterOpacity = g_config.GlassModalsOpacity / 100.0f;
-        float sbAlpha = (std::min)(1.0f, masterOpacity + 0.15f);
-        float ctAlpha = masterOpacity;
-
-        D2D1_COLOR_F solidPanelColor = palette.panelBg;
-        solidPanelColor.a = 1.0f; // Use a solid base for the filler brush
-
-        ComPtr<ID2D1SolidColorBrush> brushFiller;
-        pRT->CreateSolidColorBrush(solidPanelColor, &brushFiller);
-
-        // Draw Sidebar (Heavier)
-        brushFiller->SetOpacity(sbAlpha);
-        pRT->FillRectangle(sidebarRect, brushFiller.Get());
-        
-        // Draw Content Area (Baseline)
-        brushFiller->SetOpacity(ctAlpha);
-        pRT->FillRectangle(contentRect, brushFiller.Get());
-
-        // [Glass Souls Restoration]
-        // Draw the highlights and bevel again on top of the fillers 
-        // to keep it looking like glass instead of a flat mask.
-        if (g_config.EnableGeekGlass) {
-            auto config = QuickView::UI::GeekGlass::GetGlobalThemeConfig();
-            config.panelBounds = hudRect;
-            config.cornerRadius = radius;
-            m_geekGlass.DrawGeekGlassToppings(pRT, config);
-        }
-
+        const auto sidebarRect = D2D1::RectF(hudX, hudY, hudX + sidebarW, hudY + hudH);
         // --- Sidebar Post-Processing ---
         
         // [Tech Gray Aesthetic] Sidebar uses a deeper, cool-toned foundation

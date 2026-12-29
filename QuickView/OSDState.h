@@ -10,7 +10,7 @@ extern AppConfig g_config;
 extern void RequestRepaint(QuickView::PaintLayer layer);
 
 enum class OSDPosition { Bottom, Top, TopRight };
-enum class OSDMark { None, Success, Failure };
+enum class OSDMark { None, Success, Failure, FirstImage, LastImage };
 
 struct PersistentTaskInfo {
     bool IsActive = false;

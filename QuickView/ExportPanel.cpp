@@ -1398,43 +1398,15 @@ void ExportPanel::Render(ID2D1DeviceContext* dc, float width, float height, IDWr
     dc->CreateSolidColorBrush(dimmerClr, &pDimmerBrush);
     dc->FillRectangle(D2D1::RectF(0, 0, width, height), pDimmerBrush.Get());
 
-    // 2. Shared GeekGlass Panel Engine ("Dialog_Main") & Material Boost
-    bool useGlass = g_uiRenderer && g_uiRenderer->GetBackgroundCommandList();
-    if (useGlass) {
-        auto& geekGlass = g_uiRenderer->GetGlassEngine("Dialog_Main");
-        geekGlass.InitializeResources(dc);
-        QuickView::UI::GeekGlass::GeekGlassConfig config;
-        config.theme = isLight ? QuickView::UI::GeekGlass::ThemeMode::Light : QuickView::UI::GeekGlass::ThemeMode::Dark;
-        config.panelBounds = m_panelRect;
-        config.cornerRadius = 10.0f * s;
-        config.enableGeekGlass = g_config.EnableGeekGlass;
-        config.shadowOpacity = g_config.GlassShadowOpacity;
-        config.blurStandardDeviation = g_config.GlassBlurSigma * s;
-        config.opacity = g_config.GlassModalsOpacity / 100.0f;
-        config.tintProfile = g_config.GlassTintProfile;
-        config.customTintColor = D2D1::ColorF(g_config.GlassCustomTintR, g_config.GlassCustomTintG, g_config.GlassCustomTintB, g_config.GlassTintAlpha);
-        config.tintAlpha = g_config.GlassTintAlpha;
-        config.specularOpacity = g_config.GlassSpecularOpacity;
-        config.pBackgroundCommandList = g_uiRenderer->GetBackgroundCommandList();
-        config.backgroundTransform = g_compEngine ? g_compEngine->GetScreenTransform() : D2D1::Matrix3x2F::Identity();
-        
-        geekGlass.DrawGeekGlassPanel(dc, config);
-
-        float masterOpacity = g_config.GlassModalsOpacity / 100.0f;
-        ComPtr<ID2D1SolidColorBrush> materialBrush;
-        D2D1_COLOR_F fillerColor = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f);
-        dc->CreateSolidColorBrush(fillerColor, &materialBrush);
-        if (materialBrush) {
-            materialBrush->SetOpacity(masterOpacity);
-            dc->FillRoundedRectangle(D2D1::RoundedRect(m_panelRect, 10.0f * s, 10.0f * s), materialBrush.Get());
-        }
-
-        geekGlass.DrawGeekGlassToppings(dc, config);
+    auto glass = QuickView::UI::GeekGlass::GetGlobalThemeConfig(
+        QuickView::UI::GeekGlass::Surface::Modal, m_panelRect, 10.0f * s, s);
+    glass.strokeWeight = 0.0f; // The dialog draws its own accent border.
+    if (g_uiRenderer) {
+        glass.pBackgroundCommandList = g_uiRenderer->GetBackgroundCommandList();
+        glass.backgroundTransform = g_compEngine ? g_compEngine->GetScreenTransform() : D2D1::Matrix3x2F::Identity();
+        g_uiRenderer->GetGlassEngine("Dialog_Main").DrawGeekGlassPanel(dc, glass);
     } else {
-        ComPtr<ID2D1SolidColorBrush> pBgBrush;
-        D2D1_COLOR_F bgClr = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f);
-        dc->CreateSolidColorBrush(D2D1::ColorF(bgClr.r, bgClr.g, bgClr.b, g_config.GlassModalsOpacity / 100.0f), &pBgBrush);
-        dc->FillRoundedRectangle(D2D1::RoundedRect(m_panelRect, 10.0f * s, 10.0f * s), pBgBrush.Get());
+        QuickView::UI::GeekGlass::DrawPlainPanel(dc, glass);
     }
 
     // 3. Accent Color Border Outline
