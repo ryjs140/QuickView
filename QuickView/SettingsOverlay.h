@@ -1,4 +1,5 @@
 #pragma once
+#include "Motion.h"
 #include "pch.h"
 #include <vector>
 #include <string>
@@ -138,6 +139,7 @@ public:
     SettingsAction OnLButtonUp(float x, float y);
     SettingsAction OnMButtonDown(float x, float y);
     SettingsAction OnMButtonUp(float x, float y);
+    bool AdvanceScroll();
     bool OnMouseWheel(float delta); 
     bool OnKeyDown(WPARAM key);
     bool OnChar(WPARAM wParam);
@@ -302,6 +304,7 @@ private:
     void StopCaretTimer();
 
     // Scrollbar state
+    QuickView::Motion::Tween m_wheel;
     float m_scrollOffset = 0.0f;
     float m_settingsContentHeight = 0.0f;
     bool m_isDraggingScrollbar = false;

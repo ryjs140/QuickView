@@ -16,6 +16,55 @@ struct Rail {
 
 inline float Smooth(float t) { return t * t * (3.f - 2.f * t); }
 
+// The seek index is always updated immediately. Limit redundant paints during
+// a burst of mouse moves and stop requesting frames when the pointer rests.
+class DragPaint {
+    bool active = false, pending = false;
+
+public:
+    bool Active() const { return active; }
+    bool RequestImmediate() {
+        pending = active;
+        active = true;
+        return !pending;
+    }
+    bool Advance() {
+        active = pending;
+        pending = false;
+        return active;
+    }
+};
+
+// RailAt applies smoothstep once. Only the radius eases, never the selected
+// file or the preview position. Direction changes resume at the visible size.
+class HoverMotion {
+    float value = 0, from = 0, target = 0;
+    double start = 0;
+
+public:
+    float Value() const { return value; }
+    bool Active() const { return value != target; }
+
+    void Set(bool hovered, double now, bool animate) {
+        const float next = hovered ? 1.f : 0.f;
+        if (target != next) {
+            target = next;
+            from = value;
+            start = now;
+        }
+        if (!animate) value = target;
+    }
+
+    bool Advance(double now, bool animate) {
+        if (!Active()) return false;
+        const float previous = value;
+        const float step = static_cast<float>((std::max)(0.0, now - start) / 0.105);
+        if (!animate || step >= std::abs(target - from)) value = target;
+        else value = target > from ? from + step : from - step;
+        return previous != value;
+    }
+};
+
 inline Rail RailAt(float top, float scale, float hover, bool dragging) {
     const float thickness = (std::max)(1.f, std::round(2.f * scale));
     const float radius = dragging ? 5.f : 3.85f + .7f * Smooth(std::clamp(hover, 0.f, 1.f));

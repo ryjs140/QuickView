@@ -215,3 +215,59 @@ TEST(PhotoSeek, FrameCounterKeepsBothEndsReachableAndNumbersStable) {
             EXPECT_EQ(PhotoSeek::FrameAt(float(i) / (count - 1), count), i);
     }
 }
+
+TEST(PhotoSeek, DragUpdatesImmediatelyThenCoalescesUntilTheNextRefresh) {
+    PhotoSeek::DragPaint drag;
+    EXPECT_FALSE(drag.Active());
+    EXPECT_TRUE(drag.RequestImmediate());
+    for (int frame = 0; frame < 40; ++frame) {
+        for (int i = 0; i < 10; ++i) EXPECT_FALSE(drag.RequestImmediate());
+        EXPECT_TRUE(drag.Advance());
+        EXPECT_TRUE(drag.Active());
+    }
+    EXPECT_FALSE(drag.Advance());
+    EXPECT_FALSE(drag.Active());
+    EXPECT_TRUE(drag.RequestImmediate());
+    EXPECT_FALSE(drag.RequestImmediate());
+    drag = {}; // Releasing the pointer paints the final selection directly.
+    EXPECT_FALSE(drag.Advance());
+}
+
+TEST(PhotoSeek, DotHoverTracksElapsedTimeWithoutRestartingAtEachPhoto) {
+    for (const int hz : {60, 120, 160, 165, 240}) {
+        PhotoSeek::HoverMotion dot;
+        dot.Set(true, 100, true);
+        int frames = 0;
+        while (dot.Active() && frames < 50) {
+            const double now = 100 + ++frames / double(hz);
+            dot.Set(true, now, true);
+            const float previous = dot.Value();
+            EXPECT_TRUE(dot.Advance(now, true));
+            EXPECT_GT(dot.Value(), previous);
+        }
+        EXPECT_EQ(frames, static_cast<int>(std::ceil(0.105 * hz)));
+        EXPECT_FLOAT_EQ(dot.Value(), 1.f);
+        EXPECT_FALSE(dot.Advance(110, true));
+    }
+}
+
+TEST(PhotoSeek, DotHoverReversesFromCurrentRadiusAndHonorsMotionSetting) {
+    PhotoSeek::HoverMotion dot;
+    dot.Set(true, 5, true);
+    dot.Advance(5.042, true);
+    EXPECT_NEAR(dot.Value(), 0.4f, 1e-6);
+    dot.Set(false, 5.042, true);
+    EXPECT_NEAR(dot.Value(), 0.4f, 1e-6);
+    dot.Advance(5.063, true);
+    EXPECT_NEAR(dot.Value(), 0.2f, 1e-6);
+    dot.Advance(5.085, true);
+    EXPECT_FALSE(dot.Active());
+    EXPECT_EQ(dot.Value(), 0.f);
+    dot.Set(true, 6, false);
+    EXPECT_FALSE(dot.Active());
+    EXPECT_EQ(dot.Value(), 1.f);
+    dot.Set(false, 7, true);
+    EXPECT_TRUE(dot.Advance(7.01, false));
+    EXPECT_EQ(dot.Value(), 0.f);
+    EXPECT_FALSE(dot.Active());
+}

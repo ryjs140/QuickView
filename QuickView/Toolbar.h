@@ -1,4 +1,5 @@
 #pragma once
+#include "Motion.h"
 #include "pch.h"
 #include <vector>
 #include <string>
@@ -86,6 +87,7 @@ public:
     bool EndPhotoPreviewResize() { return m_previewWheel.Reset(); }
     bool BeginPhotoSeek(float x, float y);
     bool UpdatePhotoSeek(float x);
+    bool RequestImmediateSeekPaint() { return m_seekPaint.RequestImmediate(); }
     int EndPhotoSeek();
     bool IsSeekingPhoto() const { return m_seekCount > 0; }
 
@@ -100,15 +102,12 @@ public:
     
     bool IsVisible() const { return m_opacity > 0.0f; }
     bool GetTargetVisible() const { return m_targetVisible; }
-    bool IsAnimating() const {
-        const float target = m_targetVisible ? 1.0f : 0.0f;
-        return fabsf(m_opacity - target) > 0.001f || m_railHover != RailHoverTarget();
-    }
+    bool IsAnimating() const { return m_fade.Active() || m_railHover.Active() || m_seekPaint.Active(); }
     bool IsInteractable() const {
         return !m_windowTooNarrow && (m_targetVisible || m_opacity >= 0.15f);
     }
     void SetVisible(bool visible, bool immediate = false);
-    void HideImmediately() { ClearPhotoHover(); m_opacity = 0.0f; m_targetVisible = false; m_lastAnimQpc = 0; }
+    void HideImmediately() { ClearPhotoHover(); m_opacity = 0.0f; m_targetVisible = false; m_fade.Stop(); }
     bool IsPinned() const { return m_isPinned; }
     void TogglePin() { m_isPinned = !m_isPinned; }
     void SetPinned(bool pinned) { m_isPinned = pinned; }
@@ -119,7 +118,7 @@ public:
     bool IsPointInTriggerZone(float x, float y, float winW, float winH, bool expanded) const;
     D2D1_RECT_F GetBounds() const { return m_bgRect.rect; }
 
-    // Animation Step (returns true if opacity changed and static layer needs repaint)
+    // Returns true when the fade, hover or latest drag position needs painting.
     bool UpdateAnimation();
 
     // State Setters
@@ -183,7 +182,7 @@ private:
     float m_uiScale = 1.0f;
     float m_uiFontScale = 0.0f;
     float m_safeBottomInset = 0.0f;
-    int64_t m_lastAnimQpc = 0;
+    QuickView::Motion::Tween m_fade;
 
     bool m_targetVisible = false;
     bool m_isPinned = false;
@@ -225,9 +224,9 @@ private:
     
     D2D1_RECT_F m_photoTrack = {};
     PhotoSeek::PreviewWheel m_previewWheel;
-    void ClearPhotoHover() { m_photoHover = -1; m_previewWheel.Reset(); m_railHover = 0; }
-    float RailHoverTarget() const { return m_photoHover >= 0 ? 1.f : 0.f; }
-    float m_railHover = 0;
+    void ClearPhotoHover() { m_photoHover = -1; m_previewWheel.Reset(); m_railHover = {}; }
+    PhotoSeek::HoverMotion m_railHover;
+    PhotoSeek::DragPaint m_seekPaint;
     ComPtr<ID2D1PathGeometry> m_railGeometry;
     ComPtr<ID2D1LinearGradientBrush> m_railInk;
     uint32_t m_railRgb = 0;

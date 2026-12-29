@@ -5,6 +5,7 @@
 #include "ImageTypes.h"
 
 #include "EditState.h"
+#include "Motion.h"
 extern AppConfig g_config;
 
 extern void RequestRepaint(QuickView::PaintLayer layer);
@@ -24,7 +25,8 @@ struct OSDState {
     std::wstring MessageLeft;  // For compare mode
     std::wstring MessageRight; // For compare mode
     bool IsCompareOSD = false;
-    DWORD StartTime = 0;
+    static constexpr UINT_PTR TimerId = 994;
+    double StartTime = 0;
     DWORD Duration = 1000;
     bool IsError = false;
     bool IsWarning = false;
@@ -39,7 +41,7 @@ struct OSDState {
         if (!g_config.ShowOSD) return;
         Message = msg;
         IsCompareOSD = false;
-        StartTime = GetTickCount();
+        StartTime = QuickView::Motion::Now();
         IsError = error;
         IsWarning = warning;
         CustomColor = color;
@@ -47,7 +49,7 @@ struct OSDState {
         Duration = durationMs;
         Progress = progress;
         if (hwnd) {
-            SetTimer(hwnd, 994, 30, nullptr);
+            SetTimer(hwnd, TimerId, Duration - FadeMs(), nullptr);
             RequestRepaint(QuickView::PaintLayer::Dynamic);
         }
     }
@@ -101,9 +103,9 @@ struct OSDState {
         if (progress >= 0.0f) {
             Progress = progress;
         }
-        StartTime = GetTickCount();
+        StartTime = QuickView::Motion::Now();
         if (hwnd) {
-            SetTimer(hwnd, 994, 30, nullptr);
+            SetTimer(hwnd, TimerId, Duration - FadeMs(), nullptr);
             RequestRepaint(QuickView::PaintLayer::Dynamic);
         }
     }
@@ -138,7 +140,7 @@ struct OSDState {
         MessageRight = right;
         Message = L"COMPARE"; // Dummy to trigger visibility
         IsCompareOSD = true;
-        StartTime = GetTickCount();
+        StartTime = QuickView::Motion::Now();
         IsError = false;
         IsWarning = false;
         CustomColor = color;
@@ -146,13 +148,32 @@ struct OSDState {
         Duration = durationMs;
         Progress = -1.0f;
         if (hwnd) {
-            SetTimer(hwnd, 994, 30, nullptr);
+            SetTimer(hwnd, TimerId, Duration - FadeMs(), nullptr);
             RequestRepaint(QuickView::PaintLayer::Dynamic);
         }
     }
 
+    DWORD FadeMs() const {
+        return g_config.GlassUIAnimations && !PersistentTask.IsActive ? (std::min)(Duration / 3, 140UL) : 0;
+    }
+
+    double RemainingMs() const {
+        return Duration - (QuickView::Motion::Now() - StartTime) * 1000.0;
+    }
+
     bool IsTransientActive() const {
-        return (!Message.empty() || IsCompareOSD) && (GetTickCount() - StartTime) < Duration;
+        return (!Message.empty() || IsCompareOSD) && RemainingMs() > 0;
+    }
+
+    bool IsFading() const {
+        return FadeMs() != 0 && RemainingMs() <= FadeMs();
+    }
+
+    float Opacity() const {
+        const DWORD fade = FadeMs();
+        if (!fade) return 1.0f;
+        const float t = std::clamp(static_cast<float>(RemainingMs() / fade), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
     }
 
     bool IsVisible() const {

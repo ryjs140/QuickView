@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "UiFont.h"
 #include "GeekContextMenu.h"
+#include "FrameClock.h"
 #include "RenderEngine.h"
 #include "EditState.h"
 #include "SystemInfo.h"
@@ -87,7 +88,6 @@ bool GeekContextMenu::s_classRegistered = false;
 GeekContextMenu::~GeekContextMenu() {
     CloseSubmenu();
     if (m_hwnd) {
-        KillTimer(m_hwnd, TIMER_ANIM);
         KillTimer(m_hwnd, TIMER_FOCUS);
         HideActionTip();
         DestroyWindow(m_hwnd);
@@ -199,7 +199,6 @@ void GeekContextMenu::ShowMenu(HWND parent, int sx, int sy,
     // Prime first frame before the window is visible to avoid a transparent flash.
     menu->m_animT = g_config.GlassUIAnimations ? 0.0f : 1.0f;
     menu->m_animating = g_config.GlassUIAnimations;
-    if (menu->m_animating) menu->m_animStart = std::chrono::steady_clock::now();
     menu->RenderAndUI();
 
     ShowWindow(menu->m_hwnd, SW_SHOW);
@@ -209,9 +208,10 @@ void GeekContextMenu::ShowMenu(HWND parent, int sx, int sy,
 
     SetCapture(menu->m_hwnd);
     SetTimer(menu->m_hwnd, TIMER_FOCUS, 100, nullptr);
-    if (menu->m_animating) SetTimer(menu->m_hwnd, TIMER_ANIM, 16, nullptr);
-
+    // Menu layout and backdrop setup must not consume the first few frames.
+    if (menu->m_animating) menu->m_animStart = std::chrono::steady_clock::now();
     s_root = std::move(menu);
+    frameClock.Set(MotionTrack::Menu, s_root->m_animating);
 }
 
 void GeekContextMenu::ShowSubmenuPopup(HWND parent, int sx, int sy,
@@ -267,7 +267,6 @@ void GeekContextMenu::ShowSubmenuPopup(HWND parent, int sx, int sy,
 
     sub->m_animT = g_config.GlassUIAnimations ? 0.0f : 1.0f;
     sub->m_animating = g_config.GlassUIAnimations;
-    if (sub->m_animating) sub->m_animStart = std::chrono::steady_clock::now();
     sub->RenderAndUI();
 
     GeekContextMenu* rawSub = sub.get();
@@ -278,7 +277,10 @@ void GeekContextMenu::ShowSubmenuPopup(HWND parent, int sx, int sy,
     ShowWindow(rawSub->m_hwnd, SW_SHOW);
     SetForegroundWindow(rawSub->m_hwnd);
     rawSub->m_hasBackdrop = rawSub->ApplyBackdrop();
-    if (rawSub->m_animating) SetTimer(rawSub->m_hwnd, TIMER_ANIM, 16, nullptr);
+    if (rawSub->m_animating) {
+        rawSub->m_animStart = std::chrono::steady_clock::now();
+        frameClock.Set(MotionTrack::Menu);
+    }
 }
 
 void GeekContextMenu::DismissAll(UINT cmdId) {
@@ -289,6 +291,7 @@ void GeekContextMenu::DismissAll(UINT cmdId) {
         ReleaseCapture();
     }
     s_root.reset();
+    frameClock.Set(MotionTrack::Menu, false);
     if (cmdId && appHwnd) PostMessage(appHwnd, WM_COMMAND, cmdId, 0);
     // Resume any deferred tile uploads or progress bar animation paused while the menu was open.
     if (appHwnd) PostMessage(appHwnd, WM_APP + 4, 0, 0);
@@ -399,7 +402,6 @@ LRESULT GeekContextMenu::HandleMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ShowActionTip();
             return 0;
         }
-        if (wp == TIMER_ANIM) { TickAnimation(); return 0; }
         if (wp == TIMER_FOCUS) {
             if (ShouldSuppressDismiss()) return 0;
             // Host app must remain foreground (we never activate the menu).
@@ -1108,27 +1110,22 @@ bool GeekContextMenu::ShouldSuppressDismiss() const {
 // ============================================================
 // Animation
 // ============================================================
-void GeekContextMenu::StartAnimation() {
-    if (!g_config.GlassUIAnimations) {
-        m_animating = false;
-        m_animT = 1.0f;
-        RenderAndUI();
-        return;
+bool GeekContextMenu::TickAnimations() {
+    bool active = false;
+    for (auto* menu = s_root.get(); menu; menu = menu->m_childMenu.get()) {
+        if (menu->m_animating) menu->TickAnimation();
+        active |= menu->m_animating;
     }
-    m_animating = true;
-    m_animT = 0.0f;
-    m_animStart = std::chrono::steady_clock::now();
-    SetTimer(m_hwnd, TIMER_ANIM, 16, nullptr);
+    return active;
 }
 
 void GeekContextMenu::TickAnimation() {
-    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+    const auto elapsed = std::chrono::duration<float, std::milli>(
         std::chrono::steady_clock::now() - m_animStart).count();
-    m_animT = static_cast<float>(elapsed) / ANIM_MS;
+    m_animT = elapsed / ANIM_MS;
     if (m_animT >= 1.0f) {
         m_animT = 1.0f;
         m_animating = false;
-        KillTimer(m_hwnd, TIMER_ANIM);
     }
     // Only the HWND position and visual opacity change during the slide.
     ApplyAnimation();
@@ -1138,18 +1135,18 @@ void GeekContextMenu::TickAnimation() {
 void GeekContextMenu::ApplyAnimation() {
     float easeT = 1.0f;
     if (m_animating) {
-        easeT = 1.0f - std::pow(1.0f - m_animT, 3.0f);
+        easeT = m_animT * (2.0f - m_animT);
     }
 
     // Slide-up without activating.
-    int offsetY = static_cast<int>(10.0f * (1.0f - easeT));
+    const int offsetY = std::lround(10.0f * (1.0f - easeT));
     SetWindowPos(m_hwnd, nullptr, m_targetX, m_targetY + offsetY, 0, 0,
                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOOWNERZORDER);
 
     if (m_dcompVisual) {
         ComPtr<IDCompositionVisual3> v3;
         if (SUCCEEDED(m_dcompVisual.As(&v3))) {
-            // Start visible immediately (>= 85% opacity) so content is crisp even before WM_TIMER ticks.
+            // Start visible immediately (>= 85% opacity) so content is crisp even before the first refresh.
             const float visualOpacity = m_animating ? (0.85f + 0.15f * easeT) : 1.0f;
             v3->SetOpacity(visualOpacity);
         }

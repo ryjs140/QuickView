@@ -74,6 +74,7 @@ set(QUICKVIEW_SOURCES
     QuickView/CompareController.cpp
     QuickView/DialogController.cpp
     QuickView/ZoomAnimation.cpp
+    QuickView/FrameClock.cpp
     QuickView/ColorMath.cpp
     QuickView/pch.cpp
     QuickView/AppStrings.cpp
@@ -520,6 +521,7 @@ add_executable(QuickViewTests
     tests/HdrPipelineTests.cpp
     tests/ColorPipelineTests.cpp
     tests/ViewPanTests.cpp
+    tests/MotionTests.cpp
     QuickView/ViewPanController.cpp
     QuickView/TileManager.cpp
     QuickView/AiActionManager.cpp

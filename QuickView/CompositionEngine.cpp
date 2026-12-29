@@ -458,6 +458,10 @@ HRESULT CompositionEngine::Initialize(HWND hwnd, ID3D11Device* d3dDevice, ID2D1D
 
     hr = m_device->CreateVisual(&m_galleryLayer.visual);
     if (FAILED(hr)) return hr;
+    m_galleryLayer.visual.As(&m_galleryFadeVisual);
+    m_galleryOpacity = 1.0f;
+    m_galleryAnimationStart = -1;
+    m_galleryAnimationSupported = true;
     
     hr = m_device->CreateVisual(&m_staticLayer.visual);
     if (FAILED(hr)) return hr;
@@ -1120,6 +1124,38 @@ HRESULT CompositionEngine::ClearImageOverlay() {
     return S_OK;
 }
 
+bool CompositionEngine::SetGalleryOpacity(float opacity, const QuickView::Motion::Tween* transition) {
+    if (!m_galleryFadeVisual) return false;
+    // Only the full grid has fixed geometry during a fade. Its opacity can
+    // keep progressing on the compositor even while a thumbnail batch is slow.
+    if (m_galleryAnimationSupported && transition && transition->Active()) {
+        const auto curve = transition->Coefficients();
+        if (curve.start == m_galleryAnimationStart && transition->Goal() == m_galleryOpacity)
+            return true;
+
+        ComPtr<IDCompositionAnimation> animation;
+        LARGE_INTEGER start{}, frequency{};
+        QueryPerformanceFrequency(&frequency);
+        QueryPerformanceCounter(&start);
+        start.QuadPart -= std::llround((QuickView::Motion::Now() - curve.start) * frequency.QuadPart);
+        if (SUCCEEDED(m_device->CreateAnimation(&animation)) &&
+            SUCCEEDED(animation->SetAbsoluteBeginTime(start)) &&
+            SUCCEEDED(animation->AddCubic(0, curve.constant, curve.linear, curve.quadratic, curve.cubic)) &&
+            SUCCEEDED(animation->End(curve.duration, transition->Goal())) &&
+            SUCCEEDED(m_galleryFadeVisual->SetOpacity(animation.Get()))) {
+            m_galleryAnimationStart = curve.start;
+            m_galleryOpacity = transition->Goal();
+            return true;
+        }
+        m_galleryAnimationSupported = false; // Fall back once per device.
+    }
+    if (!HasGalleryAnimation() && opacity == m_galleryOpacity) return true;
+    if (FAILED(m_galleryFadeVisual->SetOpacity(opacity))) return false;
+    m_galleryAnimationStart = -1;
+    m_galleryOpacity = opacity;
+    return true;
+}
+
 HRESULT CompositionEngine::SetGalleryOffset(float offsetX, float offsetY) {
     if (!m_galleryLayer.visual) return E_FAIL;
     
@@ -1239,11 +1275,11 @@ HRESULT CompositionEngine::UpdateTransformMatrix(VisualState vs, float /*winW*/,
         effectivePanY += (snappedOriginY - originY);
     }
 
-    // 3. Set Transforms Directly (Zero-latency atomic presentation)
-    bool targetChanged = (fabsf(targetScaleX - m_currentScale * m_currentCompScaleX) > 0.0001f) ||
-                         (fabsf(targetScaleY - m_currentScale * m_currentCompScaleY) > 0.0001f) ||
-                         (fabsf(effectivePanX - m_currentPanX) > 0.0001f) ||
-                         (fabsf(effectivePanY - m_currentPanY) > 0.0001f);
+    // At high refresh a small per-frame delta may represent several pixels
+    // on a large image. Never advance the cached scale past a skipped write.
+    const bool targetChanged = targetScaleX != m_currentScale * m_currentCompScaleX ||
+                               targetScaleY != m_currentScale * m_currentCompScaleY ||
+                               effectivePanX != m_currentPanX || effectivePanY != m_currentPanY;
 
     if (targetChanged) {
         m_scaleTransform->SetScaleX(targetScaleX);
@@ -1342,7 +1378,7 @@ HRESULT CompositionEngine::UpdateBackground(float width, float height, const D2D
 
     extern GalleryOverlay g_gallery;
     float galleryH =
-        g_gallery.IsVisible() ? g_gallery.GetVisualHeight((float)h) : 0.0f;
+        showGrid && g_gallery.IsVisible() ? g_gallery.GetVisualHeight((float)h) : 0.0f;
 
     extern SlideshowState g_slideshowState;
     extern AppConfig g_config;

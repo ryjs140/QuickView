@@ -1,4 +1,5 @@
 #pragma once
+#include "Motion.h"
 #include "pch.h"
 #include <string>
 #include <cwchar>
@@ -121,6 +122,7 @@ public:
     }
     
     // ===== Layered Rendering Control =====
+    void MarkViewportOverlaysDirty();
     void MarkStaticDirty() { m_isStaticDirty = true; }
     void MarkDynamicDirty() { m_isDynamicDirty = true; m_dynamicFullDirty = true; }
     void MarkGalleryDirty() { m_isGalleryDirty = true; }
@@ -138,7 +140,7 @@ public:
     void MarkOSDDirty() { m_isDynamicDirty = true; m_osdDirty = true; }
     void MarkTooltipDirty() { m_isDynamicDirty = true; m_tooltipDirty = true; }
     
-    bool RenderAll(HWND hwnd, float deltaTime);  // Render all layers that need updating
+    bool RenderAll(HWND hwnd);  // Render all layers that need updating
     
     void UpdateMetadata(const CImageLoader::ImageMetadata& metadata, const std::wstring& imagePath);
     void UpdateViewState(const ViewState& viewState);
@@ -163,18 +165,27 @@ public:
     // ===== UI State Updates =====
     void SetOSD(const std::wstring& text, float opacity, D2D1_COLOR_F color = D2D1::ColorF(D2D1::ColorF::White), OSDPosition pos = OSDPosition::Bottom, float progress = -1.0f);
     void SetCompareOSD(const std::wstring& left, const std::wstring& right, float opacity, D2D1_COLOR_F color = D2D1::ColorF(D2D1::ColorF::White));
-    void SetDebugHUDVisible(bool visible) { m_showDebugHUD = visible; MarkDynamicDirty(); }
+    void SetDebugHUDVisible(bool visible) { if (m_showDebugHUD != visible) { m_showDebugHUD = visible; MarkDynamicDirty(); } }
     void SetTileGridVisible(bool visible) { m_showTileGrid = visible; MarkDynamicDirty(); }
     
     // [HUD V4] Zero-Cost Telemetry
-    void SetTelemetry(const ImageEngine::TelemetrySnapshot& s) { m_telemetry = s; MarkDynamicDirty(); }
+    void SetTelemetry(const ImageEngine::TelemetrySnapshot& s) {
+        if (m_decodeWasActive || m_decodeNeedsAnimTimer ||
+            s.tileCount != m_telemetry.tileCount || s.tilesReady != m_telemetry.tilesReady ||
+            s.activeTileJobs != m_telemetry.activeTileJobs || s.baseLayerReady != m_telemetry.baseLayerReady ||
+            s.heavyBusyWorkers != m_telemetry.heavyBusyWorkers || s.masterWarmupActive != m_telemetry.masterWarmupActive)
+            MarkDynamicDirty();
+        m_telemetry = s;
+    }
     
     void SetRuntimeConfig(const RuntimeConfig& cfg) { m_runtime = cfg; MarkStaticDirty(); }
-    void SetWindowControlHover(int hoverIndex) { m_winCtrlHover = hoverIndex; MarkStaticDirty(); }
-    void SetControlsVisible(bool visible) { m_showControls = visible; MarkStaticDirty(); }
+    void SetWindowControlHover(int hoverIndex) { if (m_winCtrlHover != hoverIndex) { m_winCtrlHover = hoverIndex; MarkStaticDirty(); } }
+    void SetControlsVisible(bool visible) { if (m_showControls != visible) { m_showControls = visible; MarkStaticDirty(); } }
+    static constexpr UINT GlowHoldMs = 450;
+    UINT GlowDelayMs() noexcept;
     void TriggerBorderGlow() noexcept {
         m_borderGlowActive = true;
-        m_borderGlowLastTriggerMs = ::GetTickCount64();
+        m_borderGlowLastTriggerMs = QuickView::Motion::Now() * 1000.0;
         MarkDynamicDirty();
     }
     bool TickBorderGlow() noexcept {
@@ -183,7 +194,7 @@ public:
         return true;
     }
     bool IsBorderGlowActive() const noexcept { return m_borderGlowActive; }
-    void SetPinActive(bool active) { m_pinActive = active; MarkStaticDirty(); }
+    void SetPinActive(bool active) { if (m_pinActive != active) { m_pinActive = active; MarkStaticDirty(); } }
     void SetFullscreenState(bool isFullscreen) { m_isFullscreen = isFullscreen; }
     void SetUIScale(float scale);
     void OnResize(UINT width, UINT height);
@@ -193,7 +204,7 @@ public:
     float GetWindowControlsWidth() const;
     
     // Backward compatibility
-    bool Render(HWND hwnd, float deltaTime) { return RenderAll(hwnd, deltaTime); }
+    bool Render(HWND hwnd) { return RenderAll(hwnd); }
     bool NeedsDecodeProgressTimer() const noexcept { return m_decodeNeedsAnimTimer; }
     bool RenderDecodeProgressOnly(HWND hwnd, const ImageEngine::TelemetrySnapshot& telemetry);
 
@@ -261,6 +272,7 @@ private:
     
     // Drawing functions
     void DrawOSD(ID2D1DeviceContext* dc, HWND hwnd);
+    void DrawOSDContent(ID2D1DeviceContext* dc, HWND hwnd);
     void DrawCropOverlay(ID2D1DeviceContext* dc, HWND hwnd);
     // [Loupe] press-and-hold magnifier overlay (shows the region at actual pixels)
     void DrawLoupe(ID2D1DeviceContext* dc, HWND hwnd);
@@ -393,12 +405,12 @@ private:
     float m_decodeScanPhase = 0.0f;
     float m_decodeDisplayedProgress = 0.0f;
     bool m_decodeWasActive = false;
-    DWORD m_decodeFinishTime = 0;
-    uint64_t m_decodeLastScanTickMs = 0;
+    double m_decodeFinishTime = 0;
+    double m_decodeLastScanTickMs = 0;
     bool m_decodeNeedsAnimTimer = false;
     RECT CalculateDecodeProgressDirtyRect(HWND hwnd) const noexcept;
     bool m_borderGlowActive = false;
-    uint64_t m_borderGlowLastTriggerMs = 0;
+    double m_borderGlowLastTriggerMs = 0;
     ComPtr<ID2D1LinearGradientBrush> m_borderGlowBrush;
     ID2D1DeviceContext* m_borderGlowCachedDc = nullptr;
     D2D1_COLOR_F m_borderGlowCachedColor = { -1.0f, -1.0f, -1.0f, -1.0f };
@@ -408,11 +420,11 @@ private:
     float m_borderGlowCachedR = 0.0f;
     float m_borderGlowCachedB = 0.0f;
     float m_borderGlowCachedDepth = 0.0f;
+    uint8_t m_visibleGlowEdges = 0;
     uint8_t m_borderGlowCachedMask = 0;
     ComPtr<ID2D1StrokeStyle> m_roundStrokeStyle;
     bool m_marqueeStaticActive = false;
     bool m_marqueeDynamicActive = false;
-    bool m_marqueeTimerActive = false;
     void DrawDecodingStatus(ID2D1DeviceContext* dc, HWND hwnd);
     void DrawWelcomeScreen(ID2D1DeviceContext* dc);
     void DrawWelcomeButton(ID2D1DeviceContext* dc, const D2D1_RECT_F& r, const wchar_t* text, const GeekIcons::VectorIcon& icon, int hoverState);

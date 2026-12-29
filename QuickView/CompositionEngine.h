@@ -6,6 +6,7 @@
 #include <wrl/client.h>
 #include "QuickView.h" // For VisualState
 #include "DisplayColorInfo.h"
+#include "Motion.h"
 #include <algorithm>
 #include "TileTypes.h" // Resolve QuickView namespace
 
@@ -119,6 +120,8 @@ public:
     
     // Gallery scroll control (uses DComp SetOffset)
     HRESULT SetGalleryOffset(float offsetX, float offsetY);
+    bool SetGalleryOpacity(float opacity, const QuickView::Motion::Tween* transition);
+    bool HasGalleryAnimation() const { return m_galleryAnimationStart >= 0; }
     
     // Update interpolation mode based on config and state
     void SetImageInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE mode);
@@ -265,6 +268,10 @@ private:
     LayerData m_staticLayer;
     LayerData m_dynamicLayer;
     LayerData m_galleryLayer;
+    ComPtr<IDCompositionVisual3> m_galleryFadeVisual;
+    float m_galleryOpacity = 1.0f;
+    double m_galleryAnimationStart = -1;
+    bool m_galleryAnimationSupported = true;
     
     // D2D Device
     ComPtr<ID2D1Device> m_d2dDevice;

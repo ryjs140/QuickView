@@ -105,6 +105,7 @@ struct SmoothZoomState {
     bool Active = false;
     uint64_t ImageId = 0;
     bool AnimateWindow = false;
+    bool ShowZoomOsd = false;
     bool HasAnchor = false;
     POINT AnchorScreenPt = { 0, 0 };
     RECT SourceWindowRect = { 0, 0, 0, 0 };
@@ -120,7 +121,6 @@ struct SmoothZoomState {
     float AnchorImageY = 0.0f;
     float LastWinW = 0.0f;
     float LastWinH = 0.0f;
-    ULONGLONG LastTick = 0;
 
     void Reset();
 };

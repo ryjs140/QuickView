@@ -1,0 +1,218 @@
+#include "pch.h"
+#include <gtest/gtest.h>
+#include "Motion.h"
+#include "ThumbnailSchedule.h"
+#include "GridBackdrop.h"
+
+using namespace QuickView::Motion;
+
+TEST(MotionTests, RefreshPeriodPreservesFractionalRatesAndHasNo165HzCap) {
+    EXPECT_NEAR(Interval(60000.0 / 1001.0), 1001.0 / 60000.0, 1e-12);
+    EXPECT_NEAR(Interval(165) * 1000, 6.060606, 1e-6);
+    EXPECT_NEAR(Interval(360) * 1000, 2.777778, 1e-6);
+    EXPECT_DOUBLE_EQ(Interval(0), Interval(60));
+    EXPECT_DOUBLE_EQ(Interval(1), Interval(60));
+}
+
+TEST(MotionTests, FallbackSkipsMissedRefreshesAndKeepsItsPhase) {
+    const double step = Interval(165);
+    EXPECT_DOUBLE_EQ(NextDeadline(5, 4.99, step), 5);
+    EXPECT_DOUBLE_EQ(NextDeadline(5, 5, step), 5 + step);
+    EXPECT_NEAR(NextDeadline(5, 5 + step * 12.5, step), 5 + step * 13, 1e-10);
+    for (int i = 0; i <= 48; ++i) {
+        const double exact = 876543.0 + i * step;
+        EXPECT_GT(NextDeadline(876543.0, exact, step), exact);
+    }
+    double due = 1.0;
+    for (int i = 0; i < 1650; ++i) due = NextDeadline(due, due + 0.0003, step);
+    EXPECT_NEAR(due, 11.0, 1e-9);
+}
+
+TEST(MotionTests, GridCacheTracksViewportAndGlassChangesAndLimitsAllocation) {
+    using QuickView::Gallery::GridBackdrop;
+    EXPECT_TRUE(GridBackdrop::Fits(3840, 2160));
+    EXPECT_TRUE(GridBackdrop::Fits(2160, 3840));
+    EXPECT_FALSE(GridBackdrop::Fits(7680, 4320));
+    EXPECT_FALSE(GridBackdrop::Fits(1920, 0));
+    EXPECT_FALSE(GridBackdrop::Fits(1800.5f, 900));
+    QuickView::UI::GeekGlass::GeekGlassConfig glass;
+    glass.panelBounds = D2D1::RectF(0, 0, 1920, 1080);
+    const auto original = GridBackdrop::Describe(glass, true);
+    EXPECT_EQ(original, GridBackdrop::Describe(glass, true));
+    EXPECT_NE(original, GridBackdrop::Describe(glass, false));
+    auto variant = glass;
+    variant.backgroundTransform._31 += 1;
+    EXPECT_NE(original, GridBackdrop::Describe(variant, true));
+    variant = glass;
+    variant.customTintColor.b += 0.1f;
+    EXPECT_NE(original, GridBackdrop::Describe(variant, true));
+    variant = glass;
+    variant.theme = QuickView::UI::GeekGlass::ThemeMode::Light;
+    EXPECT_NE(original, GridBackdrop::Describe(variant, true));
+    variant = glass;
+    variant.panelBounds.right += 1;
+    EXPECT_NE(original, GridBackdrop::Describe(variant, true));
+}
+
+TEST(MotionTests, HudCountsEveryTickWithoutRedrawingCountersEveryTick) {
+    for (int hz : {60, 120, 160, 165, 240}) {
+        Cadence stats;
+        int redraw = 0;
+        for (int n = 0; n <= hz; ++n) redraw += stats.Sample(100.0 + static_cast<double>(n) / hz);
+        EXPECT_GE(redraw, 9);
+        EXPECT_LE(redraw, 12);
+        EXPECT_NEAR(stats.Rate(), hz, 0.001);
+        EXPECT_NEAR(stats.MaxMs(), 1000.0 / hz, 0.001);
+    }
+}
+
+TEST(MotionTests, HudIncludesSlowFramesAndResetsBetweenMonitors) {
+    Cadence stats;
+    for (int i = 0; i <= 80; ++i) stats.Sample(10 + i / 160.0);
+    EXPECT_FLOAT_EQ(stats.Rate(), 160);
+    EXPECT_FLOAT_EQ(stats.MaxMs(), 6.25f);
+    stats = {};
+    stats.Sample(20);
+    stats.Sample(20.25);
+    for (int i = 1; i <= 15; ++i) stats.Sample(20.25 + i / 60.0);
+    EXPECT_FLOAT_EQ(stats.Rate(), 32);
+    EXPECT_FLOAT_EQ(stats.MaxMs(), 250);
+}
+
+TEST(MotionTests, SameWallClockDurationAndEndPointAcrossDisplays) {
+    constexpr double start = 800000.0;
+    for (const double hz : {59.94, 60., 90., 120., 144., 160., 165., 240., 360.}) {
+        SCOPED_TRACE(hz);
+        Tween scale;
+        scale.Start(1.0f, 1.1f, start, 0.125);
+        float value = 1;
+        int frames = 0;
+        while (scale.Active() && frames < 100) {
+            const float previous = value;
+            value = scale.Advance(start + ++frames / hz);
+            EXPECT_GE(value, previous);
+            EXPECT_LE(value, 1.1f);
+        }
+        EXPECT_FLOAT_EQ(value, 1.1f);
+        EXPECT_EQ(frames, static_cast<int>(std::ceil(0.125 * hz)));
+        EXPECT_FLOAT_EQ(scale.Progress(), 1.0f);
+        if (hz == 165.0) EXPECT_EQ(frames, 21);
+    }
+}
+
+TEST(MotionTests, CompositorOpacityMatchesUiTimeIncludingMidFadeReversal) {
+    Tween fade;
+    auto check = [&](int frames) {
+        const auto c = fade.Coefficients();
+        float value = c.constant;
+        for (int i = 0; i <= frames; ++i) {
+            const double seconds = (std::min)(c.duration, i / 165.0);
+            const double opacity = c.constant + seconds * (c.linear + seconds * (c.quadratic + seconds * c.cubic));
+            value = fade.Advance(c.start + seconds);
+            EXPECT_NEAR(opacity, value, 1e-5);
+        }
+        return value;
+    };
+    fade.Start(0, 1, 100, 0.16);
+    const float partial = check(10);
+    fade.Start(partial, 0, 100.063, 0.14);
+    EXPECT_FLOAT_EQ(check(24), 0);
+    fade.Start(0, 1, 105, 0.16);
+    EXPECT_FLOAT_EQ(check(27), 1);
+}
+
+TEST(MotionTests, CoalescedInputStillAdvancesAndReversesWithoutOvershoot) {
+    Tween scale;
+    scale.Start(1, 1.1f, 0, 0.125);
+    for (int i = 1; i <= 6; ++i) scale.Start(1, 1.1f + 0.01f * i, i * 0.001, 0.125);
+    float value = scale.Advance(1.0 / 165.0);
+    EXPECT_GT(value, 1.005f);
+    scale.Start(value, 0.8f, 0.007, 0.125);
+    for (int i = 2; i < 24; ++i) {
+        const float prev = value;
+        value = scale.Advance(i / 165.0);
+        EXPECT_LE(value, prev);
+        EXPECT_GE(value, 0.8f);
+    }
+    EXPECT_FLOAT_EQ(value, 0.8f);
+    EXPECT_FALSE(scale.Active());
+}
+
+TEST(MotionTests, ScrollAccumulatesFractionalNotchesAndRespectsEdges) {
+    Tween wheel;
+    float x = 0;
+    for (int i = 0; i < 8; ++i) ScrollBy(wheel, x, 7.5f, 0, 100, true, 0.001 * i);
+    EXPECT_FLOAT_EQ(x, 0);
+    EXPECT_FLOAT_EQ(wheel.Goal(), 60);
+    x = wheel.Advance(0.04);
+    EXPECT_GT(x, 0);
+    EXPECT_LT(x, 60);
+    ScrollBy(wheel, x, 120, 0, 100, true, 0.04);
+    EXPECT_FLOAT_EQ(wheel.Goal(), 100);
+    ScrollBy(wheel, x, -120, 0, 100, false, 0.05);
+    EXPECT_FLOAT_EQ(x, 0);
+    EXPECT_FALSE(wheel.Active());
+}
+
+TEST(MotionTests, FlingDistanceDoesNotDependOnFrameCount) {
+    auto flick = [](int hz) {
+        float v = 1800, x = 0;
+        for (int i = 0; i < hz; ++i) x += IntegrateFling(v, 0.85f, 1.0f / hz);
+        return x;
+    };
+    EXPECT_NEAR(flick(60), flick(165), 0.001f);
+    EXPECT_NEAR(flick(60), flick(240), 0.001f);
+}
+
+TEST(MotionTests, SkippedFramesAndPauseReachExactSameValue) {
+    Tween a, b;
+    a.Start(500, 0, 10, 0.15);
+    b.Start(500, 0, 10, 0.15);
+    for (int i = 1; i < 10; ++i) a.Advance(10 + i / 165.0);
+    EXPECT_FLOAT_EQ(a.Advance(10.081), b.Advance(10.081));
+    EXPECT_FLOAT_EQ(a.Advance(90), 0);
+    EXPECT_FALSE(a.Active());
+}
+
+TEST(MotionTests, MorphAndHitTestNeverCullAnIntersectingThumbnail) {
+    using QuickView::Gallery::IntersectingRows;
+    constexpr int total = 1571;
+    for (const int columns : {1, 7, 11, 24}) {
+        for (const float grid : {0.f, 0.001f, 0.3f, 0.61f, 0.999f, 1.f}) {
+            for (const int anchor : {0, 903, total - 1}) {
+                auto rect = [=](int i) {
+                    const float x = std::lerp(50.f + (i - anchor) * 150.f, 15.f + (i % columns) * 170.f, grid);
+                    const float y = std::lerp(16.f, 40.f + (i / columns - anchor / columns) * 170.f, grid);
+                    return D2D1_RECT_F{x, y, x + 140.f, y + 140.f};
+                };
+                const auto visible = IntersectingRows(total, columns, 0, 0, 1920, 1080, rect);
+                ASSERT_GE(visible.begin, 0);
+                ASSERT_LE(visible.end, total);
+                for (int i = 0; i < total; ++i) {
+                    const auto r = rect(i);
+                    if (r.right < 0 || r.bottom < 0 || r.left > 1920 || r.top > 1080) continue;
+                    ASSERT_GE(i, visible.begin);
+                    ASSERT_LT(i, visible.end);
+                    const auto hit = IntersectingRows(total, columns, r.left, r.top, r.left, r.top, rect);
+                    ASSERT_GE(i, hit.begin);
+                    ASSERT_LT(i, hit.end);
+                }
+            }
+        }
+    }
+}
+
+TEST(MotionTests, LargeDirectoryMorphBoundsTheWorkToVisibleRows) {
+    int visits = 0;
+    auto rect = [&](int i) {
+        ++visits;
+        const float x = 0.5f * ((i - 500000) * 100.f + i % 16 * 100.f);
+        const float y = 0.5f * (i / 16 - 31250) * 100.f;
+        return D2D1_RECT_F{x, y, x + 90, y + 90};
+    };
+    const auto visible = QuickView::Gallery::IntersectingRows(1000000, 16, 0, 0, 3840, 2160, rect);
+    EXPECT_LT(visits, 40);
+    EXPECT_LT(visible.end - visible.begin, 128);
+    EXPECT_LE(visible.begin, 500000);
+    EXPECT_GT(visible.end, 500000);
+}

@@ -719,6 +719,7 @@ bool Toolbar::UpdatePhotoSeek(float x) {
 
 int Toolbar::EndPhotoSeek() {
   const int target = m_seekCount == static_cast<int>(g_navigator.Count()) ? m_seekIndex : -1;
+  m_seekPaint = {};
   ClearPhotoHover();
   m_seekCount = 0;
   m_seekIndex = -1;
@@ -867,7 +868,10 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
   m_brushHover->SetColor(tp.hoverTint);
 
   ComPtr<ID2D1Layer> layer;
-  if (SUCCEEDED(pRT->CreateLayer(&layer))) {
+  // A visible, stationary toolbar needs only its bounds clip. Allocate the
+  // group layer for fades, where the opacity must apply to the whole group.
+  const bool fading = m_opacity < 1.0f;
+  if (!fading || SUCCEEDED(pRT->CreateLayer(&layer))) {
     D2D1_LAYER_PARAMETERS params = D2D1::LayerParameters();
     params.contentBounds = m_bgRect.rect;
     
@@ -898,7 +902,8 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
 
     params.opacity = m_opacity;
 
-    pRT->PushLayer(params, layer.Get());
+    if (fading) pRT->PushLayer(params, layer.Get());
+    else pRT->PushAxisAlignedClip(params.contentBounds, D2D1_ANTIALIAS_MODE_ALIASED);
 
     ComPtr<ID2D1DeviceContext> dc;
     if (SUCCEEDED(pRT->QueryInterface(IID_PPV_ARGS(&dc))) && m_bgCmdList) {
@@ -950,7 +955,7 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
       const float s = m_uiScale;
       const int index = IsSeekingPhoto() && m_seekCount == count ? m_seekIndex : g_navigator.Index();
       const float x = PhotoSeek::Position(index, track.left, track.right, count);
-      const auto rail = PhotoSeek::RailAt(m_bgRect.rect.top, s, m_railHover, IsSeekingPhoto());
+      const auto rail = PhotoSeek::RailAt(m_bgRect.rect.top, s, m_railHover.Value(), IsSeekingPhoto());
       DrawPhotoRail(pRT, x, rail);
       if (showPreview) {
         if (std::abs(px - x) > rail.dotRadius + 3 * s) {
@@ -1137,7 +1142,8 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
       drawChevron(m_animSpeedUpRect, *ToolbarIcons::ComboUp);
       drawChevron(m_animSpeedDownRect, *ToolbarIcons::ComboDown);
     }
-    pRT->PopLayer();
+    if (fading) pRT->PopLayer();
+    else pRT->PopAxisAlignedClip();
   }
 
   const wchar_t *activeTip = nullptr;
@@ -1225,12 +1231,12 @@ bool Toolbar::OnMouseMove(float x, float y) {
   if (m_windowTooNarrow) return false;
   const auto& r = m_photoTrack;
   const int count = static_cast<int>(g_navigator.Count());
-  const int hover = IsVisible() && !m_isDraggingProgress && HitsPhotoTrack(x, y)
+  const int hover = IsInteractable() && !m_isDraggingProgress && HitsPhotoTrack(x, y)
       ? PhotoSeek::HoverIndex(x, r.left, r.right, count, g_navigator.Index(), PhotoSeek::ThumbHitRadius * m_uiScale) : -1;
   bool changed = m_photoHover != hover;
   if (changed) EndPhotoPreviewResize();
   m_photoHover = hover;
-  if (!g_config.GlassUIAnimations) m_railHover = RailHoverTarget();
+  m_railHover.Set(hover >= 0, QuickView::Motion::Now(), g_config.GlassUIAnimations);
   bool stepHover = false, stepUpHover = false, stepDownHover = false;
   for (auto &btn : m_buttons) {
     bool wasHovered = btn.isHovered;
@@ -1350,87 +1356,29 @@ bool Toolbar::IsPointInTriggerZone(float x, float y, float winW, float winH, boo
 
 void Toolbar::SetVisible(bool visible, bool immediate) {
   if (!visible) ClearPhotoHover();
-  if (m_cropMode) {
-    m_targetVisible = true;
-    m_opacity = 1.0f;
-    m_lastAnimQpc = 0;
-    return;
+  if (m_cropMode) visible = true;
+  const float goal = visible ? 1.0f : 0.0f;
+  if (m_cropMode || immediate || !g_config.GlassUIAnimations || m_opacity == goal) {
+    m_fade.Stop();
+    m_opacity = goal;
+  } else if (!m_fade.Active() || m_targetVisible != visible) {
+    m_fade.Start(m_opacity, goal, QuickView::Motion::Now(), visible ? 0.105 : 0.125);
   }
   m_targetVisible = visible;
-  if (!g_config.GlassUIAnimations || immediate) {
-    m_opacity = visible ? 1.0f : 0.0f;
-    m_lastAnimQpc = 0;
-    return;
-  }
-  if (visible) {
-    if (m_opacity <= 0.0f) {
-      // Seed initial opacity so the first rendered frame is immediately perceptible.
-      m_opacity = 0.25f;
-    }
-    if (m_lastAnimQpc == 0) {
-      LARGE_INTEGER now{};
-      QueryPerformanceCounter(&now);
-      m_lastAnimQpc = now.QuadPart;
-    }
-  } else {
-    if (m_opacity > 0.0f && m_lastAnimQpc == 0) {
-      LARGE_INTEGER now{};
-      QueryPerformanceCounter(&now);
-      m_lastAnimQpc = now.QuadPart;
-    }
-  }
 }
 
 bool Toolbar::UpdateAnimation() {
-  const float target = m_targetVisible ? 1.0f : 0.0f;
-  const float prevOpacity = m_opacity;
-  const float prevHover = m_railHover;
+  const double now = QuickView::Motion::Now();
+  const bool dragChanged = m_seekPaint.Advance();
+  const bool hoverChanged = m_railHover.Advance(now, g_config.GlassUIAnimations);
+  const float previous = m_opacity;
   if (!g_config.GlassUIAnimations) {
-    m_railHover = RailHoverTarget();
-    m_opacity = target;
-    m_lastAnimQpc = 0;
-    return m_railHover != prevHover || fabsf(m_opacity - prevOpacity) > 0.0001f;
+    m_fade.Stop();
+    m_opacity = m_targetVisible ? 1.0f : 0.0f;
+  } else if (m_fade.Active()) {
+    m_opacity = m_fade.Advance(now);
   }
-  if (!IsAnimating()) {
-    m_opacity = target;
-    m_lastAnimQpc = 0;
-    return fabsf(m_opacity - prevOpacity) > 0.0001f;
-  }
-
-  static int64_t s_qpcFreq = 0;
-  if (s_qpcFreq == 0) {
-    LARGE_INTEGER freq{};
-    QueryPerformanceFrequency(&freq);
-    s_qpcFreq = freq.QuadPart > 0 ? freq.QuadPart : 10000000LL;
-  }
-  LARGE_INTEGER now{};
-  QueryPerformanceCounter(&now);
-  float dt = 0.016f;
-  if (m_lastAnimQpc > 0 && now.QuadPart > m_lastAnimQpc) {
-    dt = static_cast<float>(now.QuadPart - m_lastAnimQpc) / static_cast<float>(s_qpcFreq);
-    dt = (std::max)(0.001f, (std::min)(dt, 0.05f));
-  }
-  m_lastAnimQpc = now.QuadPart;
-
-  // Shared toolbar tick only. Progress and thumbnail positions never lag the pointer.
-  const float hoverStep = dt / .105f;
-  m_railHover += std::clamp(RailHoverTarget() - m_railHover, -hoverStep, hoverStep);
-
-  constexpr float kFadeInDurationSec = 0.085f;
-  constexpr float kFadeOutDurationSec = 0.110f;
-  const float step = dt / (m_targetVisible ? kFadeInDurationSec : kFadeOutDurationSec);
-
-  if (m_targetVisible) {
-    m_opacity = (std::min)(1.0f, m_opacity + step);
-  } else {
-    m_opacity = (std::max)(0.0f, m_opacity - step);
-  }
-
-  if (fabsf(m_opacity - target) <= 0.001f) {
-    m_opacity = target;
-    if (m_railHover == RailHoverTarget()) m_lastAnimQpc = 0;
-  }
-  return m_railHover != prevHover || fabsf(m_opacity - prevOpacity) > 0.0001f;
+  return dragChanged || hoverChanged || previous != m_opacity;
 }
 
 void Toolbar::SetLockState(bool locked) {
@@ -1565,6 +1513,7 @@ void Toolbar::SetAnimationMode(bool enabled, bool playing, bool dirtyRect, bool 
 void Toolbar::SetCropMode(bool enabled) {
   m_cropMode = enabled;
   if (enabled) {
+    m_fade.Stop();
     m_targetVisible = true;
     m_opacity = 1.0f;
   }

@@ -1,4 +1,5 @@
 #pragma once
+#include "Motion.h"
 #include "GeekGlass.h"
 #include "pch.h"
 #include <string>
@@ -31,6 +32,7 @@ public:
   }
 
   // Input
+  bool AdvanceScroll();
   bool OnMouseWheel(float delta); // Scroll
   void OnLButtonDown(float x,
                      float y); // Close on click outside or "Close" button
@@ -45,6 +47,7 @@ private:
 
   HWND m_hwnd = nullptr; // For resize
   bool m_visible = false;
+  QuickView::Motion::Tween m_wheel;
   float m_scrollOffset = 0.0f;
   float m_contentHeight = 0.0f;
   float m_uiScale = 1.0f;
