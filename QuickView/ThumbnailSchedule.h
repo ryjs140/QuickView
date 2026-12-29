@@ -39,6 +39,36 @@ inline Range Visible(int count, int columns, float offset, float extent, float s
     return {std::min(count, first * columns), std::min(count, last * columns)};
 }
 
+// During a filmstrip/grid morph, cell X can jump back at a column wrap.
+// The left and right edges of successive rows, and their Y, stay monotone.
+// Binary search the rows intersecting a viewport (or a hit-test point).
+template<class CellRect>
+Range IntersectingRows(int count, int columns, float left, float top, float right, float bottom, CellRect rect) {
+    if (count <= 0 || columns <= 0) return {0, 0};
+    const int rows = 1 + (count - 1) / columns;
+    auto firstRow = [&](auto skip) {
+        int lo = 0, hi = rows;
+        while (lo < hi) {
+            const int row = lo + (hi - lo) / 2;
+            const int index = row * columns;
+            if (skip(index)) lo = row + 1;
+            else hi = row;
+        }
+        return lo < rows ? lo * columns : count;
+    };
+    const int begin = firstRow([&](int first) {
+        const auto cell = rect(first + std::min(columns, count - first) - 1);
+        // A partial last row can have a shorter right edge. Let the exact
+        // per-cell clip handle it so the search predicate stays monotone.
+        return cell.bottom < top || (count - first >= columns && cell.right < left);
+    });
+    const int end = firstRow([&](int first) {
+        const auto cell = rect(first);
+        return cell.top <= bottom && cell.left <= right;
+    });
+    return {begin, std::max(begin, end)};
+}
+
 struct Request {
     size_t id;
     std::wstring path;

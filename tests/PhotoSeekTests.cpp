@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "gtest/gtest.h"
 #include "PhotoSeek.h"
+#include "ToolbarMotion.h"
+#include "RailMaterial.h"
 #include "ThumbnailSchedule.h"
 #include <limits>
 
@@ -28,6 +30,25 @@ TEST(PhotoSeek, LargeFolder) {
     EXPECT_EQ(last, 9999);
 }
 
+TEST(PhotoSeek, HoverPaddingDoesNotReachTheCentreOfCompactWindows) {
+    for (float s : {.75f, .9f, 1.f, 1.1f, 1.25f, 1.5f, 1.75f, 2.f, 2.25f, 2.5f, 3.f}) {
+        SCOPED_TRACE(s);
+        for (float height : {152.f, 160.f, 200.f, 240.f, 650.f}) {
+            const float h = std::round(height * s);
+            const float room = std::clamp((h / s - 152.f) / 96.f, 0.f, 1.f);
+            const float bar = std::round(h - std::lerp(68.f, 108.f, room) * s);
+            const auto dot = PhotoSeek::RailAt(bar, s, true);
+            for (bool expanded : {false, true}) {
+                const float top = PhotoSeek::HoverTop(bar, h, s, expanded);
+                EXPECT_GT(top, std::round(h * .5f));
+                EXPECT_LE(top, dot.centerY - dot.radius - dot.rim * .5f);
+                if (height >= 300.f)
+                    EXPECT_FLOAT_EQ(top, bar - (expanded ? 36.f : PhotoSeek::HitAbove) * s);
+            }
+        }
+    }
+}
+
 TEST(PhotoSeek, HoverMatchesStationaryThumb) {
     EXPECT_EQ(PhotoSeek::HoverIndex(157, 20, 374, 10000, 3861, 5), 3861);
     EXPECT_EQ(PhotoSeek::HoverIndex(197, 20, 374, 10000, 3861, 5), 5000);
@@ -41,15 +62,15 @@ TEST(PhotoSeek, PreviewStaysInsideWindow) {
     EXPECT_FLOAT_EQ(PhotoSeek::LayoutPreview(10, 640, 400, 2, 100).centerX, 168);
 }
 
-TEST(PhotoSeek, PreviewReservesFullImageAndCaptionBeforeDecode) {
+TEST(PhotoSeek, PreviewReservesRoundedPhotoAndExternalBadgeBeforeDecode) {
     const auto f = PhotoSeek::LayoutPreview(300, 800, 400, 1, 100);
     EXPECT_FLOAT_EQ(2 * f.halfWidth, 160);
-    EXPECT_FLOAT_EQ(f.bottom - f.top, 124);
-    EXPECT_FLOAT_EQ(f.imageWidth, 148);
-    EXPECT_FLOAT_EQ(f.imageHeight, 96);
-    EXPECT_FLOAT_EQ(f.imageCenterY - f.imageHeight / 2, f.top + 4);
-    EXPECT_FLOAT_EQ(f.imageCenterY + f.imageHeight / 2, f.captionTop);
-    EXPECT_FLOAT_EQ(f.bottom - f.captionTop, 24);
+    EXPECT_FLOAT_EQ(f.bottom - f.top, f.imageHeight + 2 * PhotoSeek::GlassInset);
+    EXPECT_FLOAT_EQ(f.imageWidth, 153);
+    EXPECT_FLOAT_EQ(f.imageHeight, f.imageWidth * 10 / 16);
+    EXPECT_FLOAT_EQ(f.imageCenterY - f.imageHeight / 2, f.top + PhotoSeek::GlassInset);
+    EXPECT_FLOAT_EQ(f.imageCenterY + f.imageHeight / 2, f.bottom - PhotoSeek::GlassInset);
+    EXPECT_FLOAT_EQ(f.badgeTop + PhotoSeek::BadgeHeight + PhotoSeek::BadgeGap, f.top);
 }
 
 TEST(PhotoSeek, PreviewSizeStableWhileScrubbingAtDifferentScales) {
@@ -61,9 +82,25 @@ TEST(PhotoSeek, PreviewSizeStableWhileScrubbingAtDifferentScales) {
                 const auto f = PhotoSeek::LayoutPreview(x * 800*s, 800*s, 500*s, s, percent);
                 EXPECT_FLOAT_EQ(f.halfWidth, ref.halfWidth);
                 EXPECT_FLOAT_EQ(f.top, ref.top);
-                EXPECT_FLOAT_EQ(f.captionTop, ref.captionTop);
+                EXPECT_FLOAT_EQ(f.badgeTop, ref.badgeTop);
+                EXPECT_GE(f.badgeTop, 4*s);
                 EXPECT_GE(f.centerX - f.halfWidth, 4*s);
                 EXPECT_LE(f.centerX + f.halfWidth, 796*s);
+            }
+        }
+    }
+}
+
+TEST(PhotoSeek, PreviewAndBadgeAvoidWindowControlsAcrossTheWholeRail) {
+    for (float s : {.75f, 1.f, 1.25f, 1.5f, 2.f, 3.f}) {
+        for (float bottom : {49.f, 85.f, 88.f, 116.f, 380.f}) {
+            for (float w : {152.f, 220.f, 296.f, 740.f}) {
+                const auto f = PhotoSeek::LayoutPreview(w*s, w*s, bottom*s, s, 200.f, 120*s);
+                EXPECT_GE(f.badgeTop, 4*s - .001f);
+                EXPECT_GT(f.imageWidth, 0.f);
+                EXPECT_TRUE(f.badgeTop >= 40*s - .001f || f.usableWidth <= (w-120)*s);
+                EXPECT_LE(f.centerX + f.halfWidth, f.usableWidth - 4*s + .001f);
+                EXPECT_LT(f.badgeTop + PhotoSeek::BadgeHeight*s, f.top);
             }
         }
     }
@@ -73,7 +110,8 @@ TEST(PhotoSeek, SmallWindowAndInvalidPreferences) {
     const auto limited = PhotoSeek::LayoutPreview(220, 220, 45, 1, 200);
     EXPECT_GE(limited.top, 4);
     EXPECT_LE(limited.centerX + limited.halfWidth, 216);
-    EXPECT_FLOAT_EQ(limited.bottom - limited.captionTop, 24);
+    EXPECT_GE(limited.badgeTop, 4);
+    EXPECT_LT(limited.badgeTop + PhotoSeek::BadgeHeight, limited.top);
     EXPECT_GT(limited.imageHeight, 0);
     EXPECT_FLOAT_EQ(PhotoSeek::PreviewPercent(-1), 75);
     EXPECT_FLOAT_EQ(PhotoSeek::PreviewPercent(1000), 200);
@@ -88,22 +126,248 @@ TEST(PhotoSeek, DecodeFollowsPreviewSizeWithinGalleryLimit) {
     EXPECT_EQ(TargetPixels(PhotoSeek::PreferredImageWidth(2, 200), false), 384);
 }
 
-TEST(PhotoSeek, CompactRailAtDesktopScales) {
-    for (const float scale : {1.f, 1.25f, 1.5f, 1.75f, 2.f, 3.f}) {
-        const float top = 12.5f * scale;
-        const auto idle = PhotoSeek::RailAt(top, scale, false, false);
-        const auto hover = PhotoSeek::RailAt(top, scale, true, false);
-        const auto drag = PhotoSeek::RailAt(top, scale, false, true);
-        EXPECT_LT(idle.thumbWidth, hover.thumbWidth);
-        EXPECT_LT(hover.thumbWidth, drag.thumbWidth);
-        for (const auto& rail : {idle, hover, drag}) {
+TEST(PhotoSeek, PreviewWheelUsesSettingsStepsInBothDirections) {
+    PhotoSeek::PreviewWheel wheel;
+    float percent = wheel.Apply(100, WHEEL_DELTA, WHEEL_DELTA);
+    EXPECT_FLOAT_EQ(percent, 105);
+    EXPECT_TRUE(wheel.Adjusting());
+    percent = wheel.Apply(percent, 9 * WHEEL_DELTA, WHEEL_DELTA);
+    EXPECT_FLOAT_EQ(percent, 150);
+    EXPECT_FLOAT_EQ(wheel.Apply(percent, -2 * WHEEL_DELTA, WHEEL_DELTA), 140);
+    EXPECT_TRUE(wheel.Reset());
+    EXPECT_FALSE(wheel.Adjusting());
+}
+
+TEST(PhotoSeek, PreviewWheelAccumulatesFineDeltasOnlyWithinGesture) {
+    PhotoSeek::PreviewWheel wheel;
+    EXPECT_FLOAT_EQ(wheel.Apply(100, 60, WHEEL_DELTA), 100);
+    EXPECT_FALSE(wheel.Reset());
+    EXPECT_FLOAT_EQ(wheel.Apply(100, 60, WHEEL_DELTA), 100);
+    EXPECT_FLOAT_EQ(wheel.Apply(100, 30, WHEEL_DELTA), 100);
+    EXPECT_FLOAT_EQ(wheel.Apply(100, 30, WHEEL_DELTA), 105);
+    EXPECT_FLOAT_EQ(wheel.Apply(105, -150, WHEEL_DELTA), 100);
+    EXPECT_FLOAT_EQ(wheel.Apply(100, -90, WHEEL_DELTA), 95);
+}
+
+TEST(PhotoSeek, PreviewWheelDoesNotCarryExcessPastLimit) {
+    PhotoSeek::PreviewWheel wheel;
+    EXPECT_FLOAT_EQ(wheel.Apply(195, 350, WHEEL_DELTA), 200);
+    EXPECT_FLOAT_EQ(wheel.Apply(200, 60, WHEEL_DELTA), 200);
+    EXPECT_FLOAT_EQ(wheel.Apply(200, -WHEEL_DELTA, WHEEL_DELTA), 195);
+    EXPECT_FLOAT_EQ(wheel.Apply(195, -32768, WHEEL_DELTA), 75);
+    EXPECT_FLOAT_EQ(wheel.Apply(75, -60, WHEEL_DELTA), 75);
+    EXPECT_FLOAT_EQ(wheel.Apply(75, WHEEL_DELTA, WHEEL_DELTA), 80);
+}
+
+TEST(PhotoSeek, PreviewWheelKeepsSelectionAndCaptionAnchored) {
+    PhotoSeek::PreviewWheel wheel;
+    const auto before = PhotoSeek::LayoutPreview(320, 640, 380, 1, 100);
+    const float percent = wheel.Apply(100, 10 * WHEEL_DELTA, WHEEL_DELTA);
+    const auto after = PhotoSeek::LayoutPreview(320, 640, 380, 1, percent);
+    EXPECT_EQ(before.centerX, after.centerX);
+    EXPECT_EQ(before.bottom, after.bottom);
+    EXPECT_GT(before.badgeTop, after.badgeTop);
+    EXPECT_FLOAT_EQ(after.halfWidth * 2, 240);
+    EXPECT_GT(after.imageHeight, before.imageHeight);
+}
+
+TEST(PhotoSeek, PointerFollowsEachPixelAndOnlyDragHasADisk) {
+    PhotoSeek::RailPointer pointer;
+    EXPECT_TRUE(pointer.Move(44, false));
+    EXPECT_TRUE(pointer.Move(45, false));
+    EXPECT_FALSE(pointer.dragged);
+    pointer.Press(45);
+    EXPECT_FALSE(pointer.Move(45, true));
+    EXPECT_FALSE(pointer.dragged);
+    EXPECT_TRUE(pointer.Move(46, true));
+    EXPECT_TRUE(pointer.dragged);
+    EXPECT_TRUE(pointer.Move(45, true));
+    EXPECT_TRUE(pointer.dragged);
+    pointer.Release();
+    EXPECT_FALSE(pointer.dragged);
+    EXPECT_TRUE(pointer.Move(46, false));
+    EXPECT_FALSE(pointer.dragged);
+    EXPECT_EQ(PhotoSeek::IndexAt(45, 20, 300, 2), PhotoSeek::IndexAt(46, 20, 300, 2));
+    EXPECT_EQ(PhotoSeek::HoverIndex(157,20,374,10000,3861,PhotoSeek::PixelTolerance),3861);
+    EXPECT_NE(PhotoSeek::HoverIndex(158,20,374,10000,3861,PhotoSeek::PixelTolerance),3861);
+}
+
+TEST(PhotoSeek, DragDiskStaysCenteredOnTopEdgeAndClearOfButtons) {
+    for (const float scale : {.75f, 1.f, 1.25f, 1.5f, 1.75f, 2.f, 3.f, 4.f}) {
+        const float top = std::round(12.5f * scale);
+        const auto idle = PhotoSeek::RailAt(top, scale, false);
+        const auto drag = PhotoSeek::RailAt(top, scale, true);
+        EXPECT_EQ(idle.radius, 0.f);
+        EXPECT_EQ(idle.rim, 0.f);
+        EXPECT_GT(drag.radius, drag.rim);
+        EXPECT_LE(drag.radius, 3.f * scale);
+        for (const auto& rail : {idle, drag}) {
             EXPECT_EQ(idle.centerY, rail.centerY);
             const float edge = rail.centerY - rail.thickness / 2;
-            EXPECT_EQ(edge, std::round(edge));
-            EXPECT_GT(rail.gapExtent, rail.thumbWidth / 2);
-            EXPECT_LE(rail.thumbWidth / 2, PhotoSeek::ThumbHitRadius * scale);
-            EXPECT_GT(rail.centerY - rail.thumbHeight / 2, top + 2 * scale);
-            EXPECT_LT(rail.centerY + rail.thumbHeight / 2, top + 19 * scale);
+            EXPECT_EQ(edge, top);
+            EXPECT_GT(rail.centerY - rail.radius, top - PhotoSeek::HitAbove * scale);
+            EXPECT_LT(rail.centerY + rail.radius, top + PhotoSeek::HitBelow * scale);
+        }
+    }
+}
+
+TEST(PhotoSeek, LightMovesContinuouslyAndStopsOnBothShoulders) {
+    for (float scale : { .75f, 1.f, 1.25f, 1.5f, 2.f, 4.f }) {
+        const auto rail = PhotoSeek::RailAt(10, scale, true);
+        const float r = 22.f * scale;
+        const auto a = PhotoSeek::LightAt(-99, 100, 420, r, rail);
+        const auto b = PhotoSeek::LightAt(900, 100, 420, r, rail);
+        EXPECT_NEAR(a.x + b.x, 520.f, .0001f);
+        EXPECT_EQ(a.y, b.y);
+        EXPECT_GT(a.y, rail.centerY);
+        float last = a.x;
+        for (int x = -20; x <= 540; ++x) {
+            const auto p = PhotoSeek::LightAt(float(x), 100, 420, r, rail);
+            EXPECT_GE(p.x, last);
+            EXPECT_LE(p.x - last, 1.0001f);
+            const float dx = p.x - std::clamp(p.x, 100.f, 420.f);
+            EXPECT_NEAR(std::hypot(dx, 10 + r - p.y), r - rail.thickness / 2, .0001f);
+            last = p.x;
+        }
+    }
+}
+
+TEST(PhotoSeek, ShouldersAreTangentAndNarrowContinuously) {
+    for (float r : {16.5f, 22.f, 30.f, 44.f, 60.f, 88.f}) {
+        const float width = std::round(2.f * r / 22.f);
+        const auto start = PhotoSeek::Shoulder(0, r, width);
+        const auto end = PhotoSeek::Shoulder(1, r, width);
+        EXPECT_NEAR(std::hypot(r - start.x, r - start.y), r, .0001f);
+        EXPECT_NEAR((r - start.x) * start.dx + (r - start.y) * start.dy, 0, .001f);
+        EXPECT_FLOAT_EQ(end.x, r);
+        EXPECT_FLOAT_EQ(end.y, width);
+        EXPECT_FLOAT_EQ(end.dy, 0);
+        float last = -.001f;
+        for (int i = 0; i <= 100; ++i) {
+            const auto p = PhotoSeek::Shoulder(i * .01f, r, width);
+            const float distance = r - std::hypot(r - p.x, r - p.y);
+            EXPECT_GE(distance, last);
+            EXPECT_LE(distance, width + .0001f);
+            EXPECT_GT(p.dx, 0);
+            EXPECT_LE(p.dy, .0001f);
+            last = distance;
+        }
+    }
+}
+
+TEST(PhotoSeek, FrameStepWrapsInBothDirectionsIncludingBatchedInput) {
+    EXPECT_EQ(PhotoSeek::OffsetFrame(0, -1, 0), 0u);
+    EXPECT_EQ(PhotoSeek::OffsetFrame(0, 1, 1), 0u);
+    for (unsigned count : {2u, 15u, 380u, 10000u}) {
+        EXPECT_EQ(PhotoSeek::OffsetFrame(0, -1, count), count - 1);
+        EXPECT_EQ(PhotoSeek::OffsetFrame(count - 1, 1, count), 0u);
+        EXPECT_EQ(PhotoSeek::OffsetFrame(1, -int(count) * 2 - 2, count), count - 1);
+        EXPECT_EQ(PhotoSeek::OffsetFrame(0, int(count) * 2 + 1, count), 1u);
+        EXPECT_EQ(PhotoSeek::OffsetFrame(PhotoSeek::OffsetFrame(1, -273, count), 273, count), 1u);
+    }
+}
+
+TEST(PhotoSeek, SmallGifKeepsDirectoryAccessAndFrameControls) {
+    for (const float s : {.75f, 1.f, 1.25f, 1.5f, 2.f, 3.f, 4.f}) {
+        const float h = 152.f * s; // minimum viewer height
+        EXPECT_TRUE(PhotoSeek::HasRailSpace((86.f - 44.f) * s, h, s));
+        EXPECT_FALSE(PhotoSeek::HasRailSpace(8.f * s, h, s));
+        EXPECT_FALSE(PhotoSeek::HasRailSpace(90.f * s, 110.f * s, s));
+        for (unsigned count : {2u, 15u, 380u, 999u}) {
+            const float compact = PhotoSeek::FrameCounterWidth(count, true);
+            const float capsule = (2 * 10 + 3 * 24 + 3 * 2 + compact) * s;
+            EXPECT_LE(capsule, 152.f * s);
+            EXPECT_TRUE(PhotoSeek::HasRailSpace(capsule - 44.f * s, h, s));
+            EXPECT_EQ(PhotoSeek::FrameAt(PhotoSeek::FrameProgress((compact-1)*s, 0, compact*s, s), count), count - 1);
+        }
+    }
+}
+
+TEST(PhotoSeek, FrameCounterKeepsBothEndsReachableAndNumbersStable) {
+    EXPECT_EQ(PhotoSeek::FrameCounterWidth(1), 0);
+    for (unsigned count : {2u, 15u, 380u, 10000u}) {
+        const float w = PhotoSeek::FrameCounterWidth(count);
+        EXPECT_GE(w, 46);
+        EXPECT_EQ(PhotoSeek::FrameAt(PhotoSeek::FrameProgress(-40, 0, w, 1), count), 0u);
+        EXPECT_EQ(PhotoSeek::FrameAt(PhotoSeek::FrameProgress(w - 1, 0, w, 1), count), count - 1);
+        EXPECT_EQ(PhotoSeek::FrameAt(PhotoSeek::FrameProgress(w / 2, 0, w, 1), count), count / 2);
+        for (unsigned i = 0; i < count; ++i)
+            EXPECT_EQ(PhotoSeek::FrameAt(float(i) / (count - 1), count), i);
+    }
+}
+
+TEST(PhotoSeek, DragUpdatesImmediatelyThenCoalescesUntilTheNextRefresh) {
+    PhotoSeek::DragPaint drag;
+    EXPECT_FALSE(drag.Active());
+    EXPECT_TRUE(drag.RequestImmediate());
+    for (int frame = 0; frame < 40; ++frame) {
+        for (int i = 0; i < 10; ++i) EXPECT_FALSE(drag.RequestImmediate());
+        EXPECT_TRUE(drag.Advance());
+        EXPECT_TRUE(drag.Active());
+    }
+    EXPECT_FALSE(drag.Advance());
+    EXPECT_FALSE(drag.Active());
+    EXPECT_TRUE(drag.RequestImmediate());
+    EXPECT_FALSE(drag.RequestImmediate());
+    drag = {}; // Releasing the pointer paints the final selection directly.
+    EXPECT_FALSE(drag.Advance());
+}
+
+using QuickView::Motion::ToolbarSpring;
+
+TEST(PhotoSeek, HoverTracksElapsedTimeWithoutRestartingAtEachPhoto) {
+    for (int hz : {60, 120, 160, 165, 240}) {
+        ToolbarSpring hover;
+        hover.Set(true, 100, ToolbarSpring::PreviewIn);
+        int frames = 0;
+        while (hover.Active() && frames < 60) {
+            const double now = 100 + ++frames / double(hz);
+            hover.Set(true, now, ToolbarSpring::PreviewIn);
+            const float previous = hover.Value();
+            hover.Advance(now);
+            EXPECT_GE(hover.Value(), previous);
+        }
+        EXPECT_EQ(frames, static_cast<int>(std::ceil(ToolbarSpring::PreviewIn * hz)));
+        EXPECT_FLOAT_EQ(hover.Value(), 1.f);
+        EXPECT_FALSE(hover.Advance(110));
+    }
+}
+
+TEST(PhotoSeek, HoverCanReverseAtAnInputBetweenFramesAndSnap) {
+    ToolbarSpring hover, ref;
+    hover.Set(true, 5, ToolbarSpring::PreviewIn);
+    ref = hover;
+    hover.Advance(5.035);
+    hover.Set(false, 5.050, ToolbarSpring::PreviewOut);
+    ref.Advance(5.050);
+    EXPECT_FLOAT_EQ(hover.Value(), ref.Value());
+    hover.Advance(5.230);
+    EXPECT_FALSE(hover.Active());
+    EXPECT_FLOAT_EQ(hover.Value(), 0);
+    hover.Set(true, 6, 0);
+    EXPECT_FALSE(hover.Active());
+    EXPECT_FLOAT_EQ(hover.Value(), 1);
+    hover.Set(false, 7, ToolbarSpring::PreviewOut);
+    hover.Set(false, 7.01, 0);
+    EXPECT_FALSE(hover.Active());
+    EXPECT_FLOAT_EQ(hover.Value(), 0);
+}
+
+TEST(PhotoSeek, AccentRampRemainsBoundedAndNeutralThemesStayNeutral) {
+    QuickView::UI::Theme::ThemePalette palette{};
+    for (bool light : {true, false}) {
+        palette.isLight = light;
+        for (float r : {0.f, .35f, 1.f}) for (float g : {0.f, .35f, 1.f}) for (float b : {0.f, .35f, 1.f}) {
+            palette.accentFill = palette.accentText = {r,g,b,1};
+            const auto p = PhotoSeek::MaterialFor(palette);
+            for (const auto c : {p.start,p.end}) {
+                EXPECT_TRUE(c.r >= 0 && c.r <= 1 && c.g >= 0 && c.g <= 1 && c.b >= 0 && c.b <= 1);
+                EXPECT_LE((std::max)({c.r,c.g,c.b}) - (std::min)({c.r,c.g,c.b}), .361f);
+                if (r == g && g == b) {
+                    EXPECT_EQ(c.r, c.g);
+                    EXPECT_EQ(c.g, c.b);
+                }
+            }
         }
     }
 }

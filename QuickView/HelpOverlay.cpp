@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "UiFont.h"
 #include "HelpOverlay.h"
+#include "FrameClock.h"
 #include "GalleryOverlay.h"
 #include "AppStrings.h"
 #include "EditState.h"
@@ -100,6 +101,7 @@ void HelpOverlay::RebuildList() {
 
 void HelpOverlay::SetVisible(bool visible) {
     if (visible != m_visible) {
+        m_wheel.Stop();
         m_visible = visible;
         if (visible) {
             RebuildList(); // Refresh text in case language changed
@@ -291,18 +293,20 @@ void HelpOverlay::DrawScrollbar(ID2D1RenderTarget* pRT, float x, float y, float 
     pRT->FillRoundedRectangle(D2D1::RoundedRect(thumb, 2, 2), m_brushScrollThumb.Get());
 }
 
+bool HelpOverlay::AdvanceScroll() {
+    if (!m_wheel.Active()) return false;
+    m_scrollOffset = m_wheel.Advance(QuickView::Motion::Now());
+    return m_wheel.Active();
+}
+
 bool HelpOverlay::OnMouseWheel(float delta) {
     if (!m_visible) return false;
     
-    m_scrollOffset += delta * 0.5f; 
-    
-    float visibleH = MAX_HEIGHT * m_uiScale - 70.0f * m_uiScale; // Adjusted for margins
-    float overflow = m_contentHeight - visibleH;
-    
-    if (m_scrollOffset > 0) m_scrollOffset = 0;
-    if (overflow > 0 && m_scrollOffset < -overflow) m_scrollOffset = -overflow;
-    if (overflow <= 0) m_scrollOffset = 0; 
-    
+    const float visibleH = (MAX_HEIGHT - 70.0f) * m_uiScale;
+    const float overflow = (std::max)(0.0f, m_contentHeight - visibleH);
+    QuickView::Motion::ScrollBy(m_wheel, m_scrollOffset, delta * 0.5f, -overflow, 0.0f,
+                                g_config.GlassUIAnimations, QuickView::Motion::Now());
+    if (m_wheel.Active()) QuickView::frameClock.Set(QuickView::MotionTrack::Scroll);
     return true;
 }
 

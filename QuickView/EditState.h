@@ -101,14 +101,20 @@ struct InitialWindowMetrics {
     int height = 0;
 };
 
-inline float ComputeSmallImageUpscaleGuardThreshold(float uiScale) {
-    const float safeScale = (uiScale > 0.0f) ? uiScale : 1.0f;
-    return (std::max)(200.0f, 4.0f * 38.0f * safeScale);
+// Automatic image fitting can leave more breathing room than the minimum
+// needed for manual resizing. At 240 DIPs the centre clears the entire
+// expanded toolbar zone (104 DIPs from the bottom) by 16 DIPs.
+inline SIZE AutoFitWindowFloor(float uiScale) {
+    const float scale = uiScale > 0.0f ? uiScale : 1.0f;
+    return {std::lround(320.0f * scale), std::lround(240.0f * scale)};
 }
 
 inline bool ShouldGuardSmallImageUpscale(float imgW, float imgH, bool isVector, float uiScale) {
-    const float threshold = ComputeSmallImageUpscaleGuardThreshold(uiScale);
-    return !isVector && imgW < threshold && imgH < threshold;
+    if (isVector) return false;
+    const auto floor = AutoFitWindowFloor(uiScale);
+    // Extra window space belongs to the canvas. Keep small bitmaps at 1:1
+    // and retain the existing 200px guard at very low UI scales.
+    return (imgW <= floor.cx && imgH <= floor.cy) || (imgW < 200.0f && imgH < 200.0f);
 }
 
 inline InitialWindowMetrics ComputeInitialWindowMetrics(
@@ -134,10 +140,12 @@ inline InitialWindowMetrics ComputeInitialWindowMetrics(
         windowH = (std::max)(1, static_cast<int>(windowH * ratio));
     }
 
-    const float defaultMin = 4.0f * 38.0f * initScale;
-    const float minLimit = (std::max)(defaultMin, windowMinSize);
-    const int minW = static_cast<int>(std::lround(minLimit));
-    const int minH = static_cast<int>(std::lround(minLimit));
+    const auto floor = AutoFitWindowFloor(initScale);
+    const int minTrack = (int)std::lround((std::max)(4.0f * 38.0f * initScale, windowMinSize));
+    // Respect the user's maximum screen fraction for the extra margin.
+    // Explicit and native minimum dimensions still take precedence.
+    const int minW = (std::max)(minTrack, (std::min)(maxWinW, (int)floor.cx));
+    const int minH = (std::max)(minTrack, (std::min)(maxWinH, (int)floor.cy));
 
     // Clamp each axis independently so thin strip images keep natural proportions.
     if (windowW < minW) windowW = minW;
@@ -1291,8 +1299,19 @@ struct AppConfig {
     float GlassCustomTintG = 0.5f;
     float GlassCustomTintB = 0.5f;
 
-    int CanvasColor = 2;                // 0=Black, 1=White, 2=Grid, 3=Custom, 4=Effects
-    int CanvasEffectStyle = 0;          // 0=Mica, 1=Mica Alt, 2=Acrylic
+    static constexpr int MirrorBlur = 3;
+    int CanvasColor = 4;                // 0=Black, 1=White, 2=Grid, 3=Custom, 4=Effects
+    int CanvasEffectStyle = MirrorBlur; // 0=Mica, 1=Mica Alt, 2=Acrylic, 3=Mirror blur
+    bool IsMirrorCanvas() const { return CanvasColor == 4 && CanvasEffectStyle == MirrorBlur; }
+
+    void LoadCanvasStyle(int color, int effect) {
+        // Legacy INIs used 5/6 for Mica Alt/Acrylic, and 4 alone for Mica.
+        CanvasColor = (color >= 0 && color <= 3) ? color : 4;
+        if (color == 5 || color == 6) CanvasEffectStyle = color - 4;
+        else if (effect >= 0 && effect <= MirrorBlur) CanvasEffectStyle = effect;
+        else CanvasEffectStyle = (color == 4) ? 0 : MirrorBlur;
+    }
+
     float CanvasCustomR = 0.2f;         // Custom color RGB (0.0-1.0)
     float CanvasCustomG = 0.2f;
     float CanvasCustomB = 0.2f;

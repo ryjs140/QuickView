@@ -6,6 +6,30 @@
 namespace QuickView::UI::Theme {
 namespace {
 
+TEST(ThemePaletteTest, AccentPresetsSurviveColorPickerAndIniRounding) {
+    for (const auto rgb : AccentPresets) {
+        const auto color = D2D1::ColorF(rgb);
+        const auto fromDialog = ColorFromAbgrDword(RGB(rgb >> 16, (rgb >> 8) & 255, rgb & 255));
+        EXPECT_EQ(AccentRgb(fromDialog), rgb);
+        const auto saved = [](float f) { return std::round(f * 1000000.f) / 1000000.f; };
+        for (const bool light : {true, false}) {
+            ThemeResolveInput input{};
+            input.isLight = light;
+            input.accentMode = 1;
+            input.customAccent = {saved(color.r), saved(color.g), saved(color.b), 1};
+            const auto palette = ResolveThemePalette(input);
+            EXPECT_EQ(AccentRgb(palette.accentFill), rgb);
+            EXPECT_EQ(AccentRgb(palette.accentSubtle), rgb);
+            EXPECT_EQ(AccentRgb(palette.accentGlow), AccentRgb(palette.accentText));
+            EXPECT_EQ(AccentRgb(palette.hoverTint), AccentRgb(palette.accentText));
+            EXPECT_EQ(AccentRgb(palette.windowBorderAccent), rgb);
+            const auto system = ResolveThemePalette(ThemeResolveInput{.isLight = light});
+            EXPECT_EQ(AccentRgb(palette.error), AccentRgb(system.error));
+            EXPECT_EQ(AccentRgb(palette.warning), AccentRgb(system.warning));
+        }
+    }
+}
+
 TEST(ThemePaletteTest, ParseAccentPaletteBytes_Valid32Bytes) {
     // Windows AccentPalette stores 8 RGBA entries (32 bytes): Light3, Light2, Light1, Accent, Dark1, Dark2, Dark3, Unused
     const std::array<uint8_t, 32> bytes = {
