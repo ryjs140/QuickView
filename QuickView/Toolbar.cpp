@@ -139,14 +139,18 @@ void Toolbar::UpdateLayout(float winW, float winH) {
   if (winW <= 0 || winH <= 0)
     return;
 
-  const float buttonSize = BUTTON_SIZE * m_uiScale;
+  const float effectiveBottom = winH - (std::max)(0.0f, m_safeBottomInset);
+  // Preserve the 152-DIP minimum GIF layout, including space for the
+  // thumbnail above the rail. Grow to the full toolbar when space permits.
+  const float room = std::clamp((effectiveBottom / m_uiScale - 152.f) / 96.f, 0.f, 1.f);
+  float buttonSize = std::lerp(COMPACT_BUTTON_SIZE, BUTTON_SIZE, room) * m_uiScale;
   const bool photoMode = g_navigator.Count() > 1 && !m_compareMode && !m_overlayMode &&
       !m_cropMode && !m_slideshowMode;
   float gap = (photoMode ? 2.0f : GAP) * m_uiScale;
   float buttonWidth = buttonSize;
   const float padX = PADDING_X * m_uiScale;
   const float padY = (photoMode ? PhotoSeek::HitBelow : PADDING_Y) * m_uiScale;
-  const float bottomMargin = BOTTOM_MARGIN * m_uiScale;
+  const float bottomMargin = std::lerp(24.f, BOTTOM_MARGIN, room) * m_uiScale;
 
   auto isCompareButton = [](ToolbarButtonID id) {
     switch (id) {
@@ -403,6 +407,7 @@ void Toolbar::UpdateLayout(float winW, float winH) {
   bool withSpeed = true;
   bool withCounter = counterWidth > 0;
   // Helper: calculate total toolbar width for the current visible button set
+  int visibleCount = 0;
   auto calcTotalWidth = [&]() -> float {
     int count = 0;
     bool hasZoom = false;
@@ -416,6 +421,7 @@ void Toolbar::UpdateLayout(float winW, float winH) {
         if (isVisibleButton(btn)) hasZoom = true;
       }
     }
+    visibleCount = count;
     float w = padX * 2 + (count * buttonWidth);
     if (count > 1) w += (count - 1) * gap;
     if ((m_compareMode || m_overlayMode) && hasZoom) {
@@ -435,6 +441,13 @@ void Toolbar::UpdateLayout(float winW, float winH) {
   m_responsiveHiddenSet = 0;
   m_windowTooNarrow = false;
   float totalW = calcTotalWidth();
+  // On narrow windows use the original button footprint before hiding any tools.
+  if (totalW > winW && visibleCount > 0) {
+    buttonSize = (std::max)(COMPACT_BUTTON_SIZE * m_uiScale,
+                            std::floor(buttonSize - (totalW - winW) / visibleCount));
+    buttonWidth = buttonSize;
+    totalW = calcTotalWidth();
+  }
   if (totalW > winW && withCounter) {
     withSpeed = false;
     totalW = calcTotalWidth();
@@ -479,7 +492,6 @@ void Toolbar::UpdateLayout(float winW, float winH) {
   m_minRequiredWidth = totalW + (PADDING_X * 2 * m_uiScale);
 
   float startX = (winW - totalW) / 2.0f;
-  const float effectiveBottom = winH - (std::max)(0.0f, m_safeBottomInset);
   m_layoutWidth = winW;
   m_layoutHeight = winH;
   m_multiplePhotos = g_navigator.Count() > 1;
@@ -1040,8 +1052,8 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
       if (btn.id == ToolbarButtonID::CropCancel)
         pBrush = m_brushWarning.Get();
 
-      // Scale down the vector icon to match original font sizes
-      float targetSize = (btn.id == ToolbarButtonID::CompareExit) ? 14.0f * m_uiScale : 16.0f * m_uiScale;
+      const float targetSize = (btn.rect.bottom - btn.rect.top) *
+          (btn.id == ToolbarButtonID::CompareExit ? 21.f / 48.f : .5f);
       float padX = ((btn.rect.right - btn.rect.left) - targetSize) * 0.5f;
       float padY = ((btn.rect.bottom - btn.rect.top) - targetSize) * 0.5f;
       D2D1_RECT_F iconRect = D2D1::RectF(
@@ -1069,7 +1081,7 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
     const auto drawChevron = [&](const D2D1_RECT_F &rect, const GeekIcons::VectorIcon &icon) {
       const float cx = (rect.left + rect.right) * 0.5f;
       const float cy = (rect.top + rect.bottom) * 0.5f;
-      const float half = 6.0f * m_uiScale;
+      const float half = (std::min)(9.0f * m_uiScale, .48f * (rect.bottom - rect.top));
       GeekIconRenderer::DrawVectorIcon(pRT, icon,
           D2D1::RectF(cx - half, cy - half, cx + half, cy + half), m_brushIcon.Get());
     };
