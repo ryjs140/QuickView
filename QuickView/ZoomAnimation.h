@@ -41,15 +41,21 @@ private:
 extern bool g_programmaticResize;
 extern bool g_deferProgrammaticZoomResizeSync;
 
+bool ApplyAnimatedWindowRect(HWND hwnd, const RECT& next);
+
 struct ProgrammaticResizeScope {
     ProgrammaticResizeScope() noexcept {
         g_programmaticResize = true;
         g_deferProgrammaticZoomResizeSync = true;
     }
     ~ProgrammaticResizeScope() noexcept {
-        g_programmaticResize = false;
-        g_deferProgrammaticZoomResizeSync = false;
+        g_programmaticResize = m_previousResize;
+        g_deferProgrammaticZoomResizeSync = m_previousDefer;
     }
     ProgrammaticResizeScope(const ProgrammaticResizeScope&) = delete;
     ProgrammaticResizeScope& operator=(const ProgrammaticResizeScope&) = delete;
+
+private:
+    const bool m_previousResize = g_programmaticResize;
+    const bool m_previousDefer = g_deferProgrammaticZoomResizeSync;
 };

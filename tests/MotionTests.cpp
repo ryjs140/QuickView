@@ -1,10 +1,132 @@
 #include "pch.h"
 #include <gtest/gtest.h>
 #include "Motion.h"
+#include "WindowMotion.h"
 #include "ThumbnailSchedule.h"
 #include "GridBackdrop.h"
 
 using namespace QuickView::Motion;
+
+namespace {
+constexpr RECT kWork{-2160, -347, 0, 3401};
+constexpr RECT kPhoto{-1960, 10, -40, 1210};
+constexpr POINT kWheel{-600, 440};
+}
+
+TEST(WheelResizeTests, NewCentreIsTheWheelPointRatherThanItsOldFraction) {
+    const auto tiny = CenterAtWheel(kWheel, 346, 304, kWork);
+    EXPECT_EQ(tiny.left, -773);
+    EXPECT_EQ(tiny.top, 288);
+    const auto large = CenterAtWheel(kWheel, 1101, 803, kWork);
+    EXPECT_EQ(large.left + 1101 / 2, kWheel.x);
+    EXPECT_EQ(large.top + 803 / 2, kWheel.y);
+    EXPECT_EQ(large.right - large.left, 1101);
+    EXPECT_EQ(large.bottom - large.top, 803);
+}
+
+TEST(WheelResizeTests, ClampsToWorkAreaWithoutClippingOrLosingTheCursor) {
+    for (const POINT pt : {POINT{-2160, -347}, POINT{-1, 3400}, POINT{-1300, 3400}, POINT{-1, 0}}) {
+        const auto r = CenterAtWheel(pt, 880, 620, kWork);
+        EXPECT_TRUE(PtInRect(&r, pt));
+        EXPECT_GE(r.left, kWork.left);
+        EXPECT_GE(r.top, kWork.top);
+        EXPECT_LE(r.right, kWork.right);
+        EXPECT_LE(r.bottom, kWork.bottom);
+        EXPECT_EQ(r.right - r.left, 880);
+        EXPECT_EQ(r.bottom - r.top, 620);
+    }
+    const auto oversized = CenterAtWheel(kWheel, 10000, 10000, kWork);
+    EXPECT_TRUE(EqualRect(&oversized, &kWork));
+}
+
+TEST(WheelResizeTests, HighRefreshTracksTheSamePathWithoutOvershootOrCursorEscape) {
+    const auto tiny = CenterAtWheel(kWheel, 346, 304, kWork);
+    const auto large = CenterAtWheel(kWheel, 1920, 1200, kWork);
+    for (const double hz : {59.94, 60., 120., 144., 160., 165., 240., 360.}) {
+        SCOPED_TRACE(hz);
+        WheelResize motion;
+        RECT previous = kPhoto;
+        for (const RECT goal : {tiny, large}) {
+            motion.Begin(kWheel);
+            constexpr double start = 123456.0;
+            ASSERT_TRUE(motion.Fit(previous, goal.right - goal.left, goal.bottom - goal.top, kWork, true, start));
+            int i = 0;
+            while (motion.Active() && i < 100) {
+                const auto r = motion.Advance(start + ++i / hz);
+                const auto between = [](LONG a, LONG b, LONG x) {
+                    return x >= (std::min)(a, b) && x <= (std::max)(a, b);
+                };
+                EXPECT_TRUE(between(previous.left, goal.left, r.left));
+                EXPECT_TRUE(between(previous.top, goal.top, r.top));
+                EXPECT_TRUE(between(previous.right, goal.right, r.right));
+                EXPECT_TRUE(between(previous.bottom, goal.bottom, r.bottom));
+                EXPECT_TRUE(PtInRect(&r, kWheel));
+                previous = r;
+            }
+            EXPECT_FALSE(motion.Active());
+            EXPECT_TRUE(EqualRect(&previous, &goal));
+            EXPECT_GE(i / hz, 0.20);
+            EXPECT_LE(i / hz, 0.225 + 1.0 / hz);
+        }
+    }
+}
+
+TEST(WheelResizeTests, UpgradeDoesNotRestartAndDroppedFramesCatchUp) {
+    WheelResize motion;
+    motion.Begin(kWheel);
+    ASSERT_TRUE(motion.Fit(kPhoto, 346, 304, kWork, true, 0));
+    const auto mid = motion.Advance(0.145);
+    ASSERT_TRUE(motion.Fit(mid, 346, 304, kWork, true, 0.15));
+    const auto last = motion.Advance(0.225);
+    EXPECT_FALSE(motion.Active());
+    const auto target = CenterAtWheel(kWheel, 346, 304, kWork);
+    EXPECT_TRUE(EqualRect(&last, &target));
+}
+
+TEST(WheelResizeTests, ReversesFromTheLastDisplayedEdgesAndUsesNewestEvent) {
+    WheelResize motion;
+    motion.Begin(kWheel);
+    ASSERT_TRUE(motion.Fit(kPhoto, 346, 304, kWork, true, 0));
+    const auto mid = motion.Advance(0.10);
+    POINT newer{-750, 530};
+    motion.Begin(newer);
+    newer.x = 100; // Pointer moves again before decode completes.
+    EXPECT_FALSE(motion.Active());
+    ASSERT_TRUE(motion.Fit(mid, 1200, 900, kWork, true, 1.0));
+    const auto first = motion.Advance(1);
+    EXPECT_TRUE(EqualRect(&first, &mid));
+    const auto finish = motion.Advance(5);
+    EXPECT_EQ(finish.left, -1350);
+    EXPECT_EQ(finish.top, 80);
+    EXPECT_FALSE(motion.Active());
+}
+
+TEST(WheelResizeTests, NoMovementForEqualSizesAndNoAnimationStillCentres) {
+    WheelResize motion;
+    motion.Begin(kWheel);
+    EXPECT_FALSE(motion.Fit(kPhoto, 1920, 1200, kWork, true, 1));
+    EXPECT_TRUE(EqualRect(&motion.Target(), &kPhoto));
+    EXPECT_FALSE(motion.Fit(kPhoto, 346, 304, kWork, false, 2));
+    const auto target = CenterAtWheel(kWheel, 346, 304, kWork);
+    EXPECT_TRUE(EqualRect(&target, &motion.Target()));
+    EXPECT_FALSE(motion.Active());
+}
+
+TEST(WheelResizeTests, UserTakeoverRejectsLateFullImageButNotTheNextNavigation) {
+    WheelResize motion;
+    motion.Begin(kWheel);
+    ASSERT_TRUE(motion.Fit(kPhoto, 346, 304, kWork, true, 1));
+    const auto mid = motion.Advance(1.06);
+    motion.Interrupt();
+    EXPECT_TRUE(motion.Interrupted());
+    EXPECT_FALSE(motion.Active());
+    EXPECT_FALSE(motion.Fit(mid, 660, 500, kWork, true, 1.09));
+    motion.Begin(std::nullopt);
+    EXPECT_FALSE(motion.Interrupted());
+    EXPECT_FALSE(motion.Anchor());
+    motion.Begin(kWheel);
+    ASSERT_TRUE(motion.Fit(mid, 660, 500, kWork, true, 1.12));
+}
 
 TEST(MotionTests, RefreshPeriodPreservesFractionalRatesAndHasNo165HzCap) {
     EXPECT_NEAR(Interval(60000.0 / 1001.0), 1001.0 / 60000.0, 1e-12);

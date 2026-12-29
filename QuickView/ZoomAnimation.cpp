@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "ZoomAnimation.h"
+#include "WindowMotion.h"
 #include "QuickView.h"
 #include "PaneContext.h"
 #include "RenderEngine.h"
@@ -170,6 +171,15 @@ void SmoothZoomController::SyncToLogical(float winW, float winH, bool activate) 
     m_context.SmoothZoom.ShowZoomOsd = false;
 }
 
+bool ApplyAnimatedWindowRect(HWND hwnd, const RECT& next) {
+    RECT current{};
+    if (!GetWindowRect(hwnd, &current)) return false;
+    if (EqualRect(&current, &next)) return true;
+    ProgrammaticResizeScope resizeScope;
+    return SetWindowPos(hwnd, nullptr, next.left, next.top, next.right - next.left, next.bottom - next.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW) != FALSE;
+}
+
 bool SmoothZoomController::Tick(HWND hwnd) {
     if (!m_context.SmoothZoom.Active || !g_compEngine || !g_compEngine->IsInitialized()) {
         return false;
@@ -207,20 +217,8 @@ bool SmoothZoomController::Tick(HWND hwnd) {
         // Interpolate absolute edges from the same progress as the image. Never
         // accumulate rounded pixel steps or wait for a constrained HWND to reach
         // a rectangle outside its tracking limits.
-        auto edge = [t = m_zoom.Progress()](LONG from, LONG to) {
-            return std::lround(std::lerp(static_cast<double>(from), static_cast<double>(to), t));
-        };
-        const RECT& from = state.SourceWindowRect;
-        const RECT& to = state.TargetWindowRect;
-        const RECT next{edge(from.left, to.left), edge(from.top, to.top),
-                        edge(from.right, to.right), edge(from.bottom, to.bottom)};
-        RECT current{};
-        GetWindowRect(hwnd, &current);
-        if (!EqualRect(&current, &next)) {
-            ProgrammaticResizeScope resizeScope;
-            SetWindowPos(hwnd, nullptr, next.left, next.top, next.right - next.left, next.bottom - next.top,
-                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW);
-        }
+        ApplyAnimatedWindowRect(hwnd, QuickView::Motion::InterpolateWindow(
+            state.SourceWindowRect, state.TargetWindowRect, m_zoom.Progress()));
         if (!state.Active || state.ImageId != g_currentImageId.load(std::memory_order_acquire)) return false;
         GetClientRect(hwnd, &rc);
         winW = static_cast<float>(rc.right);

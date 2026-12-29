@@ -6,7 +6,8 @@
 namespace QuickView {
 
 enum class MotionTrack : unsigned {
-    Zoom, CompareView, Pan, Gallery, Toolbar, Divider, Menu, Scroll, Glow, Osd, Marquee, Decode, Hud
+    Zoom, CompareView, Pan, Gallery, Toolbar, Divider, Menu, Scroll, Glow, Osd, Marquee, Decode, Hud,
+    WheelResize
 };
 
 // One UI thread, one window, one outstanding frame message. The worker never

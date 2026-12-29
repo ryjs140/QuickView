@@ -25,6 +25,7 @@ static constexpr const char* CURRENT_MODULE = "Main";
 #include "ZoomAnimation.h"
 #include "FrameClock.h"
 #include "WheelInput.h"
+#include "WindowMotion.h"
 #include "ColorMath.h"
 #include "ExportPanel.h"
 #include "ImageExporter.h"
@@ -890,6 +891,13 @@ static bool g_showTileGrid = false;  // Toggle with Ctrl+4
 // the intended zoom change. Cleared by WM_SIZE after handling.
 bool g_programmaticResize = false;
 bool g_deferProgrammaticZoomResizeSync = false;
+static QuickView::Motion::WheelResize s_wheelResize;
+
+static void InterruptWheelResize() {
+    if (!s_wheelResize.Anchor()) return;
+    s_wheelResize.Interrupt();
+    QuickView::frameClock.Set(QuickView::MotionTrack::WheelResize, false);
+}
 
 
 using CompareView = ViewState;
@@ -941,7 +949,8 @@ static void ClearDialogCenter();
 void AdjustWindowToImage(HWND hwnd);
 static void ViewPan_Stop(HWND hwnd, bool requestFinalHqRepaint);
 RECT GetVirtualScreenRect();
-static RECT GetWindowExpansionBounds(HWND hwnd);
+static RECT GetWindowExpansionBounds(HWND hwnd, const POINT* screenAnchor = nullptr);
+static bool IsCrossMonitorSpanMaximized(HWND hwnd);
 static RECT ExpandWindowRectToTargetWithinBounds(const RECT& currentRect, int targetW, int targetH, const RECT& bounds, const POINT* anchorScreenPt = nullptr);
 
 
@@ -1632,7 +1641,7 @@ static void RefreshWindowDpi(HWND hwnd, UINT dpiHint = 0) {
 // [DComp] Render bitmap to DComp Pending Surface and trigger cross-fade
 bool RenderImageToDComp(HWND hwnd, ImageResource& res, bool isFastUpgrade, bool allowDownsampling, float downsampleScale); // fwd decl
 bool RenderImageToDComp(HWND hwnd, ImageResource& res, bool isFastUpgrade = false); // fwd decl
-static float GetCurrentRealScale(HWND hwnd); // fwd decl
+static float GetCurrentRealScale(HWND hwnd, bool forSurface = false); // fwd decl
 static bool FileExists(LPCWSTR path); // fwd decl
 
 // RenderDebugHUD moved to UIRenderer
@@ -1774,6 +1783,7 @@ FireAndForget UpdateCompareLeftHistogramAsync(HWND hwnd, std::wstring path);
 void RefreshImageDisplay(HWND hwnd);
 void ReloadCurrentImage(HWND hwnd);
 void Navigate(HWND hwnd, int direction);
+static void Navigate(HWND hwnd, int direction, std::optional<POINT> wheelPoint);
 void NavigateEdge(HWND hwnd, bool toLast);
 void RebuildInfoGrid(); // Fwd decl
 void ProcessEngineEvents(HWND hwnd);
@@ -2802,7 +2812,7 @@ static bool ShouldUpgradeBitmapSurface(const D2D1_SIZE_U& desired) {
 }
 
 static void ComputeBitmapSurfaceDownsampleArgs(HWND hwnd, bool* outAllowDownsampling, float* outDownsampleScale) {
-    float realScale = GetCurrentRealScale(hwnd);
+    float realScale = GetCurrentRealScale(hwnd, true);
     D2D1_SIZE_F visualSize = GetVisualImageSize();
     const auto& primaryPane = GetPaneContext(PaneSlot::Primary);
     const auto& meta = primaryPane.metadata;
@@ -3080,7 +3090,7 @@ bool RenderImageToDComp(HWND hwnd, ImageResource& res, [[maybe_unused]] bool isF
         float adaptiveFsrSharpness = ColorMath::GetAdaptiveFsrSharpness(effectiveSharpness, meta.Sharpness, meta.Entropy, hasMetrics);
 
         // Use Smart Interpolation driven by actual screen magnification ratio (not surface downsample ratio)
-        const float absoluteScale = GetCurrentRealScale(hwnd);
+        const float absoluteScale = GetCurrentRealScale(hwnd, true);
         D2D1_INTERPOLATION_MODE interpMode = GetOptimalD2DInterpolationMode(absoluteScale, cropW, cropH, meta.Entropy, meta.HasEntropy);
 
         auto DrawBitmapWithFsr = [&](const D2D1_RECT_F& dst, const D2D1_RECT_F& src, D2D1_INTERPOLATION_MODE mode, float imgW, float imgH) {
@@ -4277,7 +4287,7 @@ static void ToggleCompareHUD(HWND hwnd, int targetMode) {
 
 static RECT s_restoredWindowRect{};
 
-static float GetCurrentRealScale(HWND hwnd) {
+static float GetCurrentRealScale(HWND hwnd, bool forSurface) {
     if (!GetPaneContext(PaneSlot::Primary).resource) return 1.0f;
     VisualState vs = GetVisualState();
     D2D1_SIZE_F visualSize = vs.VisualSize;
@@ -4293,6 +4303,14 @@ static float GetCurrentRealScale(HWND hwnd) {
     RECT rcClient = GetEffectiveClientRect(hwnd);
     float winW = (float)(rcClient.right - rcClient.left);
     float winH = (float)(rcClient.bottom - rcClient.top);
+
+    // Prepare the bitmap once for its destination. Upsizing a thumbnail-sized
+    // surface throughout an expansion would leave it blurry until the last tick.
+    if (forSurface && s_wheelResize.Active()) {
+        const auto& target = s_wheelResize.Target();
+        winW = static_cast<float>(target.right - target.left);
+        winH = static_cast<float>(target.bottom - target.top);
+    }
 
     float galleryH = (g_gallery.IsPinned() && g_gallery.IsVisible()) ? g_gallery.GetVisualHeight(winH) : 0.0f;
     float effWinH = std::max(1.0f, winH - galleryH);
@@ -4413,6 +4431,7 @@ static float ComputeFitZoom(HWND hwnd) {
 }
 
 static void PerformZoom100(HWND hwnd, bool allowResizeWindow = true) {
+    InterruptWheelResize();
     ViewPan_Stop(hwnd, false);
     AppContext::GetInstance().ZoomAnimCtrl->Reset();
     if (GetPaneContext(PaneSlot::Primary).resource) {
@@ -4673,6 +4692,7 @@ static void ShowZoomOsd(HWND hwnd, float newTotalScale) {
 }
 
 static void PerformZoomFit(HWND hwnd, float maxScreenPct = 1.0f, bool allowResizeWindow = true) {
+    InterruptWheelResize();
     ViewPan_Stop(hwnd, false);
     AppContext::GetInstance().ZoomAnimCtrl->Reset();
     if (GetPaneContext(PaneSlot::Primary).resource) {
@@ -4763,6 +4783,7 @@ static void PerformZoomFit(HWND hwnd, float maxScreenPct = 1.0f, bool allowResiz
 }
 
 static void PerformZoomFill(HWND hwnd) {
+    InterruptWheelResize();
     AppContext::GetInstance().ZoomAnimCtrl->Reset();
     if (GetPaneContext(PaneSlot::Primary).resource) {
         RECT rcClient; GetClientRect(hwnd, &rcClient);
@@ -7131,7 +7152,24 @@ void AdjustCropModeWindowAndZoom(HWND hwnd) {
     }
 }
 
-void AdjustWindowToImage(HWND hwnd) {
+enum class ImageFit { Direct, Preview, Full };
+
+static bool CanResizeForWheel(HWND hwnd) {
+    const auto& pane = GetPaneContext(PaneSlot::Primary);
+    return pane.resource && !pane.view.IsDragging && !pane.view.IsRightButtonDragZoom &&
+           !g_isInSizeMove && !g_isFullScreen && !IsZoomed(hwnd) && !IsIconic(hwnd) &&
+           IsWindowVisible(hwnd) && !IsCompareModeActive() && !g_cropState.IsActive &&
+           !(g_runtime.LockWindowSize && g_config.KeepWindowSizeOnNav);
+}
+
+static void AdjustWindowToImage(HWND hwnd, ImageFit fit) {
+    if (fit == ImageFit::Direct) InterruptWheelResize();
+    else if (s_wheelResize.Interrupted()) return; // User took over during decode.
+    const POINT* wheelPoint = s_wheelResize.Anchor();
+    if (wheelPoint && (!CanResizeForWheel(hwnd) || IsCrossMonitorSpanMaximized(hwnd))) {
+        InterruptWheelResize();
+        return;
+    }
     if (g_cropState.IsActive) {
         return; // Do NOT auto-resize window or override Zoom during interactive zoom in crop mode
     }
@@ -7195,7 +7233,9 @@ void AdjustWindowToImage(HWND hwnd) {
     // [Fix] Do not auto-resize the window to absurdly small dimensions (e.g., 1x1 fake base or 4x4 skeleton)
     // if we haven't even finished loading the real image or if we're looking at a Titan Fake Base.
     const bool isVector = (GetPaneContext(PaneSlot::Primary).resource.isSvg || GetPaneContext(PaneSlot::Primary).resource.isWebView);
-    if (!isVector && imgWidth <= 16 && imgHeight <= 16) return;
+    // A real tiny file is different from the transparent decode placeholder.
+    const bool tinyWheelImage = wheelPoint && fit == ImageFit::Full && !g_isNavigatingToTitan;
+    if (!isVector && imgWidth <= 16 && imgHeight <= 16 && !tinyWheelImage) return;
     
     // VisualState vs = GetVisualState(); // Refresh VS (Rotation state)
     
@@ -7204,7 +7244,8 @@ void AdjustWindowToImage(HWND hwnd) {
     int windowW = static_cast<int>(imgWidth);
     int windowH = static_cast<int>(imgHeight);
     
-    const RECT bounds = GetWindowExpansionBounds(hwnd);
+    const RECT bounds = GetWindowExpansionBounds(hwnd, wheelPoint);
+    if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) return;
     float maxSizePercent = g_config.WindowMaxSizePercent / 100.0f;
     const int maxWinW = (int)((bounds.right - bounds.left) * maxSizePercent);
     const int maxWinH = (int)((bounds.bottom - bounds.top) * maxSizePercent);
@@ -7233,7 +7274,20 @@ void AdjustWindowToImage(HWND hwnd) {
     // Window Size = Content Size (let OS handle borders)
     
     // Center logic
-    RECT rcWindow; GetWindowRect(hwnd, &rcWindow);
+    RECT rcWindow{};
+    if (!GetWindowRect(hwnd, &rcWindow)) return;
+    if (wheelPoint) {
+        // DefWindowProc can enforce a wider caption minimum than our custom
+        // buttons need. Account for it before centring, including at high DPI.
+        const UINT dpi = GetDpiForWindow(hwnd);
+        windowW = (std::max)(windowW, GetSystemMetricsForDpi(SM_CXMINTRACK, dpi));
+        windowH = (std::max)(windowH, GetSystemMetricsForDpi(SM_CYMINTRACK, dpi));
+        const bool animate = g_config.GlassUIAnimations && g_compEngine && g_compEngine->IsInitialized();
+        const bool moving = s_wheelResize.Fit(rcWindow, windowW, windowH, bounds, animate, QuickView::Motion::Now());
+        frameClock.Set(MotionTrack::WheelResize, moving);
+        if (!moving) ApplyAnimatedWindowRect(hwnd, s_wheelResize.Target());
+        return;
+    }
     RECT targetRect = ExpandWindowRectToTargetWithinBounds(rcWindow, windowW, windowH, bounds);
     int newLeft = targetRect.left;
     int newTop = targetRect.top;
@@ -7273,6 +7327,10 @@ void AdjustWindowToImage(HWND hwnd) {
         if (IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_RESTORE);
         SetWindowPos(hwnd, nullptr, newLeft, newTop, windowW, windowH, SWP_NOZORDER | SWP_NOACTIVATE);
     }
+}
+
+void AdjustWindowToImage(HWND hwnd) {
+    AdjustWindowToImage(hwnd, ImageFit::Direct);
 }
 
 static bool ShouldMeasureFramePeakNits(const QuickView::RawImageFrame& frame) {
@@ -8268,13 +8326,14 @@ static void SyncToolbarHoverFromCursor(HWND hwnd) {
     }
 }
 
-static RECT GetWindowExpansionBounds(HWND hwnd) {
+static RECT GetWindowExpansionBounds(HWND hwnd, const POINT* screenAnchor) {
     if (g_config.EnableCrossMonitor) {
         return GetVirtualScreenRect();
     }
 
     RECT bounds = { 0, 0, 0, 0 };
-    HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    HMONITOR hMon = screenAnchor ? MonitorFromPoint(*screenAnchor, MONITOR_DEFAULTTONEAREST)
+                                 : MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{}; mi.cbSize = sizeof(mi);
     if (GetMonitorInfoW(hMon, &mi)) {
         bounds = mi.rcWork;
@@ -8389,6 +8448,12 @@ static RECT ExpandWindowRectToTargetWithinBounds(const RECT& currentRect, int ta
     return result;
 }
 
+static bool IsMaximizedAcrylic(HWND hwnd) {
+    return g_config.CanvasColor == 4 && g_config.CanvasEffectStyle == 2 && g_config.GlassUIAnimations &&
+           !g_config.CanvasShowGrid && !g_isFullScreen && !IsOverlayModeActive() &&
+           !g_slideshowState.IsActive && IsZoomed(hwnd) && SystemInfo::IsWindows11OrGreater();
+}
+
 static D2D1_COLOR_F ResolveCanvasColor() {
     if (g_slideshowState.IsActive && g_config.SlideshowImmersiveMode == 1) {
         return D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f); // Fully transparent background in Spotlight mode
@@ -8430,7 +8495,7 @@ void SyncDCompState([[maybe_unused]] HWND hwnd, float winW, float winH, [[maybe_
     if (IsOverlayModeActive()) {
         showGrid = false;
     }
-    g_compEngine->UpdateBackground(winW, winH, bgColor, showGrid);
+    g_compEngine->UpdateBackground(winW, winH, bgColor, showGrid, IsMaximizedAcrylic(hwnd));
 
     if (IsCompareModeActive()) {
         AppContext::GetInstance().ZoomAnimCtrl->Reset();
@@ -10540,6 +10605,7 @@ static bool IsMouseOverUI(HWND hwnd, int x, int y) {
 
 void SetLockWindowSize(HWND hwnd, bool locked) {
     if (g_runtime.LockWindowSize == locked) return;
+    InterruptWheelResize();
 
     if (!GetPaneContext(PaneSlot::Primary).resource) {
         g_runtime.LockWindowSize = locked;
@@ -11979,6 +12045,7 @@ static uint8_t GetCurrentMouseModifiers(uint16_t excludeVk = 0) {
 // A discrete wheel or keyboard pan is interruptible. Direct pointer drags
 // continue to update the view immediately on their own input path.
 static void PerformPanStep(HWND hwnd, float dx, float dy) {
+    InterruptWheelResize();
     auto& app = AppContext::GetInstance();
     if (IsCompareModeActive()) {
         const double now = QuickView::Motion::Now();
@@ -12288,6 +12355,7 @@ static bool CheckAndTriggerLeftRightChord(HWND hwnd, POINT pt) {
 }
 
 static void ApplyViewportLoupeZoom(HWND hwnd, POINT cursorClient, float targetLoupeZoom, float prevWheelLoupeZoom, bool isInitialActivation) {
+    InterruptWheelResize();
     auto& app = AppContext::GetInstance();
     auto& pane = GetPaneContext(PaneSlot::Primary);
     if (!pane.resource) return;
@@ -12719,6 +12787,7 @@ static float ViewPan_GetDpiScale(HWND hwnd) noexcept {
 }
 
 static void ViewPan_Begin(HWND hwnd, POINT anchorPt, POINT cursorPt, QuickView::ViewPanMode mode) {
+    InterruptWheelResize();
     auto& app = AppContext::GetInstance();
     if (IsCompareModeActive() && app.CompareCtrl) {
         g_viewPanComparePane = app.CompareCtrl->HitTest(hwnd, anchorPt);
@@ -12924,6 +12993,23 @@ static void OnAnimationFrame(HWND hwnd) {
         frameClock.Set(MotionTrack::Menu, QuickView::UI::Menu::GeekContextMenu::TickAnimations());
     }
     if (frameClock.Has(MotionTrack::Pan)) ViewPan_OnTick(hwnd);
+    if (frameClock.Has(MotionTrack::WheelResize)) {
+        if (!CanResizeForWheel(hwnd) || app.SmoothZoom.Active) {
+            InterruptWheelResize();
+        } else {
+            const auto rect = s_wheelResize.Advance(QuickView::Motion::Now());
+            if (!ApplyAnimatedWindowRect(hwnd, rect)) InterruptWheelResize();
+            if (!s_wheelResize.Active()) {
+                frameClock.Set(MotionTrack::WheelResize, false);
+                MaybeSyncWebContentRaster(hwnd);
+                TryUpgradeBitmapSurface(hwnd);
+                ScheduleDebouncedSuperResolution(hwnd);
+            }
+            // WM_SIZE marked the changed layers. OnPaint will fit the image
+            // to the actual client rectangle and submit everything together.
+            RequestRepaint(PaintLayer::None);
+        }
+    }
     if (frameClock.Has(MotionTrack::Zoom)) {
         const bool moving = app.ZoomAnimCtrl->Tick(hwnd);
         if (std::exchange(app.SmoothZoom.ShowZoomOsd, false)) ShowZoomOsd(hwnd, app.SmoothZoom.TargetZoom);
@@ -13198,6 +13284,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         return 0;
     }
     case WM_ENTERSIZEMOVE: {
+        InterruptWheelResize();
         // User started interactive resize/move session
         g_isInSizeMove = true;
 
@@ -13256,6 +13343,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         return 0;
     }
     case WM_WINDOWPOSCHANGED: {
+        // Yield to drag, snap, maximise and external placements. A late full
+        // decode of the same file must not take the window back from the user.
+        const auto* pos = reinterpret_cast<const WINDOWPOS*>(lParam);
+        if (!g_programmaticResize && pos &&
+            ((pos->flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE) ||
+             (pos->flags & SWP_HIDEWINDOW))) InterruptWheelResize();
         // [CMS] Monitor-Aware tracking: Detect if window moved to a different monitor
         frameClock.WindowChanged();
         static HMONITOR s_lastCmsMonitor = NULL;
@@ -13281,6 +13374,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         break;
 
     case WM_DISPLAYCHANGE: {
+        InterruptWheelResize();
         frameClock.WindowChanged(true);
         // [CMS] System/Monitor profile changed
         QuickView::DisplayColorInfo::InvalidateHardwareCache();
@@ -14604,15 +14698,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         frameClock.WindowChanged();
         UpdateCropStateEdgeReached(hwnd);
         static bool s_wasMinimized = false;
+        static bool s_wasMaximized = false;
         if (wParam == SIZE_MAXIMIZED || wParam == SIZE_RESTORED) {
             SyncWindowDwmFrameAttributes(hwnd);
         }
 
         if (wParam == SIZE_MINIMIZED) {
+             InterruptWheelResize();
              s_wasMinimized = true;
              s_windowMinimizeGuard.OnMinimizeStarted();
         } else {
             s_windowMinimizeGuard.OnRestored();
+            // WM_SIZE covers external ShowWindow commands as well as the
+            // viewer's maximise button. Arm before the first layout commit.
+            if (wParam == SIZE_MAXIMIZED && !s_wasMaximized && !s_wasMinimized &&
+                !g_startupDwmTransitionSuppressed && g_compEngine && IsWindowVisible(hwnd) &&
+                IsMaximizedAcrylic(hwnd)) {
+                ANIMATIONINFO info{sizeof(info), 0};
+                if (SystemParametersInfoW(SPI_GETANIMATION, sizeof(info), &info, 0) && info.iMinAnimate)
+                    g_compEngine->BeginAcrylicMaximize(IsLightThemeActive());
+            }
             OnResize(hwnd, LOWORD(lParam), HIWORD(lParam));
             const bool deferZoomResizeSync = g_deferProgrammaticZoomResizeSync;
             
@@ -14629,8 +14734,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             
             // [Fix] Auto-Fit when restoring from Maximize/Fullscreen/Span
             // Logic: Detect transition from "Large" state to "Normal" state.
-            static bool s_wasMaximized = false;
-            
             // Check current "Maximized" state
             bool isMaximized = IsZoomed(hwnd) || g_isFullScreen;
             
@@ -14689,7 +14792,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 }
             }
 
-            if (!g_isLoading) {
+            if (!g_isLoading && !s_wheelResize.Active()) {
                 ScheduleDebouncedSuperResolution(hwnd);
             }
         }
@@ -17478,7 +17581,7 @@ SKIP_EDGE_NAV:;
             int direction = (delta > 0.0f) ? 1 : -1;
             QuickView::PendingAction pending = (direction > 0) ? QuickView::PendingAction::NavigateNext : QuickView::PendingAction::NavigatePrev;
             if (delta != 0.0f && CheckUnsavedChanges(hwnd, pending)) {
-                Navigate(hwnd, direction);
+                Navigate(hwnd, direction, POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
             }
         } else {
             POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
@@ -17689,7 +17792,7 @@ SKIP_EDGE_NAV:;
             int direction = (delta > 0.0f) ? -1 : 1;
             QuickView::PendingAction pending = (direction > 0) ? QuickView::PendingAction::NavigateNext : QuickView::PendingAction::NavigatePrev;
             if (delta != 0.0f && CheckUnsavedChanges(hwnd, pending)) {
-                Navigate(hwnd, direction);
+                Navigate(hwnd, direction, ptScreen);
             }
             return 0;
         }
@@ -19014,7 +19117,7 @@ void ProcessEngineEvents(HWND hwnd) {
                             // Standard Loading Path: Auto-size window to image before presentation
                             // Suppress premature WM_SIZE OnPaint/Commit while adjusting geometry
                             g_deferProgrammaticZoomResizeSync = true;
-                            AdjustWindowToImage(hwnd);
+                            AdjustWindowToImage(hwnd, isPreview ? ImageFit::Preview : ImageFit::Full);
 
                             // [Feature] Apply Fullscreen Zoom Mode if active (usually resets to 1.0 or Fit)
                             if (g_isFullScreen || IsZoomed(hwnd) || IsStartupMaximizePending(hwnd)) {
@@ -19547,7 +19650,9 @@ static bool ApplyPhase1PlaceholderFrame(
     
     // [Fix] Immediately adjust window size to target dimensions during Phase 1
     // to prevent small-to-large jump when the base layer finishes decoding.
-    AdjustWindowToImage(hwnd);
+    // Never aim at a skeleton or a thumbnail's own dimensions while waiting
+    // for a real image header. The first valid preview can start the motion.
+    if (!s_wheelResize.Anchor() || (sourceW && sourceH)) AdjustWindowToImage(hwnd, ImageFit::Preview);
 
     RequestRepaint(PaintLayer::Image);
     return true;
@@ -19796,10 +19901,19 @@ static void EnqueuePhase2NavigationTask(
 } // namespace
 
 // [v8.16] Added BrowseDirection to prevent resetting direction to IDLE
-void StartNavigation(HWND hwnd, std::wstring path, [[maybe_unused]] bool showOSD, QuickView::BrowseDirection dir) {
+void StartNavigation(HWND hwnd, std::wstring path, [[maybe_unused]] bool showOSD, QuickView::BrowseDirection dir,
+                     std::optional<POINT> wheelPoint = std::nullopt) {
 
     if (!g_imageEngine || path.empty()) return;
     ViewPan_Stop(hwnd, false);
+    s_wheelResize.Begin(wheelPoint);
+    frameClock.Set(MotionTrack::WheelResize, false);
+    if (wheelPoint) {
+        // Only one owner of the HWND edges. A partially completed manual zoom
+        // must not move the window after the next wheel gesture.
+        AppContext::GetInstance().ZoomAnimCtrl->Reset();
+        frameClock.Set(MotionTrack::Zoom, false);
+    }
     g_waitingBootFrame = false;
     g_needsInitialPresentationReset = !g_preserveViewStateOnNextLoad;
     g_isLoading = true; // [Fix] Start loading state machine
@@ -20212,6 +20326,10 @@ void NavigateEdge(HWND hwnd, bool toLast) {
 }
 
 void Navigate(HWND hwnd, int direction) {
+    Navigate(hwnd, direction, std::nullopt);
+}
+
+static void Navigate(HWND hwnd, int direction, std::optional<POINT> wheelPoint) {
     if (g_cropState.IsActive) return; // Natively block any interface-triggered navigation in crop mode
     if (GetPaneContext(PaneSlot::Primary).navigator.Count() <= 0) return;
     QuickView::PendingAction pending = (direction > 0) ? QuickView::PendingAction::NavigateNext : QuickView::PendingAction::NavigatePrev;
@@ -20418,7 +20536,7 @@ void Navigate(HWND hwnd, int direction) {
             g_osd.Show(hwnd, buf, false);
         }
 
-        LoadImageAsync(hwnd, path, true, browseDir);
+        StartNavigation(hwnd, std::move(path), true, browseDir, wheelPoint);
     } else if (GetPaneContext(PaneSlot::Primary).navigator.HitEnd()) {
         // Show OSD when reaching end without looping
         if (direction > 0) {
@@ -20747,6 +20865,7 @@ void OnPaint(HWND hwnd) {
 }
 
 void PerformSmartZoom(HWND hwnd, float newTotalScale, const POINT* centerPt, bool forceWindowLock, bool animateDisplay) {
+    InterruptWheelResize();
     float currentTotalScale = GetCurrentTotalScale(hwnd);
     if (fabsf(newTotalScale - currentTotalScale) < 0.0001f) {
         return;

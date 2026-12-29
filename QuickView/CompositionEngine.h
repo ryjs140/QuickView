@@ -110,7 +110,9 @@ public:
     void SetWebViewProxyOpacity(float opacity);
     
     // Background management
-    HRESULT UpdateBackground(float width, float height, const D2D1_COLOR_F& bgColor, bool showGrid);
+    void BeginAcrylicMaximize(bool light);
+    HRESULT UpdateBackground(float width, float height, const D2D1_COLOR_F& bgColor, bool showGrid,
+                             bool maximizedAcrylic = false);
     
     // Legacy compatibility
     ID2D1DeviceContext* BeginUIUpdate(const RECT* dirtyRect = nullptr) {
@@ -265,6 +267,8 @@ private:
     
     // UI Layers
     LayerData m_backgroundLayer; // [New] Bottom-most layer for background color/grid
+    bool m_acrylicReveal = false;
+    D2D1_COLOR_F m_acrylicTint{};
     LayerData m_staticLayer;
     LayerData m_dynamicLayer;
     LayerData m_galleryLayer;

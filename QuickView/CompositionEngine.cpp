@@ -455,6 +455,7 @@ HRESULT CompositionEngine::Initialize(HWND hwnd, ID3D11Device* d3dDevice, ID2D1D
     
     hr = m_device->CreateVisual(&m_backgroundLayer.visual);
     if (FAILED(hr)) return hr;
+    m_acrylicReveal = false;
 
     hr = m_device->CreateVisual(&m_galleryLayer.visual);
     if (FAILED(hr)) return hr;
@@ -1362,14 +1363,36 @@ HRESULT CompositionEngine::SetRootOpacity(float opacity) {
 // ============================================================================
 // Background Management
 // ============================================================================
-HRESULT CompositionEngine::UpdateBackground(float width, float height, const D2D1_COLOR_F& bgColor, bool showGrid) {
+void CompositionEngine::BeginAcrylicMaximize(bool light) {
+    // DWM scales the source backdrop during maximise, then replaces it with
+    // the blur at the destination. Cover that handoff on the background only.
+    // The compositor fades to transparent, even if no more paints are needed.
+    if (!m_device || !m_backgroundLayer.visual) return;
+    ComPtr<IDCompositionVisual3> visual;
+    ComPtr<IDCompositionAnimation> fade;
+    constexpr double hold = 0.300;
+    constexpr float duration = 0.165f;
+    if (FAILED(m_backgroundLayer.visual.As(&visual)) ||
+        FAILED(m_device->CreateAnimation(&fade)) ||
+        FAILED(fade->AddCubic(0.0, 1, 0, 0, 0)) ||
+        FAILED(fade->AddCubic(hold, 1, 0, -3 / (duration * duration), 2 / (duration * duration * duration))) ||
+        FAILED(fade->End(hold + duration, 0)) ||
+        FAILED(visual->SetOpacity(fade.Get()))) return;
+    m_acrylicTint = D2D1::ColorF(light ? 0xD6D9DC : 0x28292B);
+    m_acrylicReveal = true;
+}
+
+HRESULT CompositionEngine::UpdateBackground(float width, float height, const D2D1_COLOR_F& canvas, bool showGrid,
+                                             bool maximizedAcrylic) {
     if (!m_device) return E_FAIL;
-    
-    // Ensure visibility
-    ComPtr<IDCompositionVisual3> v3;
-    if (SUCCEEDED(m_backgroundLayer.visual.As(&v3))) {
-        v3->SetOpacity(1.0f);
+
+    if (m_acrylicReveal && !maximizedAcrylic) {
+        // Also cancels an in-flight reveal on restore, theme or canvas change.
+        ComPtr<IDCompositionVisual3> visual;
+        if (SUCCEEDED(m_backgroundLayer.visual.As(&visual))) visual->SetOpacity(1.0f);
+        m_acrylicReveal = false;
     }
+    const auto& bgColor = m_acrylicReveal ? m_acrylicTint : canvas;
 
     // 1. Ensure Surface
     UINT w = (UINT)width;
@@ -1388,9 +1411,13 @@ HRESULT CompositionEngine::UpdateBackground(float width, float height, const D2D
     bool needsRedraw =
         (bgColor.r != m_lastBgColor.r || bgColor.g != m_lastBgColor.g ||
          bgColor.b != m_lastBgColor.b || bgColor.a != m_lastBgColor.a) ||
-        (showGrid != m_lastBgGrid) || (w != m_lastBgW || h != m_lastBgH) ||
+        (showGrid != m_lastBgGrid) || !m_lastBgW ||
+        // A uniform clear already covers the allocated surface. Window-only
+        // changes need another draw only for position-dependent backgrounds.
+        ((showGrid || isSpotlight) && (w != m_lastBgW || h != m_lastBgH)) ||
         (galleryH != m_lastGalleryH) || (isSpotlight != m_lastSpotlight) ||
-        (!m_backgroundLayer.surface);
+        (!m_backgroundLayer.surface) ||
+        m_backgroundLayer.allocatedWidth < w || m_backgroundLayer.allocatedHeight < h;
 
     if (!needsRedraw) return S_OK;
 

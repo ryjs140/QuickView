@@ -64,10 +64,11 @@ private:
 // preserving velocity for continued wheel input, but never overshooting a turn.
 class Tween {
 public:
-    void Start(float current, float goal, double now, double duration) noexcept {
+    void Start(float current, float goal, double now, double duration, float initialSlope = 1.65f) noexcept {
         const float distance = goal - current;
         const double slope = distance != 0.0f ? m_velocity * duration / distance : 0.0;
-        m_slope = slope > 0.0 ? static_cast<float>(std::clamp(slope, 0.75, 3.0)) : 1.65f;
+        m_slope = slope > 0.0 ? static_cast<float>(std::clamp(slope, 0.75, 3.0))
+                              : std::clamp(initialSlope, 0.0f, 3.0f);
         // Several wheel events can arrive before the next refresh. Repeatedly
         // resetting the clock to the newest event would stall the animation.
         m_start = m_active ? (std::max)(m_sample, now - 0.025) : now;
