@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "UiFont.h"
 #include "PrintPreviewUI.h"
 #include "PaneContext.h"
 #include "EditState.h"
@@ -245,7 +246,7 @@ void PrintPreviewUI::DrawButton(ID2D1DeviceContext* ctx, const D2D1_RECT_F& rect
     static ComPtr<IDWriteTextFormat> fmt;
     if (!pDW) DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(pDW.GetAddressOf()));
     if (pDW && !fmt) {
-        pDW->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0f, AppStrings::g.CurrentLocale, &fmt);
+        pDW->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0f, AppStrings::g.CurrentLocale, &fmt);
     }
 
     GeekWidgets::DrawPillButton(ctx, rect, text, style, state, fmt.Get(), 1.0f, pal);
@@ -610,7 +611,7 @@ void PrintPreviewUI::Render(ID2D1DeviceContext* ctx, float winW, float winH) {
         ComPtr<IDWriteFactory> pDW;
         DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(pDW.GetAddressOf()));
         ComPtr<IDWriteTextFormat> fmtPage;
-        pDW->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 36.0f, AppStrings::g.CurrentLocale, &fmtPage);
+        pDW->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 36.0f, AppStrings::g.CurrentLocale, &fmtPage);
         fmtPage->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         fmtPage->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         
@@ -699,10 +700,10 @@ void PrintPreviewUI::Render(ID2D1DeviceContext* ctx, float winW, float winH) {
     ComPtr<IDWriteFactory> pDW;
     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(pDW.GetAddressOf()));
     ComPtr<IDWriteTextFormat> fmtHeader;
-    pDW->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 14.0f, AppStrings::g.CurrentLocale, &fmtHeader);
+    pDW->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 14.0f, AppStrings::g.CurrentLocale, &fmtHeader);
 
     ComPtr<IDWriteTextFormat> fmtCapsule;
-    pDW->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.0f, AppStrings::g.CurrentLocale, &fmtCapsule);
+    pDW->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.0f, AppStrings::g.CurrentLocale, &fmtCapsule);
 
     auto strs = GetPrintStrings();
 
@@ -734,7 +735,7 @@ void PrintPreviewUI::Render(ID2D1DeviceContext* ctx, float winW, float winH) {
     pal.white = D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f);
 
     ComPtr<IDWriteTextFormat> fmtBtn;
-    pDW->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0f, AppStrings::g.CurrentLocale, &fmtBtn);
+    pDW->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0f, AppStrings::g.CurrentLocale, &fmtBtn);
 
     // 3. Orientation Row (Portrait / Landscape) as Pill Segment Group
     D2D1_RECT_F orientRect = D2D1::RectF(cx, cy, cx + panelWidth, cy + 28);
@@ -806,7 +807,7 @@ void PrintPreviewUI::Render(ID2D1DeviceContext* ctx, float winW, float winH) {
         ctx->DrawRectangle(dropRect, borderBrush.Get(), 1.0f);
         
         ComPtr<IDWriteTextFormat> fmtList;
-        pDW->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0f, AppStrings::g.CurrentLocale, &fmtList);
+        pDW->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0f, AppStrings::g.CurrentLocale, &fmtList);
 
         for (size_t i = 0; i < m_printers.size(); ++i) {
             D2D1_RECT_F itemRect = D2D1::RectF(dropRect.left, dropRect.top + i * 26.0f, dropRect.right, dropRect.top + (i + 1) * 26.0f);

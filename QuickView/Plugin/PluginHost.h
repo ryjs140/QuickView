@@ -109,6 +109,7 @@ public:
     void SaveConfig(const wchar_t* iniPath) const;
 
     // --- Plugin Lifecycle & Version State ---
+    bool HasSrPluginFile() const;
     PluginInstallState GetSrPluginInstallState() const;
     std::string GetInstalledPluginVersion() const;
     std::string GetTargetPluginVersion() const { return QVX_OFFICIAL_SR_PLUGIN_VERSION; }

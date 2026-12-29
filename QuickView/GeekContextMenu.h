@@ -22,6 +22,7 @@
 #include <string>
 #include <memory>
 #include <chrono>
+#include <functional>
 
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "dcomp.lib")
@@ -108,6 +109,7 @@ struct GeekMenuItem {
     bool isChecked = false;
     bool isDanger = false;       // Red hover (Delete button)
     std::vector<GeekMenuItem> submenu;
+    std::function<void(std::vector<GeekMenuItem>&, LinearWideStringPool&)> populateSubmenu;
 
     // Runtime layout (set by CalculateLayout)
     D2D1_RECT_F hitRect = {};
@@ -189,7 +191,6 @@ private:
 
     // Rendering
     void Paint();
-    void RenderCapsule();
     void RenderActionRow();
     void RenderItems();
     void RenderItem(const GeekMenuItem& item, int index);
@@ -221,6 +222,7 @@ private:
     // Animation
     void StartAnimation();
     void TickAnimation();
+    void ApplyAnimation();
 
     // --- Data ---
     std::vector<ActionButton> m_actions;
@@ -239,7 +241,7 @@ private:
     ComPtr<IDWriteFactory> m_dwFactory;
     ComPtr<IDWriteTextFormat> m_itemFont;
     ComPtr<IDWriteTextFormat> m_shortcutFont;
-    ComPtr<IDWriteTextFormat> m_actionFont;
+
 
     // Brushes
     ComPtr<ID2D1SolidColorBrush> m_textBrush;
@@ -252,11 +254,12 @@ private:
     ComPtr<ID2D1SolidColorBrush> m_bevelLightBrush;
     ComPtr<ID2D1SolidColorBrush> m_bevelDarkBrush;
     ComPtr<ID2D1LinearGradientBrush> m_diagBrush;
-    ComPtr<ID2D1SolidColorBrush> m_capsuleBrush;
-    ComPtr<ID2D1SolidColorBrush> m_capsuleBorderBrush;
     ComPtr<ID2D1SolidColorBrush> m_dangerTextBrush;
 
     // State
+    HWND m_actionTip = nullptr;
+    void HideActionTip();
+    void ShowActionTip();
     int m_hoverAction = -1;
     int m_hoverItem = -1;
     int m_submenuIdx = -1;
@@ -265,7 +268,7 @@ private:
     bool m_isTouch = false;
     float m_scale = 1.0f;
     float m_monitorDpiScale = 1.0f;
-    float GetDwmCornerRadiusDIP() const;
+    float PanelRadiusDIP() const;
 
     // Animation
     float m_animT = 0.0f;
@@ -285,7 +288,6 @@ private:
 
     // Layout metrics (in DIPs)
     float m_menuW = 0;
-    float m_actionRowH = 0;
     float m_bodyStartY = 0;
     float m_scrollOffset = 0.0f;
     float m_maxBodyH = 0.0f;
@@ -299,12 +301,12 @@ private:
 
     // Layout constants (logical px / DIPs, multiplied by m_scale at runtime for HWND size)
     static constexpr float MENU_WIDTH   = 280.0f;
-    static constexpr float ACTION_H     = 72.0f;
+    static constexpr float ACTION_INSET = 20.0f;
+    static constexpr float ACTION_BUTTON_H = 36.0f;
     static constexpr float ITEM_H       = 36.0f;
     static constexpr float SEP_H        = 9.0f;
     static constexpr float ICON_SIZE    = 16.0f;
-    static constexpr float ACTION_ICON  = 22.0f;
-    static constexpr float CORNER_R     = 8.0f;
+    static constexpr float CORNER_R     = 10.0f;
     static constexpr float MENU_PAD     = 6.0f;
     static constexpr float ICON_LEFT    = 14.0f;
     static constexpr float TEXT_LEFT    = 44.0f;

@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "UiFont.h"
 #include "HelpOverlay.h"
 #include "GalleryOverlay.h"
 #include "AppStrings.h"
@@ -75,8 +76,8 @@ void HelpOverlay::CreateResources(ID2D1RenderTarget* pRT) {
 
     if (!m_dwriteFactory) return;
     if (!m_fmtHeader || !m_fmtTip) {
-        m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 16.0f * m_uiScale, L"", &m_fmtHeader);
-        m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0f * m_uiScale, L"", &m_fmtTip);
+        m_dwriteFactory->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 16.0f * m_uiScale, L"", &m_fmtHeader);
+        m_dwriteFactory->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0f * m_uiScale, L"", &m_fmtTip);
     }
 }
 

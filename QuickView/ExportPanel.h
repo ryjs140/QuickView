@@ -29,6 +29,7 @@ enum class PendingAction {
     None,
     NavigateNext,
     NavigatePrev,
+    SeekPhoto,
     ExitCropMode,
     CloseApp
 };

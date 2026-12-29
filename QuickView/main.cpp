@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "UiFont.h"
 #include "QuickViewETW.h"
 #include "AsyncJob.h"
 static constexpr const char* CURRENT_MODULE = "Main";
@@ -374,7 +375,7 @@ bool g_animPlaying = true;
 static bool g_showAnimDirtyRect = false; // [v10.5] Dirty rect debug overlay
 OSDState g_osd; // Removed static, explicitly Global
 QuickView::PendingClipboardSnapshot g_pendingClipboard;
-bool g_pendingRegistryCheck = false;
+
 static const UINT_PTR TIMER_ID_SETTINGS_CARET = 991;
 static const UINT_PTR TIMER_ID_REGISTRY_CHECK = 993;
 
@@ -1491,6 +1492,7 @@ static void EnsureUpdateInitialized(HWND hwnd);
 static void EnsureInfoPanelDataLoaded(HWND hwnd);
 static void RefreshToolbarSafeLayout(HWND hwnd);
 static void SyncToolbarHoverFromCursor(HWND hwnd);
+static void SchedulePhotoPreview(HWND hwnd);
 static void RequestCloseWindow(HWND hwnd);
 static void StopSlideshow(HWND hwnd);
 static bool IsAnyInlineInputFocused();
@@ -3234,7 +3236,7 @@ static float MeasureStringWidth(const wchar_t* text, float fontSize, DWRITE_FONT
     }
     if (!pDW) DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(pDW.GetAddressOf()));
     if (pDW && !pFmt) {
-        pDW->CreateTextFormat(L"Segoe UI", nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, fontSize, L"zh-CN", &pFmt);
+        pDW->CreateTextFormat(UiFont::Family(), nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, fontSize, L"zh-CN", &pFmt);
     }
     
     float width = (float)wcslen(text) * fontSize * 0.6f;
@@ -5521,6 +5523,7 @@ void FlushConfigSnapshotToDiskLocked(
 
     // [General]
     sec.AddInt(L"Language", cfg.Language);
+    sec.AddString(L"UiFontFamily", cfg.UiFontFamily);
     sec.AddBool(L"SingleInstance", cfg.SingleInstance);
     sec.AddBool(L"CheckUpdates", cfg.CheckUpdates);
     sec.AddInt(L"UpdateChannel", cfg.UpdateChannel);
@@ -6151,6 +6154,7 @@ void LoadConfig() {
     }
 
     static constexpr IniStrField kStrFields[] = {
+        { L"General",  L"UiFontFamily",               &AppConfig::UiFontFamily,               L"", LF_FACESIZE },
         { L"General",  L"LastUpdateChannelCheckVer",  &AppConfig::LastUpdateChannelCheckVer,  L"", 64 },
         { L"Controls", L"FixedZoomLevels",            &AppConfig::FixedZoomLevels,            L"0.05,0.1,0.125,0.166,0.25,0.333,0.5,0.66,1,1.5,2,3,4,5,6,7,8,12,16,32,64,128", 512 },
         { L"Controls", L"InfoPanelLiteItemsNormal",   &AppConfig::InfoPanelLiteItemsNormal,   L"Zoom,Progress,File,Size,Disk,Format", 256 },
@@ -6541,6 +6545,32 @@ bool CheckUnsavedChanges(HWND hwnd, QuickView::PendingAction pending = QuickView
     }
 
     return false;
+}
+
+// The export panel can defer a jump. Verify the file again before committing it.
+static int s_photoTarget = -1;
+static std::wstring s_photoPath;
+
+void CommitPhotoSeek(HWND hwnd) {
+    auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
+    const int target = s_photoTarget;
+    s_photoTarget = -1;
+    const std::wstring path = std::move(s_photoPath);
+    if (target < 0 || target == nav.Index() || path.empty() || g_cropState.IsActive ||
+        IsCompareModeActive() || nav.GetFile(target) != path) return;
+    const auto direction = target > nav.Index() ? QuickView::BrowseDirection::FORWARD
+                                                : QuickView::BrowseDirection::BACKWARD;
+    nav.SetIndex(target);
+    LoadImageAsync(hwnd, path, true, direction);
+}
+
+static void SeekPhoto(HWND hwnd, int target) {
+    auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
+    if (target < 0 || target == nav.Index() || target >= static_cast<int>(nav.Count())) return;
+    s_photoPath = nav.GetFile(target);
+    if (s_photoPath.empty()) return;
+    s_photoTarget = target;
+    if (CheckUnsavedChanges(hwnd, QuickView::PendingAction::SeekPhoto)) CommitPhotoSeek(hwnd);
 }
 
 // [Refactor] Single Truth for Visual State (Physical + Rotation)
@@ -8181,7 +8211,7 @@ static void UpdateToolbarInteractionAtClientPt(HWND hwnd, POINT pt, float winW, 
         g_toolbar.IsPointInTriggerZone(static_cast<float>(pt.x), static_cast<float>(pt.y), winW, winH, currentlyExpanded) ||
         g_toolbar.HitTest(static_cast<float>(pt.x), static_cast<float>(pt.y));
 
-    if (inZone || g_toolbar.IsPinned() || g_isDraggingAnimSeek || g_cropState.IsActive) {
+    if (inZone || g_toolbar.IsPinned() || g_toolbar.IsSeekingPhoto() || g_isDraggingAnimSeek || g_cropState.IsActive) {
         RequestToolbarShow(hwnd);
     } else {
         RequestToolbarHide(hwnd, false, 150);
@@ -8204,6 +8234,7 @@ static void SyncToolbarHoverFromCursor(HWND hwnd) {
     if (insideClient) {
         UpdateToolbarInteractionAtClientPt(hwnd, pt, winW, winH);
         if (g_toolbar.OnMouseMove(static_cast<float>(pt.x), static_cast<float>(pt.y))) {
+            SchedulePhotoPreview(hwnd);
             RequestRepaint(PaintLayer::Static);
         }
     } else {
@@ -9663,6 +9694,23 @@ static void EnsureThumbMgrInitialized(HWND hwnd) {
     g_gallery.Initialize(&g_thumbMgr, &GetPaneContext(PaneSlot::Primary).navigator);
 }
 
+// Resolve Explorer paths only after the pointer settles. The render path is cache-only.
+static constexpr UINT_PTR TIMER_PHOTO_PREVIEW = 3017;
+
+ComPtr<ID2D1Bitmap> LookupPhotoPreview(int index, ID2D1RenderTarget* rt) {
+    if (!g_thumbMgrInitialized || index < 0) return nullptr;
+    const auto id = g_navigator.GetImageID(index);
+    bool needed = false;
+    return id ? g_thumbMgr.GetThumbnail(id, rt, ThumbnailManager::PreviewPixels, needed) : nullptr;
+}
+
+static void SchedulePhotoPreview(HWND hwnd) {
+    if (g_toolbar.PhotoPreviewIndex() >= 0)
+        SetTimer(hwnd, TIMER_PHOTO_PREVIEW, 90, nullptr);
+    else
+        KillTimer(hwnd, TIMER_PHOTO_PREVIEW);
+}
+
 static void EnsureInfoPanelDataLoaded(HWND hwnd) {
     auto& pane = GetPaneContext(PaneSlot::Primary);
     if (pane.path.empty()) return;
@@ -9743,6 +9791,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
 
     // Load config before BootPreloader::Start and ETW so both inspect settled g_config.
     LoadConfig();
+    UiFont::Initialize(g_config.UiFontFamily);
+    g_config.UiFontFamily = UiFont::activeFamily;
 
     std::wstring initialImagePath = QuickView::ProcessRouter::ParseImagePath();
     bool hasInitialImage = false;
@@ -9756,7 +9806,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
     }
     g_isBootingWithImage = hasInitialImage;
 
-    AppStrings::Init();
     AppStrings::SetLanguage((AppStrings::Language)g_config.Language);
 
     // [RAW+JPEG Pairing] Capture-time fallback reader (LibRaw for RAW, WIC
@@ -9768,26 +9817,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
     // Now safe to start ETW
     EtwScope etwScope;
 
-    // [The Golden Path] Smart Lazy Registration: Check and self-repair user-selected associations.
-    // Bypass logic: Skip if MSIX/Store packaged, Portable Mode, AutoRepair disabled, or already synced.
-    if (!SystemInfo::IsPackagedApp() && !g_config.PortableMode && g_config.FileAssocAutoRepair) {
-        std::wstring currentVer = SettingsOverlay::GetAppVersion();
-        std::wstring currentPath = QuickView::GetCurrentExecutablePath();
-
-        const QuickView::FileAssocOptions assocOpts = SettingsOverlay::BuildCurrentAssocOptions();
-        std::wstring currentHash = QuickView::FormatAssocOptionsHash(QuickView::ComputeAssocOptionsHash(assocOpts));
-
-        const bool versionMatch = (currentVer == g_config.LastRegisteredVersion);
-        const bool pathMatch = (_wcsicmp(currentPath.c_str(), g_config.LastRegisteredPath.c_str()) == 0);
-        const bool hashMatch = (currentHash == g_config.LastRegisteredAssocHash);
-        const bool needsCheck = !versionMatch || !pathMatch || !hashMatch;
-
-        // Defer registry check/repair until the window is idle (1000ms timer).
-        if (needsCheck) {
-            g_pendingRegistryCheck = true;
-        }
-    }
-    
     [[maybe_unused]] HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     UINT primaryDpi = GetDpiForSystem();
     if (primaryDpi == 0) primaryDpi = USER_DEFAULT_SCREEN_DPI;
@@ -9821,6 +9850,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
     RECT workArea = { 0, 0, screenW, screenH };
     if (GetMonitorInfoW(hMonCursor, &miWork)) {
         workArea = miWork.rcWork;
+    }
+
+    // Overlap device creation with header I/O. Keep globals unpublished during WM_CREATE.
+    auto bootRenderer = std::make_unique<CRenderEngine>();
+    if (FAILED(bootRenderer->Initialize())) {
+        QV_LOG("Init_Error", TraceLoggingString("RenderEngine initialization failed. Exiting gracefully.", "Action"));
+        bootRenderer.reset();
+        UnregisterClassW(g_szClassName, hInstance);
+        CoUninitialize();
+        if (argv) LocalFree(argv);
+        return 0;
     }
 
     int peekW = 0, peekH = 0;
@@ -9972,17 +10012,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
     // Just sync runtime state
     g_runtime.SyncFrom(g_config);
 
-    g_renderEngine = std::make_unique<CRenderEngine>();
+    g_renderEngine = std::move(bootRenderer);
     g_pRenderEngine = g_renderEngine.get();
-    if (FAILED(g_renderEngine->Initialize(hwnd))) {
-        QV_LOG("Init_Error", TraceLoggingString("RenderEngine initialization failed. Exiting gracefully.", "Action"));
-        g_renderEngine.reset();
-        DestroyWindow(hwnd);
-        UnregisterClassW(g_szClassName, hInstance);
-        CoUninitialize();
-        if (argv) LocalFree(argv);
-        return 0;
-    }
     g_imageLoader = std::make_unique<CImageLoader>(); g_imageLoader->Initialize(g_renderEngine->GetWICFactory());
     g_pImageLoader = g_imageLoader.get();
     g_imageEngine = std::make_unique<ImageEngine>(g_imageLoader.get());
@@ -13129,7 +13160,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
     }
     case WM_CREATE: {
         // [Startup Optimization] Defer heavy registry maintenance to idle time (1000ms)
-        if (g_pendingRegistryCheck) {
+        if (!g_config.PortableMode && g_config.FileAssocAutoRepair) {
             SetTimer(hwnd, TIMER_ID_REGISTRY_CHECK, 1000, nullptr);
         }
 
@@ -13307,7 +13338,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 RequestRepaint(PaintLayer::Image | PaintLayer::Dynamic | PaintLayer::Static);
                 
                 // Only overwrite progress if user isn't currently dragging
-                if (!g_isDraggingAnimSeek) {
+                if (!g_toolbar.IsSeekingPhoto() && !g_isDraggingAnimSeek) {
                     g_toolbar.SetAnimProgress(prog);
                 }
             }
@@ -14023,6 +14054,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
     }
 
     case WM_TIMER: {
+        if (wParam == TIMER_PHOTO_PREVIEW) {
+            KillTimer(hwnd, TIMER_PHOTO_PREVIEW);
+            const int index = g_toolbar.PhotoPreviewIndex();
+            if (index < 0 || !g_toolbar.IsVisible() || index >= static_cast<int>(g_navigator.Count())) return 0;
+            EnsureThumbMgrInitialized(hwnd);
+            if (!g_thumbMgrInitialized) return 0;
+            const std::wstring path = g_navigator.GetFile(index);
+            const auto id = g_navigator.GetImageID(index);
+            if (id && !path.empty() && index == g_toolbar.PhotoPreviewIndex()) {
+                g_thumbMgr.SubmitPreview(id, path);
+                RequestRepaint(PaintLayer::Static);
+            }
+            return 0;
+        }
         if (wParam == IDT_SLIDESHOW) {
             if (g_slideshowState.IsActive && g_slideshowState.IsPlaying) {
                 if (CheckUnsavedChanges(hwnd, QuickView::PendingAction::NavigateNext)) {
@@ -14093,17 +14138,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         // [Startup Optimization] Handle deferred registry check
         if (wParam == TIMER_ID_REGISTRY_CHECK) {
             KillTimer(hwnd, TIMER_ID_REGISTRY_CHECK);
-            g_pendingRegistryCheck = false;
             
             if (!SystemInfo::IsPackagedApp() && !g_config.PortableMode && g_config.FileAssocAutoRepair) {
-                if (SettingsOverlay::IsRegistrationNeeded()) {
-                    SettingsOverlay::RegisterAssociations(); // Syncs delta changes and updates INI hash
-                } else {
-                    const QuickView::FileAssocOptions assocOpts = SettingsOverlay::BuildCurrentAssocOptions();
+                const auto version = SettingsOverlay::GetAppVersion();
+                const auto path = QuickView::GetCurrentExecutablePath();
+                const auto hash = QuickView::FormatAssocOptionsHash(
+                    QuickView::ComputeAssocOptionsHash(SettingsOverlay::BuildCurrentAssocOptions()));
+                if (version == g_config.LastRegisteredVersion &&
+                    _wcsicmp(path.c_str(), g_config.LastRegisteredPath.c_str()) == 0 &&
+                    hash == g_config.LastRegisteredAssocHash) return 0;
 
-                    g_config.LastRegisteredVersion = SettingsOverlay::GetAppVersion();
-                    g_config.LastRegisteredPath = QuickView::GetCurrentExecutablePath();
-                    g_config.LastRegisteredAssocHash = QuickView::FormatAssocOptionsHash(QuickView::ComputeAssocOptionsHash(assocOpts));
+                if (SettingsOverlay::IsRegistrationNeeded()) {
+                    SettingsOverlay::RegisterAssociations();
+                } else {
+                    g_config.LastRegisteredVersion = version;
+                    g_config.LastRegisteredPath = path;
+                    g_config.LastRegisteredAssocHash = hash;
                     SaveConfig();
                 }
             }
@@ -14365,7 +14415,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         if (wParam == 997) {
             if (g_toolbarHideDeadlineMs > 0 && GetTickCount64() >= g_toolbarHideDeadlineMs) {
                 g_toolbarHideDeadlineMs = 0;
-                if (!g_toolbar.IsPinned() && !g_cropState.IsActive && !g_isDraggingAnimSeek) {
+                if (!g_toolbar.IsPinned() && !g_cropState.IsActive && !g_toolbar.IsSeekingPhoto() && !g_isDraggingAnimSeek) {
                     g_toolbar.SetVisible(false);
                     MarkStaticLayerDirty();
                 }
@@ -14791,6 +14841,14 @@ case WM_DESTROY: {
     
      // Mouse Interaction
      case WM_MOUSEMOVE: {
+          if (g_toolbar.IsSeekingPhoto()) {
+              if (g_toolbar.UpdatePhotoSeek((short)LOWORD(lParam))) {
+                  SchedulePhotoPreview(hwnd);
+                  RequestRepaint(PaintLayer::Static);
+              }
+              SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
+              return 0;
+          }
           POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
           if (g_viewPan.IsActive()) {
               g_currentCursor = LoadCursor(nullptr, IDC_SIZEALL);
@@ -15338,6 +15396,7 @@ SKIP_EDGE_NAV:;
 
           // Toolbar Mouse Move
           if (g_toolbar.OnMouseMove((float)pt.x, (float)pt.y)) {
+              SchedulePhotoPreview(hwnd);
               RequestRepaint(PaintLayer::Static); // Toolbar is on Static layer
           }
 
@@ -15777,7 +15836,7 @@ SKIP_EDGE_NAV:;
         if (g_toolbar.OnMouseMove(-9999.0f, -9999.0f)) {
             MarkStaticLayerDirty();
         }
-        if (!g_isDraggingAnimSeek) {
+        if (!g_toolbar.IsSeekingPhoto() && !g_isDraggingAnimSeek) {
             RequestToolbarHide(hwnd, true);
         }
         if (GetPaneContext(PaneSlot::Primary).view.EdgeHoverState != 0) {
@@ -16212,7 +16271,9 @@ SKIP_EDGE_NAV:;
         return 0;
         
     case WM_THUMB_KEY_READY:
-        // Redraw only Gallery layer when thumbnail is ready
+        if (g_toolbar.PhotoPreviewIndex() >= 0 &&
+            g_navigator.GetImageID(g_toolbar.PhotoPreviewIndex()) == static_cast<size_t>(wParam))
+            RequestRepaint(PaintLayer::Static);
         if (g_gallery.IsVisible()) {
             RequestRepaint(PaintLayer::Gallery);
         }
@@ -16538,6 +16599,12 @@ SKIP_EDGE_NAV:;
 
         // Toolbar Interaction - Prevent Window Drag if clicking toolbar
         if (g_toolbar.IsVisible() && g_toolbar.HitTest((float)pt.x, (float)pt.y)) {
+            if (g_toolbar.BeginPhotoSeek((float)pt.x, (float)pt.y)) {
+                SchedulePhotoPreview(hwnd);
+                SetCapture(hwnd);
+                RequestRepaint(PaintLayer::Static);
+                return 0;
+            }
             ToolbarButtonID tbId = ToolbarButtonID::None;
             if (g_toolbar.OnClick((float)pt.x, (float)pt.y, tbId)) {
                 if (tbId == ToolbarButtonID::AnimSeek) {
@@ -16818,6 +16885,15 @@ SKIP_EDGE_NAV:;
         return 0;
     }
     case WM_LBUTTONUP: {
+        if (g_toolbar.IsSeekingPhoto()) {
+            g_toolbar.UpdatePhotoSeek((short)LOWORD(lParam));
+            const int target = g_toolbar.EndPhotoSeek();
+            KillTimer(hwnd, TIMER_PHOTO_PREVIEW);
+            ReleaseCapture();
+            SeekPhoto(hwnd, target);
+            RequestRepaint(PaintLayer::Static);
+            return 0;
+        }
         POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
 
         if (g_customMouseDrag.triggerBtn == VK_LBUTTON) {
@@ -17664,6 +17740,11 @@ SKIP_EDGE_NAV:;
         return 0;
     }
     case WM_CAPTURECHANGED:
+        if (g_toolbar.IsSeekingPhoto()) {
+            g_toolbar.EndPhotoSeek();
+            KillTimer(hwnd, TIMER_PHOTO_PREVIEW);
+            RequestRepaint(PaintLayer::Static);
+        }
         extern bool g_isDraggingFilmstrip;
         g_isDraggingFilmstrip = false;
         g_customMouseDrag = {};
@@ -22202,10 +22283,10 @@ bool HandleHotkeyAction(HWND hwnd, HotkeyAction action) {
         return true;
 
     case HotkeyAction::SuperResolution: {
+        if (!QuickView::PluginHost::Instance().IsSrPluginEnabled()) return true;
         if (QuickView::PluginHost::Instance().GetSrPluginInstallState() == QuickView::PluginInstallState::NotInstalled) {
-            return true;
-        }
-        if (!QuickView::PluginHost::Instance().IsSrPluginEnabled()) {
+            g_osd.Show(hwnd, AppStrings::g.OSD_SrPluginDisabledOrMissing, true, false,
+                       D2D1::ColorF(1.0f, 0.4f, 0.4f), OSDPosition::Bottom, 3000);
             return true;
         }
         auto models = QuickView::PluginHost::Instance().GetCurrentSrModels();

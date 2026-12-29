@@ -166,6 +166,7 @@ public:
 
   // --- NEW: Raw Thumbnail Data (Zero-Copy flow) ---
   struct ThumbData {
+    int requestedPixels = 0; // Zero denotes externally supplied previews.
     std::vector<uint8_t> pixels; // Raw BGRA (Compatible with PBGRA/BGRX)
     int width;
     int height;

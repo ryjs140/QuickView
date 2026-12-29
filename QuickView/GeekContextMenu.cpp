@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "UiFont.h"
 #include "GeekContextMenu.h"
 #include "RenderEngine.h"
 #include "EditState.h"
@@ -9,6 +10,7 @@
 #include "ThemePalette.h"
 #include <d2d1_1.h>
 #include <cmath>
+#include <commctrl.h>
 
 extern class CRenderEngine* g_pRenderEngine;
 
@@ -87,6 +89,7 @@ GeekContextMenu::~GeekContextMenu() {
     if (m_hwnd) {
         KillTimer(m_hwnd, TIMER_ANIM);
         KillTimer(m_hwnd, TIMER_FOCUS);
+        HideActionTip();
         DestroyWindow(m_hwnd);
         m_hwnd = nullptr;
     }
@@ -338,11 +341,7 @@ LRESULT GeekContextMenu::HandleMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_PAINT: {
         ValidateRect(hwnd, nullptr);
-        if (m_animating) {
-            TickAnimation();
-        } else {
-            RenderAndUI();
-        }
+        RenderAndUI();
         return 0;
     }
     case WM_ERASEBKGND:
@@ -354,7 +353,6 @@ LRESULT GeekContextMenu::HandleMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return DefWindowProcW(hwnd, msg, TRUE, lp);
 
     case WM_MOUSEMOVE: {
-        if (m_animating) TickAnimation();
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         ClientToScreen(hwnd, &pt);
         GetRoot()->OnMouseMove(pt);
@@ -396,6 +394,11 @@ LRESULT GeekContextMenu::HandleMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!ShouldSuppressDismiss()) DismissAll(0);
         return 0;
     case WM_TIMER:
+        if (wp == TIMER_HOVER) {
+            KillTimer(hwnd, TIMER_HOVER);
+            ShowActionTip();
+            return 0;
+        }
         if (wp == TIMER_ANIM) { TickAnimation(); return 0; }
         if (wp == TIMER_FOCUS) {
             if (ShouldSuppressDismiss()) return 0;
@@ -511,8 +514,7 @@ void GeekContextMenu::CreateResources() {
     HRESULT hr = DCompositionCreateDevice2(dxgiDevice.Get(), IID_PPV_ARGS(&m_dcompDevice));
     if (FAILED(hr) || !m_dcompDevice) return;
 
-    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                        reinterpret_cast<IUnknown**>(m_dwFactory.GetAddressOf()));
+    m_dwFactory = g_pRenderEngine->GetDWriteFactory();
     if (!m_dwFactory) return;
 
     hr = d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &m_d2dContext);
@@ -539,10 +541,9 @@ void GeekContextMenu::CreateResources() {
     if (FAILED(hr)) return;
 
     m_dcompVisual->SetContent(m_dcompSurface.Get());
-    m_dcompDevice->Commit();
 
     const bool isWin11 = SystemInfo::IsWindows11OrGreater();
-    const wchar_t* mainFontFamily = isWin11 ? L"Segoe UI Variable Small" : L"Segoe UI";
+    const wchar_t* mainFontFamily = UiFont::Family(isWin11 ? L"Segoe UI Variable Small" : L"Segoe UI");
 
     m_dwFactory->CreateTextFormat(mainFontFamily, nullptr,
         DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -550,19 +551,12 @@ void GeekContextMenu::CreateResources() {
     m_dwFactory->CreateTextFormat(mainFontFamily, nullptr,
         DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL, 11.5f, L"", &m_shortcutFont);
-    m_dwFactory->CreateTextFormat(mainFontFamily, nullptr,
-        DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL, 10.5f, L"", &m_actionFont);
 
     if (m_itemFont) {
         m_itemFont->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         m_itemFont->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
     if (m_shortcutFont) m_shortcutFont->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    if (m_actionFont) {
-        m_actionFont->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        m_actionFont->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-    }
 
     const bool L = m_isLight;
     m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.92f, 0.22f, 0.20f), &m_dangerTextBrush);
@@ -587,11 +581,6 @@ void GeekContextMenu::CreateResources() {
 
     m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, L ? 0.55f : 0.14f), &m_bevelLightBrush);
     m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, L ? 0.22f : 0.40f), &m_bevelDarkBrush);
-    m_d2dContext->CreateSolidColorBrush(
-        L ? D2D1::ColorF(0, 0, 0, 0.045f) : D2D1::ColorF(0, 0, 0, 0.20f), &m_capsuleBrush);
-    m_d2dContext->CreateSolidColorBrush(
-        L ? D2D1::ColorF(0, 0, 0, 0.10f) : D2D1::ColorF(0, 0, 0, 0.30f), &m_capsuleBorderBrush);
-
     auto sz = m_d2dContext->GetSize();
     D2D1_GRADIENT_STOP stops[2];
     if (L) {
@@ -617,13 +606,12 @@ void GeekContextMenu::DiscardResources() {
     m_dcompDevice.Reset();
     m_d2dContext.Reset();
     m_dwFactory.Reset();
-    m_itemFont.Reset(); m_shortcutFont.Reset(); m_actionFont.Reset();
+    m_itemFont.Reset(); m_shortcutFont.Reset();
     m_diagBrush.Reset();
     m_textBrush.Reset(); m_dimBrush.Reset(); m_disabledBrush.Reset();
     m_hoverBrush.Reset(); m_dangerBrush.Reset(); m_dangerTextBrush.Reset();
     m_accentBrush.Reset(); m_sepBrush.Reset();
     m_bevelLightBrush.Reset(); m_bevelDarkBrush.Reset();
-    m_capsuleBrush.Reset(); m_capsuleBorderBrush.Reset();
     m_glassEngine.ReleaseResources();
 }
 
@@ -634,16 +622,14 @@ void GeekContextMenu::CalculateLayout() {
     float touchFactor = m_isTouch ? 1.2f : 1.0f;
     float itemH = ITEM_H * touchFactor;
     m_menuW = MENU_WIDTH;
-    m_actionRowH = m_actions.empty() ? 0.0f : ACTION_H;
-    m_bodyStartY = m_actionRowH + (m_actions.empty() ? 16.0f : 0.0f);
-
+    m_bodyStartY = 16.0f;
     if (!m_actions.empty()) {
-        float pad = MENU_PAD;
-        float bw = (m_menuW - pad * 2) / static_cast<float>(m_actions.size());
-        for (int i = 0; i < static_cast<int>(m_actions.size()); i++) {
-            m_actions[i].hitRect = D2D1::RectF(
-                pad + i * bw, pad,
-                pad + (i + 1) * bw, m_actionRowH - 2);
+        const float bottom = MENU_PAD + ACTION_BUTTON_H * touchFactor;
+        m_bodyStartY = bottom + SEP_H;
+        const float bw = (m_menuW - 2 * ACTION_INSET) / static_cast<float>(m_actions.size());
+        for (int i = 0; i < static_cast<int>(m_actions.size()); ++i) {
+            m_actions[i].hitRect = D2D1::RectF(ACTION_INSET + i * bw, MENU_PAD,
+                                               ACTION_INSET + (i + 1) * bw, bottom);
         }
     }
 
@@ -702,63 +688,38 @@ SIZE GeekContextMenu::GetWindowSize() const {
 // ============================================================
 void GeekContextMenu::Paint() { RenderAndUI(); }
 
-void GeekContextMenu::RenderCapsule() {
-    if (m_actions.empty() || !m_capsuleBrush) return;
-    float pad = MENU_PAD;
-    D2D1_RECT_F capsR = D2D1::RectF(pad, pad, m_menuW - pad, m_actionRowH - 2);
-    float cr = 8.0f;
-    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(capsR, cr, cr);
-    m_d2dContext->FillRoundedRectangle(rr, m_capsuleBrush.Get());
-    if (m_capsuleBorderBrush)
-        m_d2dContext->DrawRoundedRectangle(rr, m_capsuleBorderBrush.Get(), 0.8f);
-
-    if (m_capsuleBorderBrush) {
-        for (int i = 1; i < static_cast<int>(m_actions.size()); i++) {
-            float x = m_actions[i].hitRect.left;
-            m_d2dContext->DrawLine(
-                D2D1::Point2F(x, capsR.top + 10),
-                D2D1::Point2F(x, capsR.bottom - 10),
-                m_capsuleBorderBrush.Get(), 0.8f);
-        }
-    }
-}
-
 void GeekContextMenu::RenderActionRow() {
     if (m_actions.empty()) return;
-    float icoSz = ACTION_ICON;
+    constexpr float icoSz = ICON_SIZE;
+    if (m_sepBrush) {
+        // Align the hairline to a single physical pixel at fractional UI scales.
+        const float y = (std::floor((m_bodyStartY - SEP_H * 0.5f) * m_scale) + 0.5f) / m_scale;
+        m_d2dContext->DrawLine(D2D1::Point2F(ICON_LEFT, y),
+            D2D1::Point2F(m_menuW - ICON_LEFT, y), m_sepBrush.Get(), 1.0f / m_scale);
+    }
 
-    for (int i = 0; i < static_cast<int>(m_actions.size()); i++) {
+    for (int i = 0; i < static_cast<int>(m_actions.size()); ++i) {
         const auto& btn = m_actions[i];
-        D2D1_RECT_F r = btn.hitRect;
-
-        if (i == m_hoverAction && btn.isEnabled) {
-            D2D1_ROUNDED_RECT hr = D2D1::RoundedRect(r, 6, 6);
-            if (btn.isDanger)
-                m_d2dContext->FillRoundedRectangle(hr, m_dangerBrush.Get());
-            else
-                m_d2dContext->FillRoundedRectangle(hr, m_hoverBrush.Get());
+        const auto& r = btn.hitRect;
+        const float cx = (r.left + r.right) * 0.5f;
+        const bool hovered = i == m_hoverAction && btn.isEnabled;
+        if (hovered) {
+            // Keep the full cell clickable while highlighting only the icon.
+            const float half = std::min(r.right - r.left, r.bottom - r.top) * 0.5f;
+            const auto bounds = D2D1::RectF(cx - half, r.top, cx + half, r.bottom);
+            const float radius = g_config.RoundedCorners ? 6.0f : 0.0f;
+            m_d2dContext->FillRoundedRectangle(D2D1::RoundedRect(bounds, radius, radius),
+                                                m_hoverBrush.Get());
         }
 
-        float cx = (r.left + r.right) / 2;
-        float iconY = r.top + 10;
+        float iconY = (r.top + r.bottom - icoSz) / 2;
         D2D1_RECT_F iconR = D2D1::RectF(cx - icoSz / 2, iconY, cx + icoSz / 2, iconY + icoSz);
 
-        ID2D1Brush* iconBrush = btn.isEnabled ? m_accentBrush.Get() : m_disabledBrush.Get();
-        if (btn.isDanger && btn.isEnabled) iconBrush = m_dangerTextBrush.Get();
+        ID2D1Brush* iconBrush = btn.isEnabled ? m_textBrush.Get() : m_disabledBrush.Get();
+        if (btn.isDanger && hovered) iconBrush = m_dangerTextBrush.Get();
 
         if (btn.iconGlyph) {
             GeekIconRenderer::DrawVectorIcon(m_d2dContext.Get(), *btn.iconGlyph, iconR, iconBrush);
-        }
-
-        if (m_actionFont && btn.label) {
-            D2D1_RECT_F labR = D2D1::RectF(r.left, iconY + icoSz + 3, r.right, r.bottom);
-            ID2D1Brush* tb = btn.isEnabled ? m_textBrush.Get() : m_disabledBrush.Get();
-            const wchar_t* tab = wcschr(btn.label, L'\t');
-            if (tab) {
-                m_d2dContext->DrawText(btn.label, static_cast<UINT32>(tab - btn.label), m_actionFont.Get(), labR, tb);
-            } else {
-                m_d2dContext->DrawText(btn.label, static_cast<UINT32>(wcslen(btn.label)), m_actionFont.Get(), labR, tb);
-            }
         }
     }
 }
@@ -889,15 +850,16 @@ void GeekContextMenu::RenderSeparator(float y) {
     }
 }
 
-float GeekContextMenu::GetDwmCornerRadiusDIP() const {
+float GeekContextMenu::PanelRadiusDIP() const {
     if (!SystemInfo::IsWindows11OrGreater() || !g_config.RoundedCorners) return 0.0f;
-    float physicalRadius = CORNER_R * m_monitorDpiScale;
+    // Round the painted panel and border while retaining native DWM shadow and backdrop.
+    const float physicalRadius = CORNER_R * m_monitorDpiScale;
     return (m_scale > 0.0f) ? (physicalRadius / m_scale) : CORNER_R;
 }
 
 void GeekContextMenu::RenderBevel() {
     auto sz = m_d2dContext->GetSize();
-    const float cr = GetDwmCornerRadiusDIP();
+    const float cr = PanelRadiusDIP();
     // Outer contrast border stays visible on bright/white images and Mica backdrops
     if (m_bevelDarkBrush) {
         D2D1_ROUNDED_RECT outerRR = D2D1::RoundedRect(
@@ -937,6 +899,47 @@ int GeekContextMenu::HitTestItem(float lx, float ly) const {
 // ============================================================
 // Mouse Handling
 // ============================================================
+void GeekContextMenu::HideActionTip() {
+    KillTimer(m_hwnd, TIMER_HOVER);
+    if (m_actionTip) {
+        DestroyWindow(m_actionTip);
+        m_actionTip = nullptr;
+    }
+}
+
+void GeekContextMenu::ShowActionTip() {
+    if (m_hoverAction < 0 || m_actionTip) return;
+    const auto& button = m_actions[m_hoverAction];
+    if (!button.label || !*button.label) return;
+
+    // The menu captures the mouse, so a standard subclassed tooltip won't
+    // see normal mouse tracking. Create the tracking tip only on dwell.
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_WIN95_CLASSES};
+    if (!InitCommonControlsEx(&controls)) return;
+    m_actionTip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, TOOLTIPS_CLASSW,
+        nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+        0, 0, 0, 0, m_hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!m_actionTip) return;
+
+    TTTOOLINFOW tool{};
+    tool.cbSize = sizeof(tool);
+    tool.hwnd = m_hwnd;
+    tool.uFlags = TTF_TRACK | TTF_ABSOLUTE | TTF_CENTERTIP;
+    tool.uId = 1;
+    std::wstring label(button.label, wcscspn(button.label, L"\t"));
+    tool.lpszText = label.data();
+    if (!SendMessageW(m_actionTip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool))) {
+        HideActionTip();
+        return;
+    }
+    const auto& r = button.hitRect;
+    POINT pt{static_cast<LONG>((r.left + r.right) * m_scale / 2),
+             static_cast<LONG>((r.bottom + 3) * m_scale)};
+    ClientToScreen(m_hwnd, &pt);
+    SendMessageW(m_actionTip, TTM_TRACKPOSITION, 0, MAKELPARAM(pt.x, pt.y));
+    SendMessageW(m_actionTip, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&tool));
+}
+
 void GeekContextMenu::OnMouseMove(POINT screenPt) {
     if (m_childMenu && m_childMenu->m_hwnd) {
         RECT childRc;
@@ -960,6 +963,7 @@ void GeekContextMenu::OnMouseMove(POINT screenPt) {
     GetWindowRect(m_hwnd, &selfRc);
     if (!PtInRect(&selfRc, screenPt)) {
         if (m_hoverAction != -1 || m_hoverItem != -1) {
+            HideActionTip();
             m_hoverAction = -1; m_hoverItem = -1;
             InvalidateRect(m_hwnd, nullptr, FALSE);
         }
@@ -977,6 +981,13 @@ void GeekContextMenu::OnMouseMove(POINT screenPt) {
     m_hoverAction = HitTestAction(lx, ly);
     m_hoverItem = (m_hoverAction >= 0) ? -1 : HitTestItem(lx, ly);
 
+    if (m_hoverAction != oldAction) {
+        HideActionTip();
+        if (m_hoverAction >= 0) {
+            CloseSubmenu();
+            if (!m_isTouch) SetTimer(m_hwnd, TIMER_HOVER, 500, nullptr);
+        }
+    }
     if (m_hoverAction != oldAction || m_hoverItem != oldItem) {
         InvalidateRect(m_hwnd, nullptr, FALSE);
 
@@ -1039,7 +1050,11 @@ void GeekContextMenu::OpenSubmenu(int index) {
 
     RECT selfRc;
     GetWindowRect(m_hwnd, &selfRc);
-    const auto& item = m_items[index];
+    auto& item = m_items[index];
+    if (item.populateSubmenu) {
+        item.populateSubmenu(item.submenu, m_stringCache);
+        item.populateSubmenu = {};
+    }
     int sx = selfRc.right - static_cast<int>(4 * m_scale);
     float itemBodyY = item.hitRect.top - m_scrollOffset;
     int sy = selfRc.top + static_cast<int>((m_bodyStartY + itemBodyY) * m_scale) - static_cast<int>(4 * m_scale);
@@ -1115,23 +1130,12 @@ void GeekContextMenu::TickAnimation() {
         m_animating = false;
         KillTimer(m_hwnd, TIMER_ANIM);
     }
-    RenderAndUI();
+    // Only the HWND position and visual opacity change during the slide.
+    ApplyAnimation();
+    if (m_dcompDevice) m_dcompDevice->Commit();
 }
 
-// ============================================================
-// Unified render path (DComp surface + DWM backdrop underneath)
-// ============================================================
-void GeekContextMenu::RenderAndUI() {
-    if (!m_d2dContext || !m_hwnd || !m_dcompSurface || !m_dcompDevice)
-        return;
-
-    RECT rc;
-    GetClientRect(m_hwnd, &rc);
-    int width = rc.right - rc.left;
-    int height = rc.bottom - rc.top;
-    if (width <= 0 || height <= 0)
-        return;
-
+void GeekContextMenu::ApplyAnimation() {
     float easeT = 1.0f;
     if (m_animating) {
         easeT = 1.0f - std::pow(1.0f - m_animT, 3.0f);
@@ -1150,6 +1154,23 @@ void GeekContextMenu::RenderAndUI() {
             v3->SetOpacity(visualOpacity);
         }
     }
+}
+
+// ============================================================
+// Unified render path (DComp surface + DWM backdrop underneath)
+// ============================================================
+void GeekContextMenu::RenderAndUI() {
+    if (!m_d2dContext || !m_hwnd || !m_dcompSurface || !m_dcompDevice)
+        return;
+
+    RECT rc;
+    GetClientRect(m_hwnd, &rc);
+    int width = rc.right - rc.left;
+    int height = rc.bottom - rc.top;
+    if (width <= 0 || height <= 0)
+        return;
+
+    ApplyAnimation();
 
     ComPtr<IDXGISurface> dxgiSurface;
     POINT offset = {};
@@ -1183,7 +1204,7 @@ void GeekContextMenu::RenderAndUI() {
     // When using Mica or Mica Alt (MenuBackdropStyle != 0), tint film opacity is forced to 0.
     config.opacity = (g_config.MenuBackdropStyle != 0) ? 0.0f : std::clamp(g_config.GlassMenusOpacity / 100.0f, 0.0f, 1.0f);
     config.panelBounds = D2D1::RectF(0, 0, dipW, dipH);
-    config.cornerRadius = GetDwmCornerRadiusDIP();
+    config.cornerRadius = PanelRadiusDIP();
     config.track = QuickView::UI::GeekGlass::RenderTrack::TrackB_DWM;
 
     m_glassEngine.DrawGeekGlassPanel(m_d2dContext.Get(), config);
@@ -1191,7 +1212,6 @@ void GeekContextMenu::RenderAndUI() {
     if (m_bevelLightBrush) m_bevelLightBrush->SetOpacity(m_isLight ? std::max(0.45f, config.opacity) : std::max(0.70f, config.opacity));
     if (m_bevelDarkBrush) m_bevelDarkBrush->SetOpacity(1.0f);
 
-    RenderCapsule();
     RenderActionRow();
     RenderItems();
     RenderBevel();

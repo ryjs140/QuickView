@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "UiFont.h"
 #include "AppStrings.h"
 #include "GalleryOverlay.h"
 #include "RatingStore.h"
@@ -171,6 +172,8 @@ void GalleryOverlay::Open(int currentIndex, GalleryMode targetMode, bool freezeD
     m_hoverIndex = -1;
     m_velocityX = 0.0f;
     m_lastUserScrollTime = 0;
+    m_previewUntil = 0;
+    m_lastThumbLeft = m_lastThumbTop = 0;
     m_recenterPending = false;
     m_needsEnsureVisible = true;
     m_dragYOffset = 0.0f;
@@ -305,11 +308,18 @@ void GalleryOverlay::Update(float deltaTime, HWND hwnd) {
         repaintNeeded = true;
     }
     
+    // Ensure a final full-quality submission even when all previews are cached.
+    if (m_previewUntil) {
+        if (GetTickCount64() >= m_previewUntil) m_previewUntil = 0;
+        repaintNeeded = true;
+    }
+
     // 5. Grid columns zoom debounce
     if (m_isZooming) {
         m_zoomDebounceTimer -= deltaTime;
         if (m_zoomDebounceTimer <= 0.0f) {
             m_isZooming = false;
+            repaintNeeded = true;
             SaveConfig(); // Persist changes once the user stops zooming
         }
         if (m_cols != m_targetCols) {
@@ -665,10 +675,10 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
         DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(m_dwriteFactory.GetAddressOf()));
     }
     if (m_dwriteFactory && !m_textFormat) {
-        m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0f * g_uiScale, AppStrings::g.CurrentLocale, &m_textFormat);
-        m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 10.0f * g_uiScale, AppStrings::g.CurrentLocale, &m_textFormatStats);
-        m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 20.0f * g_uiScale, AppStrings::g.CurrentLocale, &m_textFormatOSD);
-        m_dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 9.0f * g_uiScale, AppStrings::g.CurrentLocale, &m_textFormatBadge);
+        m_dwriteFactory->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0f * g_uiScale, AppStrings::g.CurrentLocale, &m_textFormat);
+        m_dwriteFactory->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 10.0f * g_uiScale, AppStrings::g.CurrentLocale, &m_textFormatStats);
+        m_dwriteFactory->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 20.0f * g_uiScale, AppStrings::g.CurrentLocale, &m_textFormatOSD);
+        m_dwriteFactory->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 9.0f * g_uiScale, AppStrings::g.CurrentLocale, &m_textFormatBadge);
         if (m_textFormatBadge) {
             m_textFormatBadge->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             m_textFormatBadge->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -715,15 +725,25 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
     m_scrollTop = std::clamp(m_scrollTop, 0.0f, m_maxScroll);
     m_scrollLeft = std::clamp(m_scrollLeft, 0.0f, m_maxScrollLeft);
     
-    // Virtualization / visible range check (Frustum Culling)
-    int startIdx = 0;
-    int endIdx = (int)count - 1;
-    int centerIdx = (int)m_selectedIndex;
-    if (centerIdx < 0) centerIdx = 0;
-    
-    // Prioritize thumbnail loading around visible center index
-    m_pThumbMgr->UpdateOptimizedPriority(startIdx, endIdx, centerIdx);
-    
+    using namespace QuickView::Gallery;
+    Range visible{0, static_cast<int>(count)};
+    if (m_gridProgress == 1.0f)
+        visible = Visible(visible.end, gridCols, m_scrollTop - currentPadding, galleryH, gridCellH + currentGap);
+    else if (m_gridProgress == 0.0f)
+        visible = Visible(visible.end, 1, m_scrollLeft - filmLeftMargin, size.width, filmCellW + currentGap);
+
+    if (std::abs(m_lastThumbLeft - m_scrollLeft) > 0.5f ||
+        std::abs(m_lastThumbTop - m_scrollTop) > 0.5f) {
+        m_previewUntil = GetTickCount64() + 140;
+        m_lastThumbLeft = m_scrollLeft;
+        m_lastThumbTop = m_scrollTop;
+    }
+    // Layout already includes g_uiScale (DPI). Do not scale it twice.
+    const float edge = filmCellW + (gridCellW - filmCellW) * m_gridProgress;
+    const int settled = TargetPixels(edge, false);
+    const int target = TargetPixels(edge, m_previewUntil != 0 || m_gridProgress != m_targetGridProgress);
+    std::vector<Request> requests;
+
     // Clip drawing area to the visual panel area
     pDC->PushAxisAlignedClip(panelRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     
@@ -781,7 +801,26 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
         // Draw thumbnail
         ImageID imgId = m_pNav->GetImageID(i);
         const std::wstring& path = m_pNav->TryGetCachedFile(i);
-        auto bmp = m_pThumbMgr->GetThumbnail(imgId, path.c_str(), pDC);
+        bool needed = false;
+        auto bmp = m_pThumbMgr->GetThumbnail(imgId, pDC, target, needed);
+        if (needed && m_mode != GalleryMode::Hidden && !m_isZooming && !path.empty()) {
+            const float dx = cellRect.left + cellRect.right - size.width;
+            const float dy = cellRect.top + cellRect.bottom - galleryH;
+            std::wstring archive;
+            size_t entry = 0;
+            const bool packed = FileNavigator::ParseVirtualPath(path, archive, entry);
+            // GetFileSize can perform synchronous I/O in Explorer cursor mode.
+            const auto bytes = m_pNav->UsingExplorerCursor() ? 0 : m_pNav->GetFileSize(i);
+            const auto ext = QuickView::ExtensionOf(path);
+            const bool embedded = QuickView::IsRawExtension(ext) || QuickView::IsHeifExtension(ext) ||
+                QuickView::ExtEqualsIgnoreCase(ext, L".tiff") || QuickView::ExtEqualsIgnoreCase(ext, L".tif") ||
+                QuickView::ExtEqualsIgnoreCase(ext, L".psd") || QuickView::ExtEqualsIgnoreCase(ext, L".psb");
+            const bool slow = packed || (bytes >= HeavyBytes && !embedded) ||
+                QuickView::ExtEqualsIgnoreCase(ext, L".svg") ||
+                QuickView::ExtEqualsIgnoreCase(ext, L".svgz") ||
+                QuickView::ExtEqualsIgnoreCase(ext, L".jxl");
+            requests.push_back({imgId, path, dx * dx + dy * dy, target, slow, packed, entry, settled});
+        }
         
         if (bmp) {
             // Use BitmapBrush to draw with elegant rounded corners
@@ -818,12 +857,6 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
                 m_brushBg->SetColor(phBase);
                 m_brushBg->SetOpacity(1.0f);
                 pDC->FillRoundedRectangle(D2D1::RoundedRect(cellRect, thumbCornerRadius, thumbCornerRadius), m_brushBg.Get());
-            }
-
-            // Queue request only if NOT actively columns-zooming (performance LOD)
-            if (!m_isZooming) {
-                int prio = std::abs(i - centerIdx);
-                m_pThumbMgr->QueueRequest(imgId, path.c_str(), prio);
             }
         }
 
@@ -903,7 +936,7 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
     };
     
     // Phase 1: Draw all standard (non-selected, non-hovered) thumbnails first
-    for (int i = 0; i < (int)count; ++i) {
+    for (int i = visible.begin; i < visible.end; ++i) {
         if (i != m_selectedIndex && i != m_hoverIndex) {
             drawItem(i);
         }
@@ -919,6 +952,7 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
         drawItem(m_hoverIndex);
     }
     
+    m_pThumbMgr->SubmitVisible(requests);
     pDC->PopAxisAlignedClip(); // Pop thumbsClip
     
     // 4. Hover Tooltip Rendering

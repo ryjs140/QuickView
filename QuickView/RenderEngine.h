@@ -119,7 +119,7 @@ public:
     /// <summary>
     /// Initialize devices (D3D/D2D)
     /// </summary>
-    HRESULT Initialize(HWND hwnd);
+    HRESULT Initialize();
 
     void InvalidateMonitorColorProfile() {
         std::lock_guard<std::mutex> lock(m_cacheMutex);
@@ -279,7 +279,6 @@ private:
     bool ShouldUseHdrOutputForFrameLocked(const QuickView::RawImageFrame& frame,
                                           const QuickView::DisplayColorState& displayState) const;
 
-    HWND m_hwnd = nullptr;
     bool m_isAdvancedColor = false;
     QuickView::DisplayColorState m_displayColorState;
 

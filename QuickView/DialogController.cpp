@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "UiFont.h"
 #include "AppStrings.h"
 #include "CompareController.h"
 #include "DialogController.h"
@@ -153,14 +154,14 @@ void DialogController::Render(ID2D1DeviceContext* context, IDWriteFactory* dwrit
     IDWriteFactory* activeDW = dwriteFactory ? dwriteFactory : pDW.Get();
     if (activeDW) {
         if (!fmtTitle) {
-            activeDW->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 17.0f * g_uiScale, AppStrings::g.CurrentLocale, &fmtTitle);
+            activeDW->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 17.0f * g_uiScale, AppStrings::g.CurrentLocale, &fmtTitle);
             if (fmtTitle) fmtTitle->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         }
 
-        if (!fmtBody) activeDW->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0f * g_uiScale, AppStrings::g.CurrentLocale, &fmtBody);
-        if (!fmtBtn) activeDW->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.0f * g_uiScale, AppStrings::g.CurrentLocale, &fmtBtn);
+        if (!fmtBody) activeDW->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0f * g_uiScale, AppStrings::g.CurrentLocale, &fmtBody);
+        if (!fmtBtn) activeDW->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.0f * g_uiScale, AppStrings::g.CurrentLocale, &fmtBtn);
         if (!fmtBtnCenter) {
-             activeDW->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.0f * g_uiScale, AppStrings::g.CurrentLocale, &fmtBtnCenter);
+             activeDW->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.0f * g_uiScale, AppStrings::g.CurrentLocale, &fmtBtnCenter);
              if (fmtBtnCenter) {
                  fmtBtnCenter->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                  fmtBtnCenter->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -431,7 +432,7 @@ static void CreateDialogInputInternal(HWND parent, DialogState& dialog) {
           dialog.hFont = CreateFontW(
               fontHeight, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-              DEFAULT_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+              DEFAULT_QUALITY, DEFAULT_PITCH | FF_SWISS, UiFont::Family());
           SendMessage(dialog.hEdit, WM_SETFONT, (WPARAM)dialog.hFont, TRUE);
           dialog.oldEditProc = (WNDPROC)SetWindowLongPtr(
               dialog.hEdit, GWLP_WNDPROC, (LONG_PTR)DialogEditSubclassProc);
