@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "UiFont.h"
 #include "QuickViewETW.h"
 #include "AsyncJob.h"
 static constexpr const char* CURRENT_MODULE = "Main";
@@ -3234,7 +3235,7 @@ static float MeasureStringWidth(const wchar_t* text, float fontSize, DWRITE_FONT
     }
     if (!pDW) DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(pDW.GetAddressOf()));
     if (pDW && !pFmt) {
-        pDW->CreateTextFormat(L"Segoe UI", nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, fontSize, L"zh-CN", &pFmt);
+        pDW->CreateTextFormat(UiFont::Family(), nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, fontSize, L"zh-CN", &pFmt);
     }
     
     float width = (float)wcslen(text) * fontSize * 0.6f;
@@ -5521,6 +5522,7 @@ void FlushConfigSnapshotToDiskLocked(
 
     // [General]
     sec.AddInt(L"Language", cfg.Language);
+    sec.AddString(L"UiFontFamily", cfg.UiFontFamily);
     sec.AddBool(L"SingleInstance", cfg.SingleInstance);
     sec.AddBool(L"CheckUpdates", cfg.CheckUpdates);
     sec.AddInt(L"UpdateChannel", cfg.UpdateChannel);
@@ -6151,6 +6153,7 @@ void LoadConfig() {
     }
 
     static constexpr IniStrField kStrFields[] = {
+        { L"General",  L"UiFontFamily",               &AppConfig::UiFontFamily,               L"", LF_FACESIZE },
         { L"General",  L"LastUpdateChannelCheckVer",  &AppConfig::LastUpdateChannelCheckVer,  L"", 64 },
         { L"Controls", L"FixedZoomLevels",            &AppConfig::FixedZoomLevels,            L"0.05,0.1,0.125,0.166,0.25,0.333,0.5,0.66,1,1.5,2,3,4,5,6,7,8,12,16,32,64,128", 512 },
         { L"Controls", L"InfoPanelLiteItemsNormal",   &AppConfig::InfoPanelLiteItemsNormal,   L"Zoom,Progress,File,Size,Disk,Format", 256 },
@@ -9743,6 +9746,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
 
     // Load config before BootPreloader::Start and ETW so both inspect settled g_config.
     LoadConfig();
+    UiFont::Initialize(g_config.UiFontFamily);
+    g_config.UiFontFamily = UiFont::activeFamily;
 
     std::wstring initialImagePath = QuickView::ProcessRouter::ParseImagePath();
     bool hasInitialImage = false;

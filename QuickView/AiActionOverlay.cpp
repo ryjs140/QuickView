@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "UiFont.h"
 #include "AiActionOverlay.h"
 #include "AiActionManager.h"
 #include "AppContext.h"
@@ -194,10 +195,10 @@ void AiActionOverlay::CreateDeviceResources(ID2D1DeviceContext* dc) {
         ComPtr<IDWriteFactory> dwrite;
         DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()));
         if (dwrite) {
-            dwrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 14.0f * m_uiScale, L"", &m_fontTitle);
-            dwrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.0f * m_uiScale, L"", &m_fontItem);
-            dwrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.5f * m_uiScale, L"", &m_fontDetail);
-            dwrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.5f * m_uiScale, L"", &m_fontBadge);
+            dwrite->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 14.0f * m_uiScale, L"", &m_fontTitle);
+            dwrite->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.0f * m_uiScale, L"", &m_fontItem);
+            dwrite->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.5f * m_uiScale, L"", &m_fontDetail);
+            dwrite->CreateTextFormat(UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.5f * m_uiScale, L"", &m_fontBadge);
             dwrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.0f * m_uiScale, L"", &m_fontIcon);
             if (m_fontBadge) {
                 m_fontBadge->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -432,7 +433,7 @@ void AiActionOverlay::CreateOrUpdateEditControl() {
         m_hFontEdit = CreateFontW(
             fontH, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, VARIABLE_PITCH | FF_SWISS, L"Segoe UI");
+            CLEARTYPE_QUALITY, VARIABLE_PITCH | FF_SWISS, UiFont::Family());
     }
 
     bool styleNeedsRecreate = false;

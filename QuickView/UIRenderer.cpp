@@ -1,4 +1,5 @@
 #include "UIRenderer.h"
+#include "UiFont.h"
 #include "RatingStore.h"
 #include "StringUtils.h"
 #include "AppStrings.h"
@@ -626,7 +627,7 @@ void UIRenderer::EnsureTextFormats() {
     
     if (!m_osdFormat) {
         m_dwriteFactory->CreateTextFormat(
-            L"Segoe UI", nullptr,
+            UiFont::Family(), nullptr,
             DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
             14.0f * s, AppStrings::g.CurrentLocale, &m_osdFormat
         );
@@ -655,7 +656,7 @@ void UIRenderer::EnsureTextFormats() {
     if (!m_panelFormat) {
         m_lastPanelScale = currentPanelScale;
         m_dwriteFactory->CreateTextFormat(
-            L"Segoe UI", nullptr,
+            UiFont::Family(), nullptr,
             DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
             11.0f * currentPanelScale, AppStrings::g.CurrentLocale, &m_panelFormat
         );
@@ -667,7 +668,7 @@ void UIRenderer::EnsureTextFormats() {
 
     if (!m_welcomeTitleFormat) {
       m_dwriteFactory->CreateTextFormat(
-          L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD,
+          UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_BOLD,
           DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 24.0f * s,
           AppStrings::g.CurrentLocale, &m_welcomeTitleFormat);
       if (m_welcomeTitleFormat) {
@@ -679,7 +680,7 @@ void UIRenderer::EnsureTextFormats() {
 
     if (!m_welcomeSubtitleFormat) {
       m_dwriteFactory->CreateTextFormat(
-          L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+          UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_NORMAL,
           DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13.0f * s,
           AppStrings::g.CurrentLocale, &m_welcomeSubtitleFormat);
       if (m_welcomeSubtitleFormat) {
@@ -691,7 +692,7 @@ void UIRenderer::EnsureTextFormats() {
 
     if (!m_welcomeBtnFormat) {
       m_dwriteFactory->CreateTextFormat(
-          L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM,
+          UiFont::Family(), nullptr, DWRITE_FONT_WEIGHT_MEDIUM,
           DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0f * s,
           AppStrings::g.CurrentLocale, &m_welcomeBtnFormat);
       if (m_welcomeBtnFormat) {

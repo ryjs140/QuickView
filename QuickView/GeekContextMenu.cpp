@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "UiFont.h"
 #include "GeekContextMenu.h"
 #include "RenderEngine.h"
 #include "EditState.h"
@@ -542,7 +543,7 @@ void GeekContextMenu::CreateResources() {
     m_dcompDevice->Commit();
 
     const bool isWin11 = SystemInfo::IsWindows11OrGreater();
-    const wchar_t* mainFontFamily = isWin11 ? L"Segoe UI Variable Small" : L"Segoe UI";
+    const wchar_t* mainFontFamily = UiFont::Family(isWin11 ? L"Segoe UI Variable Small" : L"Segoe UI");
 
     m_dwFactory->CreateTextFormat(mainFontFamily, nullptr,
         DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,

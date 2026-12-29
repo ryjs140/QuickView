@@ -1234,6 +1234,7 @@ inline std::vector<HotkeyRule> GetDefaultHotkeyRules() {
 /// </summary>
 struct AppConfig {
     // --- General ---
+    std::wstring UiFontFamily; // Empty keeps each surface's default font.
     int Language = 0;                   // 0=Auto, 1=EN, 2=CN
     bool SingleInstance = false;
     bool CheckUpdates = true;
