@@ -121,20 +121,54 @@ TEST(WindowMetricsTests, StripImagesClampAxesIndependentlyWithoutDivZeroOrInflat
     // 600x40 strip image should keep natural 600px width instead of inflating to screen width
     const auto mStrip = ComputeInitialWindowMetrics(600, 40, 1.0f, workArea, 90.0f, 0.0f);
     EXPECT_EQ(mStrip.width, 600);
-    EXPECT_EQ(mStrip.height, 152);
+    EXPECT_EQ(mStrip.height, 240);
 
     // Extreme 20000x10 strip image must not truncate height to 0 or divide by zero
     const auto mExtremeH = ComputeInitialWindowMetrics(20000, 10, 1.0f, workArea, 90.0f, 0.0f);
     EXPECT_EQ(mExtremeH.width, 1728);
-    EXPECT_EQ(mExtremeH.height, 152);
+    EXPECT_EQ(mExtremeH.height, 240);
 
     // Extreme 10x20000 vertical strip image must clamp width safely to minimum
     const auto mExtremeV = ComputeInitialWindowMetrics(10, 20000, 1.0f, workArea, 90.0f, 0.0f);
-    EXPECT_EQ(mExtremeV.width, 152);
+    EXPECT_EQ(mExtremeV.width, 320);
     EXPECT_EQ(mExtremeV.height, 972);
 
     // Upscale guard threshold stays independent of WindowMinSize (600px)
     EXPECT_FALSE(ShouldGuardSmallImageUpscale(500.0f, 500.0f, false, 1.0f));
     EXPECT_TRUE(ShouldGuardSmallImageUpscale(180.0f, 180.0f, false, 1.0f));
-    EXPECT_TRUE(ShouldGuardSmallImageUpscale(250.0f, 250.0f, false, 2.0f)); // 4*38*2 = 304
+    EXPECT_TRUE(ShouldGuardSmallImageUpscale(250.0f, 250.0f, false, 2.0f));
+}
+
+TEST(WindowMetricsTests, AutoFitKeepsCentreAwayFromTheExpandedToolbar) {
+    const RECT work{-3840, 0, 0, 2068};
+    for (const float scale : {0.75f, 0.9f, 1.f, 1.1f, 1.25f, 1.5f, 1.75f, 2.f, 2.25f, 2.5f, 3.f}) {
+        SCOPED_TRACE(scale);
+        const auto tiny = ComputeInitialWindowMetrics(1, 1, scale, work, 80.f, 0);
+        EXPECT_EQ(tiny.width, std::lround(320 * scale));
+        EXPECT_EQ(tiny.height, std::lround(240 * scale));
+        EXPECT_LT(tiny.height / 2, tiny.height - std::lround(104 * scale));
+        EXPECT_EQ(tiny.x + tiny.width / 2, -1920);
+        EXPECT_EQ(tiny.y + tiny.height / 2, 1034);
+    }
+    const auto saved = ComputeInitialWindowMetrics(100, 75, 2.f, work, 80.f, 304);
+    EXPECT_EQ(saved.width, 640);
+    EXPECT_EQ(saved.height, 480);
+    const auto larger = ComputeInitialWindowMetrics(64, 48, 2.f, work, 80.f, 775);
+    EXPECT_EQ(larger.width, 775);
+    EXPECT_EQ(larger.height, 775);
+    const auto limited = ComputeInitialWindowMetrics(80, 80, 2.f, {0, 0, 1280, 800}, 50.f, 0);
+    EXPECT_EQ(limited.width, 640);
+    EXPECT_EQ(limited.height, 400);
+    const auto normal = ComputeInitialWindowMetrics(1365, 712, 2.f, work, 80.f, 304);
+    EXPECT_EQ(normal.width, 1365);
+    EXPECT_EQ(normal.height, 712);
+}
+
+TEST(WindowMetricsTests, AutoFitPadsSmallBitmapsWithoutEnlargingThem) {
+    EXPECT_TRUE(ShouldGuardSmallImageUpscale(398, 325, false, 2.f));
+    EXPECT_TRUE(ShouldGuardSmallImageUpscale(635, 250, false, 2.f));
+    EXPECT_TRUE(ShouldGuardSmallImageUpscale(185, 195, false, .75f));
+    EXPECT_FALSE(ShouldGuardSmallImageUpscale(398, 325, true, 2.f));
+    EXPECT_FALSE(ShouldGuardSmallImageUpscale(701, 480, false, 2.f));
+    EXPECT_FALSE(ShouldGuardSmallImageUpscale(360, 950, false, 2.f));
 }

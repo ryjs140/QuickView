@@ -144,6 +144,56 @@ TEST(WheelResizeTests, NoMovementForEqualSizesAndNoAnimationStillCentres) {
     EXPECT_FALSE(motion.Active());
 }
 
+TEST(WheelResizeTests, NoHoverFromWindowMotionUntilThePointerActuallyMoves) {
+    WheelResize motion;
+    const POINT nearBottom{-625, 3309};
+    const RECT photo{-1960, 2201, -40, 3401};
+    motion.Begin(nearBottom);
+    EXPECT_FALSE(motion.HoldingHover());
+    ASSERT_TRUE(motion.Fit(photo, 640, 480, kWork, true, 1));
+    EXPECT_TRUE(motion.SuppressHoverAt({-610, 3250}, 2.f));
+    const auto tiny = motion.Advance(1.3);
+    // Clamping leaves the stationary pointer 92 pixels from the bottom.
+    EXPECT_EQ(tiny.bottom - nearBottom.y, 92);
+    EXPECT_TRUE(motion.SuppressHoverAt(nearBottom, 2.f));
+    EXPECT_TRUE(motion.SuppressHoverAt({-623, 3308}, 2.f));
+    motion.Begin(nearBottom);
+    EXPECT_FALSE(motion.Fit(tiny, 640, 480, kWork, true, 2));
+    EXPECT_TRUE(motion.SuppressHoverAt(nearBottom, 2.f));
+    EXPECT_FALSE(motion.SuppressHoverAt({-615, 3309}, 2.f));
+    EXPECT_FALSE(motion.SuppressHoverAt(nearBottom, 2.f));
+}
+
+TEST(WheelResizeTests, SmallToSmallWheelJitterUsesTheLastActualResize) {
+    WheelResize motion;
+    motion.Begin(kWheel);
+    ASSERT_TRUE(motion.Fit(kPhoto, 640, 480, kWork, true, 1));
+    const auto current = motion.Advance(1.3);
+    for (LONG offset = 1; offset <= 5; ++offset) {
+        const POINT shifted{kWheel.x + offset, kWheel.y};
+        motion.Begin(shifted);
+        EXPECT_FALSE(motion.Fit(current, 640, 480, kWork, true, 2 + offset));
+        EXPECT_TRUE(EqualRect(&current, &motion.Target()));
+        EXPECT_EQ(motion.SuppressHoverAt(shifted, 2.f), offset <= 4);
+    }
+    EXPECT_FALSE(motion.SuppressHoverAt(kWheel, 2.f));
+}
+
+TEST(WheelResizeTests, DisabledMotionAlsoGuardsHoverAndManualActionsReleaseIt) {
+    WheelResize motion;
+    motion.Begin(kWheel);
+    EXPECT_FALSE(motion.Fit(kPhoto, 640, 480, kWork, false, 1));
+    EXPECT_TRUE(motion.SuppressHoverAt(kWheel, 2.f));
+    motion.Interrupt();
+    EXPECT_FALSE(motion.SuppressHoverAt(kWheel, 2.f));
+    motion.Begin(kWheel);
+    EXPECT_FALSE(motion.Fit(kPhoto, 1920, 1200, kWork, true, 2));
+    EXPECT_FALSE(motion.SuppressHoverAt(kWheel, 2.f));
+    ASSERT_TRUE(motion.Fit(kPhoto, 320, 240, kWork, true, 2));
+    motion.Begin(std::nullopt);
+    EXPECT_FALSE(motion.SuppressHoverAt(kWheel, 2.f));
+}
+
 TEST(WheelResizeTests, UserTakeoverRejectsLateFullImageButNotTheNextNavigation) {
     WheelResize motion;
     motion.Begin(kWheel);

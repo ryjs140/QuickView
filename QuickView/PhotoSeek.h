@@ -10,6 +10,16 @@ inline constexpr float ThumbHitRadius = 5.f;
 inline constexpr float HitAbove = 10.f;
 inline constexpr float HitBelow = 6.f;
 
+// A manually narrowed window or a low maximum screen percentage can leave
+// very little space above the rail. Keep the centre free of hover padding
+// without taking any pixels away from the visible handle.
+inline float HoverTop(float toolbarTop, float windowHeight, float scale, bool expanded) {
+    const float normal = toolbarTop - (expanded ? 36.f : HitAbove) * scale;
+    const float centreLimit = (std::min)(windowHeight * .5f + 4.f * scale,
+                                         toolbarTop - ThumbHitRadius * scale);
+    return (std::max)(normal, centreLimit);
+}
+
 struct Rail {
     float centerY, thickness, dotRadius, ring;
 };
