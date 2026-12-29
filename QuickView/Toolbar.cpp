@@ -142,7 +142,7 @@ void Toolbar::UpdateLayout(float winW, float winH) {
   if (winW <= 0 || winH <= 0)
     return;
 
-  const float buttonSize = BUTTON_SIZE * m_uiScale;
+  float buttonSize = BUTTON_SIZE * m_uiScale;
   const bool photoMode = g_navigator.Count() > 1 && !m_compareMode && !m_overlayMode &&
       !m_cropMode && !m_slideshowMode;
   const float gap = (photoMode ? 2.0f : GAP) * m_uiScale;
@@ -399,6 +399,7 @@ void Toolbar::UpdateLayout(float winW, float winH) {
   };
 
   // Helper: calculate total toolbar width for the current visible button set
+  int visibleCount = 0;
   auto calcTotalWidth = [&]() -> float {
     int count = 0;
     bool hasZoom = false;
@@ -412,6 +413,7 @@ void Toolbar::UpdateLayout(float winW, float winH) {
     // If AnimNextFrame is hidden (responsive), the speed capsule should also vanish
     if (hasSpeed && isResponsiveHidden(ToolbarButtonID::AnimNextFrame)) hasSpeed = false;
 
+    visibleCount = count;
     float w = padX * 2 + (count * buttonSize);
     if (count > 1) w += (count - 1) * gap;
     if ((m_compareMode || m_overlayMode) && hasZoom) {
@@ -429,6 +431,12 @@ void Toolbar::UpdateLayout(float winW, float winH) {
   m_responsiveHiddenSet = 0;
   m_windowTooNarrow = false;
   float totalW = calcTotalWidth();
+  // On narrow windows use the original button footprint before hiding any tools.
+  if (totalW > winW && visibleCount > 0) {
+    buttonSize = (std::max)(COMPACT_BUTTON_SIZE * m_uiScale,
+                            std::floor(buttonSize - (totalW - winW) / visibleCount));
+    totalW = calcTotalWidth();
+  }
 
   if (totalW > winW) {
     // Progressively hide groups until it fits or we exhaust all groups
@@ -467,10 +475,11 @@ void Toolbar::UpdateLayout(float winW, float winH) {
                                  startX + totalW - inset, startY + row + padY);
   }
 
+  const float radius = buttonSize * 0.5f + padY;
   m_bgRect =
       D2D1::RoundedRect(D2D1::RectF(startX, startY, startX + totalW,
                                     startY + buttonSize + padY * 2 + row),
-                        20.0f * m_uiScale, 20.0f * m_uiScale // Capsule radius
+                        radius, radius
       );
 
   // Layout Buttons
@@ -967,8 +976,7 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
       if (btn.id == ToolbarButtonID::CropCancel && m_brushRed)
         pBrush = m_brushRed.Get();
 
-      // Scale down the vector icon to match original font sizes
-      float targetSize = (btn.id == ToolbarButtonID::CompareExit) ? 14.0f * m_uiScale : 16.0f * m_uiScale;
+      float targetSize = (btn.id == ToolbarButtonID::CompareExit) ? 17.5f * m_uiScale : 20.0f * m_uiScale;
       float padX = ((btn.rect.right - btn.rect.left) - targetSize) * 0.5f;
       float padY = ((btn.rect.bottom - btn.rect.top) - targetSize) * 0.5f;
       D2D1_RECT_F iconRect = D2D1::RectF(
@@ -996,7 +1004,7 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
     const auto drawChevron = [&](const D2D1_RECT_F &rect, const GeekIcons::VectorIcon &icon) {
       const float cx = (rect.left + rect.right) * 0.5f;
       const float cy = (rect.top + rect.bottom) * 0.5f;
-      const float half = 6.0f * m_uiScale;
+      const float half = 7.5f * m_uiScale;
       GeekIconRenderer::DrawVectorIcon(pRT, icon,
           D2D1::RectF(cx - half, cy - half, cx + half, cy + half), m_brushIcon.Get());
     };

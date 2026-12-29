@@ -168,7 +168,8 @@ public:
 
 private:
     // Layout Constants
-    const float BUTTON_SIZE = 32.0f;
+    const float BUTTON_SIZE = 40.0f;
+    const float COMPACT_BUTTON_SIZE = 32.0f;
     const float GAP = 6.0f;
     const float PADDING_X = 10.0f;
     const float PADDING_Y = 4.0f;
