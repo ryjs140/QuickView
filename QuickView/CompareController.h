@@ -7,6 +7,7 @@
 #include <type_traits>
 #include <utility>
 #include "AppContext.h"
+#include "Motion.h"
 #include "CoroutineTypes.h"
 
 struct CompareSlotCallback {
@@ -92,6 +93,11 @@ public:
 
     bool RenderComposite(HWND hwnd);
     void MarkDirty();
+    void AnimateDivider();
+    void TickDivider();
+    CompareView DisplayedView(ComparePane pane) const;
+    void AnimateView(ComparePane pane, const CompareView& from, bool animate, double now);
+    void TickView();
     void EnterMode(HWND hwnd);
     void EnterSrCompareMode(HWND hwnd);
     void ExitMode(HWND hwnd);
@@ -119,6 +125,17 @@ public:
 
 private:
     AppContext& m_context;
+    QuickView::Motion::Tween m_divider;
+    struct PaneZoom {
+        QuickView::Motion::Tween scale;
+        uint64_t generation = 0;
+        float zoom = 1, startX = 0, startY = 0, endX = 0, endY = 0;
+        bool Matches(const CompareView& view, uint64_t id) const {
+            return scale.Active() && generation == id && view.Zoom == scale.Goal() &&
+                   view.PanX == endX && view.PanY == endY;
+        }
+    };
+    PaneZoom m_leftZoom, m_rightZoom;
     HWND m_hwnd = nullptr;
 
     // Internal message handlers

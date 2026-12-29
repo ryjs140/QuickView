@@ -634,6 +634,9 @@ static constexpr char kBlob_EN[] =
     /* Settings_Label_AccentColor */ "Accent Color\0"
     /* Settings_Option_AccentSystem */ "System\0"
     /* Settings_Option_AccentCustom */ "Custom\0"
+    /* Settings_Label_AccentPicker */ "Choose a color\0"
+    /* Settings_Back */ "Back\0"
+    /* Toolbar_Tooltip_FrameCounter */ "Drag to seek · Scroll to step through frames\0"
     /* Settings_Label_WindowBorderAccent */ "Active Window Border\0"
     /* Settings_Option_BorderFollowSystem */ "System\0"
     /* Settings_Option_BorderAccent */ "Accent\0"
@@ -1403,12 +1406,15 @@ static constexpr char kBlob_CN[] =
     /* Settings_Option_ThemeCustom */ "自定义\0"
     /* Settings_Label_AmbientDimmer */ "环境遮罩\0"
     /* Settings_Tooltip_AmbientDimmer */ "在画廊模式、设置窗口或对话框开启时，在后端添加沉浸式阴影遮罩。\0"
-    /* Settings_Label_AccentColor */ "强调色\0"
+    /* Settings_Label_AccentColor */ "主题色\0"
     /* Settings_Option_AccentSystem */ "跟随系统\0"
     /* Settings_Option_AccentCustom */ "自定义\0"
-    /* Settings_Label_WindowBorderAccent */ "前台窗口边框强调色\0"
+    /* Settings_Label_AccentPicker */ "选择颜色\0"
+    /* Settings_Back */ "返回\0"
+    /* Toolbar_Tooltip_FrameCounter */ "拖动定位，滚轮逐帧查看\0"
+    /* Settings_Label_WindowBorderAccent */ "前台窗口边框\0"
     /* Settings_Option_BorderFollowSystem */ "跟随系统\0"
-    /* Settings_Option_BorderAccent */ "强调色\0"
+    /* Settings_Option_BorderAccent */ "主题色\0"
     /* Settings_Label_ResetGlass */ "材质预设\0"
     /* Settings_Action_ResetGlass */ "重置默认\0"
     /* Settings_Header_ThemeManagement */ "导入导出 (.qvtheme)\0"
@@ -2175,12 +2181,15 @@ static constexpr char kBlob_TW[] =
     /* Settings_Option_ThemeCustom */ "自定義\0"
     /* Settings_Label_AmbientDimmer */ "環境遮罩\0"
     /* Settings_Tooltip_AmbientDimmer */ "在畫廊模式、設定視窗或對話方塊開啟時，為背景添加沉浸式陰影。\0"
-    /* Settings_Label_AccentColor */ "強調色\0"
+    /* Settings_Label_AccentColor */ "主題色\0"
     /* Settings_Option_AccentSystem */ "跟隨系統\0"
     /* Settings_Option_AccentCustom */ "自定義\0"
-    /* Settings_Label_WindowBorderAccent */ "前景視窗邊框強調色\0"
+    /* Settings_Label_AccentPicker */ "選擇顏色\0"
+    /* Settings_Back */ "返回\0"
+    /* Toolbar_Tooltip_FrameCounter */ "拖曳定位，滾輪逐格檢視\0"
+    /* Settings_Label_WindowBorderAccent */ "前景視窗邊框\0"
     /* Settings_Option_BorderFollowSystem */ "跟隨系統\0"
-    /* Settings_Option_BorderAccent */ "強調色\0"
+    /* Settings_Option_BorderAccent */ "主題色\0"
     /* Settings_Label_ResetGlass */ "材質預設\0"
     /* Settings_Action_ResetGlass */ "重設預設\0"
     /* Settings_Header_ThemeManagement */ "匯入匯出 (.qvtheme)\0"
@@ -2950,6 +2959,9 @@ static constexpr char kBlob_JA[] =
     /* Settings_Label_AccentColor */ "アクセントカラー\0"
     /* Settings_Option_AccentSystem */ "システム\0"
     /* Settings_Option_AccentCustom */ "カスタム\0"
+    /* Settings_Label_AccentPicker */ "色の選択\0"
+    /* Settings_Back */ "戻る\0"
+    /* Toolbar_Tooltip_FrameCounter */ "ドラッグで移動、ホイールでコマ送り\0"
     /* Settings_Label_WindowBorderAccent */ "ウィンドウ枠の強調色\0"
     /* Settings_Option_BorderFollowSystem */ "システム\0"
     /* Settings_Option_BorderAccent */ "アクセント\0"
@@ -3722,6 +3734,9 @@ static constexpr char kBlob_RU[] =
     /* Settings_Label_AccentColor */ "Акцентный цвет\0"
     /* Settings_Option_AccentSystem */ "Система\0"
     /* Settings_Option_AccentCustom */ "Свой\0"
+    /* Settings_Label_AccentPicker */ "Выбрать цвет\0"
+    /* Settings_Back */ "Назад\0"
+    /* Toolbar_Tooltip_FrameCounter */ "Перетаскивание для перехода, колесо для смены кадров\0"
     /* Settings_Label_WindowBorderAccent */ "Рамка активного окна\0"
     /* Settings_Option_BorderFollowSystem */ "Система\0"
     /* Settings_Option_BorderAccent */ "Акцент\0"
@@ -4494,6 +4509,9 @@ static constexpr char kBlob_DE[] =
     /* Settings_Label_AccentColor */ "Accent Color\0"
     /* Settings_Option_AccentSystem */ "System\0"
     /* Settings_Option_AccentCustom */ "Custom\0"
+    /* Settings_Label_AccentPicker */ "Farbe wählen\0"
+    /* Settings_Back */ "Zurück\0"
+    /* Toolbar_Tooltip_FrameCounter */ "Ziehen zum Springen, Mausrad für Einzelbilder\0"
     /* Settings_Label_WindowBorderAccent */ "Active Window Border\0"
     /* Settings_Option_BorderFollowSystem */ "System\0"
     /* Settings_Option_BorderAccent */ "Accent\0"
@@ -5266,6 +5284,9 @@ static constexpr char kBlob_ES[] =
     /* Settings_Label_AccentColor */ "Color de acento\0"
     /* Settings_Option_AccentSystem */ "Sistema\0"
     /* Settings_Option_AccentCustom */ "Personalizado\0"
+    /* Settings_Label_AccentPicker */ "Elegir un color\0"
+    /* Settings_Back */ "Volver\0"
+    /* Toolbar_Tooltip_FrameCounter */ "Arrastrar para buscar, rueda para cambiar de fotograma\0"
     /* Settings_Label_WindowBorderAccent */ "Borde de ventana activa\0"
     /* Settings_Option_BorderFollowSystem */ "Sistema\0"
     /* Settings_Option_BorderAccent */ "Acento\0"
@@ -6038,6 +6059,9 @@ static constexpr char kBlob_FR[] =
     /* Settings_Label_AccentColor */ "Accent Color\0"
     /* Settings_Option_AccentSystem */ "System\0"
     /* Settings_Option_AccentCustom */ "Custom\0"
+    /* Settings_Label_AccentPicker */ "Choisir la couleur\0"
+    /* Settings_Back */ "Retour\0"
+    /* Toolbar_Tooltip_FrameCounter */ "Glisser pour parcourir, molette pour avancer image par image\0"
     /* Settings_Label_WindowBorderAccent */ "Active Window Border\0"
     /* Settings_Option_BorderFollowSystem */ "System\0"
     /* Settings_Option_BorderAccent */ "Accent\0"
@@ -6303,6 +6327,24 @@ static std::wstring CleanLabel(const wchar_t* label) {
 
 static inline const wchar_t* PickLang(const wchar_t* const (&t)[8]) noexcept {
     return t[g_activeLangIndex < 8 ? g_activeLangIndex : 0];
+}
+
+const wchar_t* GetMirrorBlurLabel() noexcept {
+    return PickLang({ L"Mirror blur", L"镜像模糊", L"鏡像模糊", L"鏡像ぼかし",
+                      L"Зеркало", L"Spiegelung", L"Reflejo", L"Miroir" });
+}
+
+const wchar_t* GetMirrorBlurTip() noexcept {
+    return PickLang({
+        L"Extend the image edges into the margins with a soft, fading reflection.",
+        L"沿图片边缘向外镜像，在留白处模糊并逐渐淡出。原图保持清晰。",
+        L"沿圖片邊緣向外鏡像，在留白處模糊並逐漸淡出。原圖保持清晰。",
+        L"画像の端を余白に反転して映し、ぼかしながら徐々に薄くします。",
+        L"Размытое отражение краёв изображения плавно исчезает на полях.",
+        L"Die Bildränder werden weichgezeichnet in den freien Bereich gespiegelt und ausgeblendet.",
+        L"Refleja los bordes de la imagen en los márgenes con un desenfoque gradual.",
+        L"Prolonge les bords de l’image dans les marges par un reflet flou qui s’estompe."
+    });
 }
 
 std::wstring GetHotkeyActionName(HotkeyAction action) {

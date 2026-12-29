@@ -183,7 +183,6 @@ ThemePalette ResolveThemePalette(const ThemeResolveInput& input) noexcept {
         pal.warning      = { 0.85f, 0.50f, 0.02f, 1.00f };
         pal.error        = { 0.79f, 0.19f, 0.16f, 1.00f };
         pal.panelBg      = { 0.985f, 0.99f, 1.00f, modalAlpha };
-        pal.hoverTint    = { 0.00f, 0.18f, 0.42f, 0.10f };
         pal.disabledFill = { 0.85f, 0.88f, 0.92f, 0.65f };
         pal.subtleTint   = { 0.06f, 0.08f, 0.12f, 0.06f };
         pal.shadow       = { 0.00f, 0.00f, 0.00f, 0.10f };
@@ -198,7 +197,6 @@ ThemePalette ResolveThemePalette(const ThemeResolveInput& input) noexcept {
         pal.warning      = { 1.00f, 0.72f, 0.18f, 1.00f };
         pal.error        = { 0.80f, 0.10f, 0.10f, 1.00f };
         pal.panelBg      = { 0.08f, 0.08f, 0.10f, modalAlpha };
-        pal.hoverTint    = { 1.00f, 1.00f, 1.00f, 0.12f };
         pal.disabledFill = { 0.30f, 0.30f, 0.30f, 0.50f };
         pal.subtleTint   = { 1.00f, 1.00f, 1.00f, 0.10f };
         pal.shadow       = { 0.00f, 0.00f, 0.00f, 0.20f };
@@ -237,6 +235,7 @@ ThemePalette ResolveThemePalette(const ThemeResolveInput& input) noexcept {
     }
 
     pal.onAccentText = ComputeOnAccentText(pal.accentFill);
+    pal.hoverTint    = { pal.accentText.r, pal.accentText.g, pal.accentText.b, input.isLight ? 0.10f : 0.14f };
     pal.accentSubtle = { pal.accentFill.r, pal.accentFill.g, pal.accentFill.b, input.isLight ? 0.14f : 0.24f };
     pal.accentGlow   = { pal.accentText.r, pal.accentText.g, pal.accentText.b, 0.45f };
     return pal;
