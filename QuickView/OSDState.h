@@ -10,6 +10,7 @@ extern AppConfig g_config;
 extern void RequestRepaint(QuickView::PaintLayer layer);
 
 enum class OSDPosition { Bottom, Top, TopRight };
+enum class OSDMark { None, Success, Failure };
 
 struct PersistentTaskInfo {
     bool IsActive = false;
@@ -24,6 +25,7 @@ struct OSDState {
     std::wstring MessageLeft;  // For compare mode
     std::wstring MessageRight; // For compare mode
     bool IsCompareOSD = false;
+    OSDMark Mark = OSDMark::None;
     DWORD StartTime = 0;
     DWORD Duration = 1000;
     bool IsError = false;
@@ -35,9 +37,11 @@ struct OSDState {
     // Long-running persistent task (e.g. AI Super-Resolution progress)
     PersistentTaskInfo PersistentTask;
 
-    void Show(HWND hwnd, const std::wstring& msg, bool error = false, bool warning = false, D2D1_COLOR_F color = D2D1::ColorF(D2D1::ColorF::White), OSDPosition pos = OSDPosition::Bottom, DWORD durationMs = 1000, float progress = -1.0f) {
+    void Show(HWND hwnd, const std::wstring& msg, bool error = false, bool warning = false, D2D1_COLOR_F color = D2D1::ColorF(D2D1::ColorF::White), OSDPosition pos = OSDPosition::Bottom, DWORD durationMs = 1000,
+              float progress = -1.0f, OSDMark mark = OSDMark::None) {
         if (!g_config.ShowOSD) return;
         Message = msg;
+        Mark = mark;
         IsCompareOSD = false;
         StartTime = GetTickCount();
         IsError = error;
@@ -53,6 +57,7 @@ struct OSDState {
     }
 
     void ClearTransientFlags() {
+        Mark = OSDMark::None;
         IsCompareOSD = false;
         IsError = false;
         IsWarning = false;
@@ -108,11 +113,12 @@ struct OSDState {
         }
     }
 
-    void EndPersistentTask(HWND hwnd, const std::wstring& completionMsg = L"", bool error = false, D2D1_COLOR_F color = D2D1::ColorF(0.4f, 1.0f, 0.4f), DWORD durationMs = 2000) {
+    void EndPersistentTask(HWND hwnd, const std::wstring& completionMsg = L"", bool error = false, D2D1_COLOR_F color = D2D1::ColorF(0.4f, 1.0f, 0.4f), DWORD durationMs = 2000,
+                           OSDMark mark = OSDMark::None) {
         PersistentTask.IsActive = false;
         PersistentTask.Progress = -1.0f;
         if (!completionMsg.empty() && g_config.ShowOSD) {
-            Show(hwnd, completionMsg, error, false, color, OSDPosition::Bottom, durationMs, -1.0f);
+            Show(hwnd, completionMsg, error, false, color, OSDPosition::Bottom, durationMs, -1.0f, mark);
         } else {
             Message.clear();
             ClearTransientFlags();
@@ -137,6 +143,7 @@ struct OSDState {
         MessageLeft = left;
         MessageRight = right;
         Message = L"COMPARE"; // Dummy to trigger visibility
+        Mark = OSDMark::None;
         IsCompareOSD = true;
         StartTime = GetTickCount();
         IsError = false;
@@ -161,8 +168,8 @@ struct OSDState {
         return IsTransientActive();
     }
 
-    // Resolves currently effective message, progress, color, and position
-    void GetActiveState(std::wstring& outMsg, float& outProgress, D2D1_COLOR_F& outColor, OSDPosition& outPos, bool& outIsCompare) const {
+    // A transient status mark must never leak into resumed task progress.
+    OSDMark GetActiveState(std::wstring& outMsg, float& outProgress, D2D1_COLOR_F& outColor, OSDPosition& outPos, bool& outIsCompare) const {
         if (IsTransientActive()) {
             outMsg = Message;
             outProgress = Progress;
@@ -174,6 +181,7 @@ struct OSDState {
             }
             outPos = Position;
             outIsCompare = IsCompareOSD;
+            return Mark;
         } else if (PersistentTask.IsActive) {
             outMsg = PersistentTask.Message;
             outProgress = PersistentTask.Progress;
@@ -187,5 +195,6 @@ struct OSDState {
             outPos = OSDPosition::Bottom;
             outIsCompare = false;
         }
+        return OSDMark::None;
     }
 };

@@ -630,27 +630,26 @@ void GeekContextMenu::RenderItems() {
 void GeekContextMenu::RenderScrollIndicators() {
     if (m_totalBodyH <= m_maxBodyH) return;
 
-    constexpr float indicatorSize = 10.0f;
+    constexpr float indicatorSize = 12.0f;
     constexpr float arrowEdgePad = (SCROLL_BAND - indicatorSize) / 2;
 
     if (m_scrollOffset > 0.1f) {
         float top = m_bodyStartY - SCROLL_BAND + arrowEdgePad;
         D2D1_RECT_F upR = D2D1::RectF(m_menuW / 2 - indicatorSize / 2, top,
                                      m_menuW / 2 + indicatorSize / 2, top + indicatorSize);
-        GeekIconRenderer::DrawVectorIcon(m_d2dContext.Get(), GeekIcons::ChevronVector, upR, m_accentBrush.Get(), 270.0f);
+        GeekIconRenderer::DrawVectorIcon(m_d2dContext.Get(), *Icons::ComboUp, upR, m_accentBrush.Get());
     }
 
     if (m_scrollOffset < m_totalBodyH - m_maxBodyH - 0.1f) {
         float windowH = GetWindowSize().cy / m_scale;
         D2D1_RECT_F downR = D2D1::RectF(m_menuW / 2 - indicatorSize / 2, windowH - arrowEdgePad - indicatorSize,
                                        m_menuW / 2 + indicatorSize / 2, windowH - arrowEdgePad);
-        GeekIconRenderer::DrawVectorIcon(m_d2dContext.Get(), GeekIcons::ChevronVector, downR, m_accentBrush.Get(), 90.0f);
+        GeekIconRenderer::DrawVectorIcon(m_d2dContext.Get(), *Icons::ComboDown, downR, m_accentBrush.Get());
     }
 }
 
 void GeekContextMenu::RenderItem(const GeekMenuItem& item, int index) {
     D2D1_RECT_F r = item.hitRect;
-    float rh = r.bottom - r.top;
 
     if (index == m_hoverItem && item.isEnabled) {
         const auto hr = D2D1::RectF(r.left + m_itemInset, r.top + ROW_PAD_Y,
@@ -666,22 +665,13 @@ void GeekContextMenu::RenderItem(const GeekMenuItem& item, int index) {
     ID2D1SolidColorBrush* tb = item.isEnabled ? m_textBrush.Get() : m_disabledBrush.Get();
     if (item.isDanger && item.isEnabled) tb = m_dangerTextBrush.Get();
 
-    if ((item.type == MenuItemType::CheckBox || item.type == MenuItemType::Submenu) && item.isChecked) {
-        D2D1_RECT_F checkR = D2D1::RectF(r.left + ICON_LEFT - 2, r.top + (rh - ICON_SIZE) / 2,
-                                           r.left + ICON_LEFT + ICON_SIZE - 2, r.top + (rh + ICON_SIZE) / 2);
-        GeekIconRenderer::DrawVectorIcon(m_d2dContext.Get(), GeekIcons::CheckVector, checkR, m_accentBrush.Get());
-    }
-
-    if (item.iconGlyph && !((item.type == MenuItemType::CheckBox || item.type == MenuItemType::Submenu) && item.isChecked)) {
-        float iconScale = 1.0f;
-        if (item.iconGlyph == GeekIcons::Exit) {
-            iconScale = 0.84f;
-        }
-        const float iconW = ICON_SIZE * iconScale;
-        const float iconX = r.left + ICON_LEFT + (ICON_SIZE - iconW) * 0.5f;
-        D2D1_RECT_F iconR = D2D1::RectF(iconX, r.top + (rh - iconW) / 2,
-                                          iconX + iconW, r.top + (rh + iconW) / 2);
-        GeekIconRenderer::DrawVectorIcon(m_d2dContext.Get(), *item.iconGlyph, iconR, tb);
+    const bool checked = item.isChecked &&
+        (item.type == MenuItemType::CheckBox || item.type == MenuItemType::Submenu);
+    if (checked || item.iconGlyph) {
+        const float cx = r.left + ICON_LEFT + ICON_SLOT * 0.5f - (checked ? 2.0f : 0.0f);
+        const auto slot = D2D1::RectF(cx - ICON_SIZE * 0.5f, r.top, cx + ICON_SIZE * 0.5f, r.bottom);
+        GeekIconRenderer::DrawCentered(m_d2dContext.Get(), checked ? Icons::Check : item.iconGlyph,
+            slot, ICON_SIZE, checked ? m_accentBrush.Get() : tb, checked ? 0.0f : item.iconRotation);
     }
 
     if (item.text) {
@@ -703,15 +693,15 @@ void GeekContextMenu::RenderItem(const GeekMenuItem& item, int index) {
     }
 
     if (item.type == MenuItemType::Submenu) {
-        D2D1_RECT_F chevR = D2D1::RectF(r.right - TEXT_RIGHT - 2, r.top + (rh - 8) / 2,
-                                          r.right - TEXT_RIGHT + 6, r.top + (rh + 8) / 2);
-        GeekIconRenderer::DrawVectorIcon(m_d2dContext.Get(), GeekIcons::ChevronVector, chevR, m_dimBrush.Get());
+        const float cx = r.right - TEXT_RIGHT + 2.0f;
+        GeekIconRenderer::DrawCentered(m_d2dContext.Get(), Icons::Chevron,
+            D2D1::RectF(cx - 5.0f, r.top, cx + 5.0f, r.bottom), 10.0f, m_dimBrush.Get());
     }
 }
 
 void GeekContextMenu::RenderSeparator(float y) {
     if (m_sepBrush) {
-        m_d2dContext->DrawLine(D2D1::Point2F(ICON_LEFT + ICON_SIZE + 6, y),
+        m_d2dContext->DrawLine(D2D1::Point2F(ICON_LEFT + ICON_SLOT + 6, y),
                        D2D1::Point2F(m_menuW - 14, y), m_sepBrush.Get(), 1.0f);
     }
 }

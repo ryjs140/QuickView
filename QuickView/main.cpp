@@ -13457,12 +13457,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                                modelDisplayName.c_str(),
                                res->durationMs);
                 }
-                g_osd.EndPersistentTask(hwnd, msg, false, D2D1::ColorF(0.4f, 1.0f, 0.4f), 2000);
+                g_osd.EndPersistentTask(hwnd, msg, false, D2D1::ColorF(0.4f, 1.0f, 0.4f), 2000, OSDMark::Success);
             } else {
-                g_osd.EndPersistentTask(hwnd, AppStrings::g.OSD_SrFailed, true, D2D1::ColorF(1.0f, 0.3f, 0.3f), 3000);
+                g_osd.EndPersistentTask(hwnd, AppStrings::g.OSD_SrFailed, true, D2D1::ColorF(1.0f, 0.3f, 0.3f), 3000, OSDMark::Failure);
             }
         } else {
-            g_osd.EndPersistentTask(hwnd, AppStrings::g.OSD_SrFailed, true, D2D1::ColorF(1.0f, 0.3f, 0.3f), 3000);
+            g_osd.EndPersistentTask(hwnd, AppStrings::g.OSD_SrFailed, true, D2D1::ColorF(1.0f, 0.3f, 0.3f), 3000, OSDMark::Failure);
         }
         return 0;
     }
@@ -13531,13 +13531,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                        modelDisplayName.c_str(),
                        res->totalFrames,
                        res->durationMs / 1000.0);
-            g_osd.EndPersistentTask(hwnd, msg, false, D2D1::ColorF(0.4f, 1.0f, 0.4f), 3000);
+            g_osd.EndPersistentTask(hwnd, msg, false, D2D1::ColorF(0.4f, 1.0f, 0.4f), 3000, OSDMark::Success);
         } else {
             if (res->wasPlayingBeforeSr && primaryPane.resource.animator) {
                 g_animPlaying = true;
                 SyncAnimationPlaybackTimer(hwnd, primaryPane.resource);
             }
-            g_osd.EndPersistentTask(hwnd, AppStrings::g.OSD_SrFailed, true, D2D1::ColorF(1.0f, 0.3f, 0.3f), 3000);
+            g_osd.EndPersistentTask(hwnd, AppStrings::g.OSD_SrFailed, true, D2D1::ColorF(1.0f, 0.3f, 0.3f), 3000, OSDMark::Failure);
         }
         return 0;
     }
@@ -20714,12 +20714,12 @@ void OnPaint(HWND hwnd) {
             OSDPosition activePos = OSDPosition::Bottom;
             bool isCompare = false;
 
-            g_osd.GetActiveState(activeMsg, activeProg, activeColor, activePos, isCompare);
+            const auto mark = g_osd.GetActiveState(activeMsg, activeProg, activeColor, activePos, isCompare);
 
             if (isCompare) {
                 g_uiRenderer->SetCompareOSD(g_osd.MessageLeft, g_osd.MessageRight, 1.0f, activeColor);
             } else {
-                g_uiRenderer->SetOSD(activeMsg, 1.0f, activeColor, activePos, activeProg);
+                g_uiRenderer->SetOSD(activeMsg, 1.0f, activeColor, activePos, activeProg, mark);
             }
         } else {
             g_uiRenderer->SetOSD(L"", 0);
