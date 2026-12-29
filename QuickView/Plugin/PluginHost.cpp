@@ -332,6 +332,13 @@ std::wstring PluginHost::ResolveEffectiveSrPluginPath(std::wstring* pOutRelative
     return absConfigured;
 }
 
+// Menu availability must not load the DLL or initialize its GPU backend.
+bool PluginHost::HasSrPluginFile() const {
+    const auto path = ResolveEffectiveSrPluginPath();
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
 PluginInstallState PluginHost::GetSrPluginInstallState() const {
     std::lock_guard<std::recursive_mutex> lock(m_srMutex);
     if (m_installCacheValid && !m_cachedResolvedPath.empty()) {

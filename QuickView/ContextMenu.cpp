@@ -36,8 +36,8 @@ void ShowContextMenu(HWND hwnd, POINT pt, bool hasImage, bool needsExtensionFix,
         return menuStrings.Store(s);
     };
 
-    bool isSrAvailable = (QuickView::PluginHost::Instance().GetSrPluginInstallState() != QuickView::PluginInstallState::NotInstalled) &&
-                         QuickView::PluginHost::Instance().IsSrPluginEnabled();
+    const auto& plugins = QuickView::PluginHost::Instance();
+    const bool isSrAvailable = hasImage && plugins.IsSrPluginEnabled() && plugins.HasSrPluginFile();
 
     // ========================================================
     // Top Action Row (4 buttons)
@@ -165,9 +165,6 @@ void ShowContextMenu(HWND hwnd, POINT pt, bool hasImage, bool needsExtensionFix,
         proofItems.push_back(MI::Check(IDM_SOFT_PROOF_TOGGLE, AppStrings::g.Context_SoftProofing, enableSoftProofing));
         proofItems.push_back(MI::Sep());
 
-        extern std::vector<std::wstring>& GetSystemIccProfiles();
-        auto& profiles = GetSystemIccProfiles();
-
         if (!g_config.CustomSoftProofProfile.empty()) {
             std::wstring name = g_config.CustomSoftProofProfile.substr(
                 g_config.CustomSoftProofProfile.find_last_of(L"/\\") + 1);
@@ -176,12 +173,16 @@ void ShowContextMenu(HWND hwnd, POINT pt, bool hasImage, bool needsExtensionFix,
             proofItems.push_back(MI::Sep());
         }
 
-        for (int i = 0; i < (int)profiles.size(); i++) {
-            std::wstring fn = profiles[i].substr(profiles[i].find_last_of(L"/\\") + 1);
-            bool sel = (softProofProfilePath == profiles[i]);
-            proofItems.push_back(MI::Check(IDM_SOFT_PROOF_BASE + i, cacheStr(fn), sel));
-        }
         items.push_back(MI::Sub(cacheStr(proofLabel), GeekIcons::SoftProof, std::move(proofItems)).Checked(enableSoftProofing));
+        items.back().populateSubmenu = [softProofProfilePath](std::vector<MI>& children, LinearWideStringPool& strings) {
+            extern std::vector<std::wstring>& GetSystemIccProfiles();
+            const auto& profiles = GetSystemIccProfiles();
+            for (int i = 0; i < static_cast<int>(profiles.size()); ++i) {
+                const auto& path = profiles[i];
+                const auto name = path.substr(path.find_last_of(L"/\\") + 1);
+                children.push_back(MI::Check(IDM_SOFT_PROOF_BASE + i, strings.Store(name), softProofProfilePath == path));
+            }
+        };
     }
 
     // --- Wallpaper Submenu ---

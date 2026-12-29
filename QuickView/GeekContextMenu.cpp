@@ -339,11 +339,7 @@ LRESULT GeekContextMenu::HandleMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_PAINT: {
         ValidateRect(hwnd, nullptr);
-        if (m_animating) {
-            TickAnimation();
-        } else {
-            RenderAndUI();
-        }
+        RenderAndUI();
         return 0;
     }
     case WM_ERASEBKGND:
@@ -355,7 +351,6 @@ LRESULT GeekContextMenu::HandleMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return DefWindowProcW(hwnd, msg, TRUE, lp);
 
     case WM_MOUSEMOVE: {
-        if (m_animating) TickAnimation();
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         ClientToScreen(hwnd, &pt);
         GetRoot()->OnMouseMove(pt);
@@ -512,8 +507,7 @@ void GeekContextMenu::CreateResources() {
     HRESULT hr = DCompositionCreateDevice2(dxgiDevice.Get(), IID_PPV_ARGS(&m_dcompDevice));
     if (FAILED(hr) || !m_dcompDevice) return;
 
-    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                        reinterpret_cast<IUnknown**>(m_dwFactory.GetAddressOf()));
+    m_dwFactory = g_pRenderEngine->GetDWriteFactory();
     if (!m_dwFactory) return;
 
     hr = d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &m_d2dContext);
@@ -540,7 +534,6 @@ void GeekContextMenu::CreateResources() {
     if (FAILED(hr)) return;
 
     m_dcompVisual->SetContent(m_dcompSurface.Get());
-    m_dcompDevice->Commit();
 
     const bool isWin11 = SystemInfo::IsWindows11OrGreater();
     const wchar_t* mainFontFamily = UiFont::Family(isWin11 ? L"Segoe UI Variable Small" : L"Segoe UI");
@@ -703,11 +696,17 @@ SIZE GeekContextMenu::GetWindowSize() const {
 // ============================================================
 void GeekContextMenu::Paint() { RenderAndUI(); }
 
+float GeekContextMenu::ActionRadius() const {
+    // Follow the DWM radius even when the user overrides the menu scale.
+    // A full inset leaves the action row almost square at the default padding.
+    return GetDwmCornerRadiusDIP() * 0.5625f;
+}
+
 void GeekContextMenu::RenderCapsule() {
     if (m_actions.empty() || !m_capsuleBrush) return;
     float pad = MENU_PAD;
     D2D1_RECT_F capsR = D2D1::RectF(pad, pad, m_menuW - pad, m_actionRowH - 2);
-    float cr = 8.0f;
+    const float cr = ActionRadius();
     D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(capsR, cr, cr);
     m_d2dContext->FillRoundedRectangle(rr, m_capsuleBrush.Get());
     if (m_capsuleBorderBrush)
@@ -733,7 +732,7 @@ void GeekContextMenu::RenderActionRow() {
         D2D1_RECT_F r = btn.hitRect;
 
         if (i == m_hoverAction && btn.isEnabled) {
-            D2D1_ROUNDED_RECT hr = D2D1::RoundedRect(r, 6, 6);
+            D2D1_ROUNDED_RECT hr = D2D1::RoundedRect(r, ActionRadius(), ActionRadius());
             if (btn.isDanger)
                 m_d2dContext->FillRoundedRectangle(hr, m_dangerBrush.Get());
             else
@@ -1040,7 +1039,11 @@ void GeekContextMenu::OpenSubmenu(int index) {
 
     RECT selfRc;
     GetWindowRect(m_hwnd, &selfRc);
-    const auto& item = m_items[index];
+    auto& item = m_items[index];
+    if (item.populateSubmenu) {
+        item.populateSubmenu(item.submenu, m_stringCache);
+        item.populateSubmenu = {};
+    }
     int sx = selfRc.right - static_cast<int>(4 * m_scale);
     float itemBodyY = item.hitRect.top - m_scrollOffset;
     int sy = selfRc.top + static_cast<int>((m_bodyStartY + itemBodyY) * m_scale) - static_cast<int>(4 * m_scale);
@@ -1116,23 +1119,12 @@ void GeekContextMenu::TickAnimation() {
         m_animating = false;
         KillTimer(m_hwnd, TIMER_ANIM);
     }
-    RenderAndUI();
+    // Only the HWND position and visual opacity change during the slide.
+    ApplyAnimation();
+    if (m_dcompDevice) m_dcompDevice->Commit();
 }
 
-// ============================================================
-// Unified render path (DComp surface + DWM backdrop underneath)
-// ============================================================
-void GeekContextMenu::RenderAndUI() {
-    if (!m_d2dContext || !m_hwnd || !m_dcompSurface || !m_dcompDevice)
-        return;
-
-    RECT rc;
-    GetClientRect(m_hwnd, &rc);
-    int width = rc.right - rc.left;
-    int height = rc.bottom - rc.top;
-    if (width <= 0 || height <= 0)
-        return;
-
+void GeekContextMenu::ApplyAnimation() {
     float easeT = 1.0f;
     if (m_animating) {
         easeT = 1.0f - std::pow(1.0f - m_animT, 3.0f);
@@ -1151,6 +1143,23 @@ void GeekContextMenu::RenderAndUI() {
             v3->SetOpacity(visualOpacity);
         }
     }
+}
+
+// ============================================================
+// Unified render path (DComp surface + DWM backdrop underneath)
+// ============================================================
+void GeekContextMenu::RenderAndUI() {
+    if (!m_d2dContext || !m_hwnd || !m_dcompSurface || !m_dcompDevice)
+        return;
+
+    RECT rc;
+    GetClientRect(m_hwnd, &rc);
+    int width = rc.right - rc.left;
+    int height = rc.bottom - rc.top;
+    if (width <= 0 || height <= 0)
+        return;
+
+    ApplyAnimation();
 
     ComPtr<IDXGISurface> dxgiSurface;
     POINT offset = {};

@@ -1726,8 +1726,7 @@ CRenderEngine::~CRenderEngine() {
   // ComPtr automatically releases resources
 }
 
-HRESULT CRenderEngine::Initialize(HWND hwnd) {
-  m_hwnd = hwnd;
+HRESULT CRenderEngine::Initialize() {
 
   HRESULT hr = S_OK;
 

@@ -49,6 +49,17 @@ protected:
     }
 };
 
+TEST_F(PluginHostTests, MenuProbeChecksPresenceWithoutRequiringValidPlugin) {
+    auto& host = QuickView::PluginHost::Instance();
+    // Use the fixture's INI as an existing file that cannot be a valid plugin.
+    ASSERT_TRUE(WritePrivateProfileStringW(L"SuperResolution", L"SrPluginPath",
+                                          m_tempIniPath.c_str(), m_tempIniPath.c_str()));
+    host.LoadConfig(m_tempIniPath.c_str());
+    EXPECT_TRUE(host.HasSrPluginFile());
+    ASSERT_TRUE(DeleteFileW(m_tempIniPath.c_str()));
+    EXPECT_FALSE(host.HasSrPluginFile());
+}
+
 // 1. Test INI Configuration persistence
 TEST_F(PluginHostTests, ConfigPersistence) {
     auto& host = QuickView::PluginHost::Instance();
