@@ -58,6 +58,11 @@ std::vector<float> CalculateSegmentWidths(
     float totalW,
     float uiScale);
 
+// Center the icon and its caption as one group, including translated labels.
+void DrawCenteredLabel(ID2D1DeviceContext* dc, IDWriteFactory* factory, IDWriteTextFormat* format,
+                       float uiScale, const D2D1_RECT_F& rect, Icons::IconGlyph icon,
+                       std::wstring_view text, ID2D1Brush* brush, ButtonState state = ButtonState::Normal);
+
 // 1. Unified Pill Button
 void DrawPillButton(
     ID2D1DeviceContext* dc,
@@ -68,7 +73,8 @@ void DrawPillButton(
     IDWriteTextFormat* textFormat,
     float uiScale,
     const WidgetPalette& palette,
-    const GeekIcons::VectorIcon* icon = nullptr);
+    const GeekIcons::VectorIcon* icon = nullptr,
+    float iconRotation = 0.0f);
 
 // 2. Segmented Pill Button Group (Flush segment with full top-to-bottom dividers)
 void DrawSegmentGroup(
@@ -150,7 +156,8 @@ void DrawPillComboBox(
     IDWriteTextFormat* textFormat,
     float uiScale,
     const WidgetPalette& palette,
-    IDWriteFactory* dwriteFactory = nullptr);
+    IDWriteFactory* dwriteFactory = nullptr,
+    Icons::IconGlyph icon = nullptr);
 
 // 5.1 Universal Marquee Clipped Text with Smooth Hover Auto-Scroll
 void DrawMarqueeText(
@@ -162,7 +169,8 @@ void DrawMarqueeText(
     IDWriteTextFormat* textFormat,
     ID2D1Brush* brush,
     float uiScale,
-    IDWriteFactory* dwriteFactory = nullptr);
+    IDWriteFactory* dwriteFactory = nullptr,
+    Icons::IconGlyph icon = nullptr);
 
 // 5.2 Track whether any DrawMarqueeText call in the current render pass has overflowing hovered text
 void BeginMarqueePass();
@@ -173,7 +181,6 @@ void DrawResetButton(
     ID2D1DeviceContext* dc,
     const D2D1_RECT_F& rect,
     bool isHovered,
-    IDWriteTextFormat* textFormat,
     float uiScale,
     const WidgetPalette& palette);
 
@@ -193,7 +200,7 @@ void DrawCircleCheckbox(
     float uiScale,
     const WidgetPalette& palette);
 
-// 9. Pure Vector Sharp Lock Icon (0 font dependency, zero mojibake risk)
+// 9. Aspect ratio lock
 void DrawLockIcon(
     ID2D1DeviceContext* dc,
     const D2D1_RECT_F& rect,

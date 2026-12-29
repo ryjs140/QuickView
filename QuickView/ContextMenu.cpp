@@ -73,17 +73,17 @@ void ShowContextMenu(HWND hwnd, POINT pt, bool hasImage, bool needsExtensionFix,
         UndoType lastType = g_undoManager.GetLastActionType();
         if (lastType == UndoType::Rename) undoStr = AppStrings::g.Context_UndoRename;
         else if (lastType == UndoType::Transform) undoStr = AppStrings::g.Context_UndoTransform;
-        items.push_back(MI::Normal(IDM_UNDO, undoStr, nullptr, getHK(HotkeyAction::Undo)));
+        items.push_back(MI::Normal(IDM_UNDO, undoStr, GeekIcons::Undo, getHK(HotkeyAction::Undo)));
     }
     
     items.push_back(MI::Sep());
 
     // --- Transform Submenu ---
     items.push_back(MI::Sub(AppStrings::g.Context_Transform, GeekIcons::Transform, {
-        MI::Normal(IDM_ROTATE_CW, AppStrings::g.Context_RotateCW, nullptr, getHK(HotkeyAction::RotateCW)),
-        MI::Normal(IDM_ROTATE_CCW, AppStrings::g.Context_RotateCCW, nullptr, getHK(HotkeyAction::RotateCCW)),
-        MI::Normal(IDM_FLIP_H, AppStrings::g.Context_FlipH, nullptr, getHK(HotkeyAction::FlipH)),
-        MI::Normal(IDM_FLIP_V, AppStrings::g.Context_FlipV, nullptr, getHK(HotkeyAction::FlipV)),
+        MI::Normal(IDM_ROTATE_CW, AppStrings::g.Context_RotateCW, GeekIcons::Transform, getHK(HotkeyAction::RotateCW)),
+        MI::Normal(IDM_ROTATE_CCW, AppStrings::g.Context_RotateCCW, GeekIcons::RotateLeft, getHK(HotkeyAction::RotateCCW)),
+        MI::Normal(IDM_FLIP_H, AppStrings::g.Context_FlipH, GeekIcons::Flip, getHK(HotkeyAction::FlipH)),
+        MI::Normal(IDM_FLIP_V, AppStrings::g.Context_FlipV, GeekIcons::Flip, getHK(HotkeyAction::FlipV)).Rotated(90.0f),
     }).Enabled(hasImage));
 
     // --- View Submenu ---
@@ -91,7 +91,7 @@ void ShowContextMenu(HWND hwnd, POINT pt, bool hasImage, bool needsExtensionFix,
         std::vector<MI> viewItems;
         viewItems.push_back(MI::Check(IDM_COMPARE_MODE, AppStrings::g.Context_CompareMode, isCompareMode, GeekIcons::Compare, getHK(HotkeyAction::ToggleCompare)).Enabled(isCompareMode || hasImage));
         bool isOverlay = (g_runtime.OverlayModeState != OverlayState::Normal);
-        viewItems.push_back(MI::Check(IDM_OVERLAY_MODE, AppStrings::g.Context_OverlayMode, isOverlay, GeekIcons::Eye, getHK(HotkeyAction::ToggleOverlay)));
+        viewItems.push_back(MI::Check(IDM_OVERLAY_MODE, AppStrings::g.Context_OverlayMode, isOverlay, GeekIcons::Overlay, getHK(HotkeyAction::ToggleOverlay)));
         viewItems.push_back(MI::Sep());
         viewItems.push_back(MI::Normal(IDM_ZOOM_100, AppStrings::g.Context_ActualSize, nullptr, getHK(HotkeyAction::Zoom100)));
         viewItems.push_back(MI::Normal(IDM_ZOOM_FIT, AppStrings::g.Context_FitToScreen, nullptr, getHK(HotkeyAction::ZoomFit)));
@@ -223,7 +223,7 @@ void ShowContextMenu(HWND hwnd, POINT pt, bool hasImage, bool needsExtensionFix,
 
     // --- Settings Group ---
     items.push_back(MI::Normal(IDM_SETTINGS, AppStrings::g.Context_Settings, GeekIcons::Settings));
-    items.push_back(MI::Normal(IDM_EXIT, AppStrings::g.Context_Exit, GeekIcons::Exit, L"MButton"));
+    items.push_back(MI::Normal(IDM_EXIT, AppStrings::g.Context_Exit, GeekIcons::Close, L"MButton"));
 
     // ========================================================
     // Show the Geek Glass menu
@@ -237,7 +237,7 @@ void ShowContextMenu(HWND hwnd, POINT pt, bool hasImage, bool needsExtensionFix,
 void ShowGalleryContextMenu(HWND hwnd, POINT pt) {
     std::vector<MI> items;
     items.push_back(MI::Normal(IDM_GALLERY_OPEN_COMPARE, AppStrings::g.Context_GalleryOpenCompare, GeekIcons::Compare));
-    items.push_back(MI::Normal(IDM_GALLERY_OPEN_NEW_WINDOW, AppStrings::g.Context_GalleryOpenNewWindow, GeekIcons::Open));
+    items.push_back(MI::Normal(IDM_GALLERY_OPEN_NEW_WINDOW, AppStrings::g.Context_GalleryOpenNewWindow, GeekIcons::NewWindow));
     items.push_back(MI::Sep());
     items.push_back(MI::Normal(IDM_GALLERY_DELETE, AppStrings::g.Context_Delete, GeekIcons::Delete));
 

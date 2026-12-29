@@ -120,7 +120,6 @@ private:
     ComPtr<IDWriteTextFormat> m_fontItem;
     ComPtr<IDWriteTextFormat> m_fontDetail;
     ComPtr<IDWriteTextFormat> m_fontBadge;
-    ComPtr<IDWriteTextFormat> m_fontIcon;
 
     ComPtr<ID2D1CommandList> m_bgCmdList;
     D2D1_MATRIX_3X2_F m_bgTransform = D2D1::Matrix3x2F::Identity();

@@ -509,6 +509,7 @@ add_executable(QuickViewTests
     tests/PhotoSeekTests.cpp
     tests/SvgNeedsFallbackTests.cpp
     tests/MetafileCodecTests.cpp
+    tests/GeekIconTests.cpp
     tests/GeekWidgetsTests.cpp
     tests/PluginHostTests.cpp
     tests/RatingMetadataTests.cpp

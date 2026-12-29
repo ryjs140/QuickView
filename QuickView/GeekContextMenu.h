@@ -106,6 +106,7 @@ struct GeekMenuItem {
     const wchar_t* shortcut = nullptr;
     GeekIcons::IconGlyph iconGlyph = nullptr;
     bool isEnabled = true;
+    float iconRotation = 0.0f;
     bool isChecked = false;
     bool isDanger = false;       // Red hover (Delete button)
     std::vector<GeekMenuItem> submenu;
@@ -138,6 +139,7 @@ struct GeekMenuItem {
         return m;
     }
     GeekMenuItem& Enabled(bool e) { isEnabled = e; return *this; }
+    GeekMenuItem& Rotated(float degrees) { iconRotation = degrees; return *this; }
     GeekMenuItem& Checked(bool c) { isChecked = c; return *this; }
 };
 
@@ -292,7 +294,9 @@ private:
     static constexpr float ACTION_BUTTON_H = 36.0f;
     static constexpr float ITEM_H       = 36.0f;
     static constexpr float SEP_H        = 9.0f;
-    static constexpr float ICON_SIZE    = 16.0f;
+    // Keep the original slot and text/separator anchors; Bold has built-in margins.
+    static constexpr float ICON_SLOT    = 16.0f;
+    static constexpr float ICON_SIZE    = 18.0f;
     static constexpr float CORNER_R     = 8.0f; // DWMWCP_ROUND at the monitor DPI
     static constexpr float ITEM_INSET   = 4.0f;
     static constexpr float ROW_PAD_Y    = 1.0f;

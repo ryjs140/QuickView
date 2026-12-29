@@ -552,8 +552,9 @@ std::wstring UIRenderer::MakeEndEllipsis(float maxWidth, std::wstring_view text,
     return std::wstring(text.substr(0, lo)) + L"...";
 }
 
-void UIRenderer::SetOSD(const std::wstring& text, float opacity, D2D1_COLOR_F color, OSDPosition pos, float progress) {
+void UIRenderer::SetOSD(const std::wstring& text, float opacity, D2D1_COLOR_F color, OSDPosition pos, float progress, OSDMark mark) {
     m_osdText = text;
+    m_osdMark = mark;
     m_osdOpacity = opacity;
     m_osdColor = color;
     m_osdPos = pos;
@@ -1426,11 +1427,11 @@ void UIRenderer::RenderDynamicLayer(ID2D1DeviceContext* dc, HWND hwnd) {
                 D2D1_RECT_F shadowRect = D2D1::RectF(iconRect.left + shadowOffset, iconRect.top + shadowOffset, iconRect.right + shadowOffset, iconRect.bottom + shadowOffset);
                 float oldBlackOpacity = m_blackBrush->GetOpacity();
                 m_blackBrush->SetOpacity(0.45f);
-                QuickView::UI::GeekIconRenderer::DrawVectorIcon(dc, GeekIcons::GalleryVector, shadowRect, m_blackBrush.Get());
+                QuickView::UI::GeekIconRenderer::DrawVectorIcon(dc, *Icons::Gallery, shadowRect, m_blackBrush.Get());
                 m_blackBrush->SetOpacity(oldBlackOpacity);
 
                 // Draw main icon
-                QuickView::UI::GeekIconRenderer::DrawVectorIcon(dc, GeekIcons::GalleryVector, iconRect, pIconBrush);
+                QuickView::UI::GeekIconRenderer::DrawVectorIcon(dc, *Icons::Gallery, iconRect, pIconBrush);
             }
             
             m_accentBrush->SetColor(oldAccentColor);
@@ -1567,7 +1568,10 @@ void UIRenderer::DrawOSD(ID2D1DeviceContext* dc, HWND hwnd) {
 
     if (m_osdText.empty()) return;
 
-    // Standard OSD Drawing
+    // Keep status artwork independent of localized messages and file names.
+    const auto mark = m_osdMark == OSDMark::Success ? Icons::Check :
+        (m_osdMark == OSDMark::Failure ? Icons::Close : nullptr);
+    const float markWidth = mark ? 22.0f * s : 0.0f;
     float paddingV = 10.0f * s;
     
     ComPtr<IDWriteTextLayout> textLayout;
@@ -1592,7 +1596,7 @@ void UIRenderer::DrawOSD(ID2D1DeviceContext* dc, HWND hwnd) {
         textLayout->GetMetrics(&metrics);
         toastH = metrics.height + paddingV * 2.0f;
         paddingH = std::max(24.0f * s, toastH * 0.55f);
-        toastW = metrics.width + paddingH * 2.0f;
+        toastW = metrics.width + paddingH * 2.0f + markWidth;
     }
 
     float pillRadius = toastH * 0.5f;
@@ -1664,7 +1668,11 @@ void UIRenderer::DrawOSD(ID2D1DeviceContext* dc, HWND hwnd) {
     }
     
     if (textLayout && textBrush) {
-        dc->DrawTextLayout(D2D1::Point2F(x + paddingH, y + paddingV), textLayout.Get(), textBrush.Get());
+        if (mark) {
+            const auto slot = D2D1::RectF(x + paddingH, y, x + paddingH + 18.0f * s, y + toastH);
+            QuickView::UI::GeekIconRenderer::DrawCentered(dc, mark, slot, 18.0f * s, textBrush.Get());
+        }
+        dc->DrawTextLayout(D2D1::Point2F(x + paddingH + markWidth, y + paddingV), textLayout.Get(), textBrush.Get());
     }
 
     // [Glow Progress Underline] Inset 2px luminous sleek progress bar at the bottom inner edge of OSD pill
@@ -2199,16 +2207,8 @@ void UIRenderer::DrawWindowControls(ID2D1DeviceContext* dc, HWND hwnd) {
     dc->CreateSolidColorBrush(QuickView::UI::Theme::GetThemePalette().accentText, &accentBrush);
     
     auto DrawIcon = [&](Icons::IconGlyph icon, D2D1_RECT_F rect, ID2D1Brush* brush, float iconScale) {
-        if (!icon) return;
-        const float w = rect.right - rect.left;
-        const float h = rect.bottom - rect.top;
-        const float side = (std::min)(w, h) * iconScale;
-        const float cx = (rect.left + rect.right) * 0.5f;
-        const float cy = (rect.top + rect.bottom) * 0.5f;
-        D2D1_RECT_F iconRect = D2D1::RectF(cx - side * 0.5f, cy - side * 0.5f, cx + side * 0.5f, cy + side * 0.5f);
-        
-        // Zero-cost abstraction: direct rendering without 4-way shadow
-        QuickView::UI::GeekIconRenderer::DrawVectorIcon(dc, *icon, iconRect, brush);
+        const float side = (std::min)(rect.right - rect.left, rect.bottom - rect.top) * iconScale;
+        QuickView::UI::GeekIconRenderer::DrawCentered(dc, icon, rect, side, brush);
     };
     
     Icons::IconGlyph pinIcon = m_pinActive ? Icons::Unpin : Icons::Pin;
@@ -2222,7 +2222,7 @@ void UIRenderer::DrawWindowControls(ID2D1DeviceContext* dc, HWND hwnd) {
     ComPtr<ID2D1SolidColorBrush> whiteBrush;
     dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &whiteBrush);
     ID2D1Brush* closeBrush = (m_winCtrlHover == 0) ? whiteBrush.Get() : foregroundBrush.Get();
-    DrawIcon(Icons::ExitToolbar, closeRect, closeBrush, 0.43f);
+    DrawIcon(Icons::Close, closeRect, closeBrush, 0.43f);
     if (useLayer) dc->PopLayer();
 }
 
@@ -3184,7 +3184,8 @@ D2D1_SIZE_F UIRenderer::GetRequiredInfoPanelSize() const {
         const float baseWidth = (GRID_ICON_WIDTH + GRID_LABEL_WIDTH + GRID_PADDING) * s;
         for (const auto& row : rows) {
             float rowWidth = baseWidth + MeasureTextWidth(row.valueMain) + 16.0f * s;
-            if (!row.valueSub.empty()) rowWidth += MeasureTextWidth(row.valueSub) + 16.0f * s;
+            if (row.trailingIcon) rowWidth += 16.0f * s;
+            else if (!row.valueSub.empty()) rowWidth += MeasureTextWidth(row.valueSub) + 16.0f * s;
             width = (std::max)(width, rowWidth);
         }
         width = (std::clamp)(width, 220.0f * s, 430.0f * s);
@@ -3308,7 +3309,7 @@ UIRenderer::TooltipInfo UIRenderer::GetTooltipInfo(std::wstring_view label) cons
 }
 
 static void PushInfoRow(std::vector<InfoRow>& rows,
-                        const wchar_t* icon,
+                        Icons::IconGlyph icon,
                         const wchar_t* label,
                         std::wstring_view valueMain,
                         std::wstring_view valueSub = {},
@@ -3357,24 +3358,22 @@ std::vector<InfoRow> UIRenderer::BuildGridRows(const CImageLoader::ImageMetadata
         swprintf_s(srBadge, L" \u2605%.0fx", metadata.SrScale);
         filename += srBadge;
     }
-    PushInfoRow(rows, L"\U0001F4C4", L"File", filename, {}, filename, TruncateMode::MiddleEllipsis, true);
+    PushInfoRow(rows, Icons::Document, L"File", filename, {}, filename, TruncateMode::MiddleEllipsis, true);
 
     // Position: Folder progress (e.g. 33/999) (Disabled in compare mode via showAdvanced flag)
     if (!showAdvanced) {
         if (positionIndex >= 0 && positionTotal > 0) {
             wchar_t progBuf[64];
             swprintf_s(progBuf, L"%d/%zu", positionIndex + 1, positionTotal);
-            PushInfoRow(rows, L"\U0001F4C1", L"Position", progBuf);
+            PushInfoRow(rows, Icons::Folder, L"Position", progBuf);
         } else if (g_navigator.Count() > 0) {
             wchar_t progBuf[64];
             swprintf_s(progBuf, L"%d/%zu", g_navigator.Index() + 1, g_navigator.Count());
-            PushInfoRow(rows, L"\U0001F4C1", L"Position", progBuf);
+            PushInfoRow(rows, Icons::Folder, L"Position", progBuf);
         }
     }
     
-    // [Ratings] Star rating, read off the decode pipeline by RatingStore; the
-    // row only appears once that background read has landed. Icon: glowing
-    // star is taken by HDR, so the plain star (U+2B50) marks this row.
+    // [Ratings] Star rating, read off the decode pipeline by RatingStore.
     // Shown as soon as the read has landed, unrated included, so that enabling
     // the item does not make the row appear and vanish from photo to photo.
     if (const auto rating = g_ratingStore.TryGet(FileNavigator::PathToImageID(imagePath))) {
@@ -3404,12 +3403,10 @@ std::vector<InfoRow> UIRenderer::BuildGridRows(const CImageLoader::ImageMetadata
             full += L" ";
             full += detail;
         }
-        PushInfoRow(rows, L"\u2B50", L"Rating", stars, detail, full);
+        PushInfoRow(rows, Icons::Star, L"Rating", stars, detail, full);
     }
 
-    // [RAW+JPEG Pairing] Hidden RAW sibling of this photo. Icon: link
-    // (U+1F517) = "file paired with this photo"; the film-frames icon is
-    // already taken by the Format row.
+    // [RAW+JPEG Pairing] Hidden RAW sibling of this photo.
     if (const auto* pairedRaw = g_navigator.GetPairedRaw(FileNavigator::PathToImageID(imagePath))) {
         std::wstring rawName = pairedRaw->path.substr(pairedRaw->path.find_last_of(L"\\/") + 1);
         wchar_t rawSizeBuf[32] = L"";
@@ -3418,7 +3415,7 @@ std::vector<InfoRow> UIRenderer::BuildGridRows(const CImageLoader::ImageMetadata
         } else if (pairedRaw->size > 0) {
             swprintf_s(rawSizeBuf, L"%I64u KB", pairedRaw->size / 1024);
         }
-        PushInfoRow(rows, L"\U0001F517", L"RAW", rawName, rawSizeBuf, rawName, TruncateMode::MiddleEllipsis);
+        PushInfoRow(rows, Icons::Link, L"RAW", rawName, rawSizeBuf, rawName, TruncateMode::MiddleEllipsis);
     } else if (std::wstring rendered = g_navigator.GetResolvedPath(imagePath); rendered != imagePath) {
         std::wstring rname = rendered.substr(rendered.find_last_of(L"\\/") + 1);
         const wchar_t* rlabel = L"Pair";
@@ -3451,7 +3448,7 @@ std::vector<InfoRow> UIRenderer::BuildGridRows(const CImageLoader::ImageMetadata
             swprintf_s(rSizeBuf, L"%.2f KB", rsize / 1024.0);
         }
         std::wstring rawPairMain = std::wstring(L"[") + rlabel + L"] " + rname;
-        PushInfoRow(rows, L"\U0001F517", L"RAW", rawPairMain, rSizeBuf, rawPairMain, TruncateMode::MiddleEllipsis);
+        PushInfoRow(rows, Icons::Link, L"RAW", rawPairMain, rSizeBuf, rawPairMain, TruncateMode::MiddleEllipsis);
     }
 
     // Row 2: Dimensions + Megapixels
@@ -3484,7 +3481,7 @@ std::vector<InfoRow> UIRenderer::BuildGridRows(const CImageLoader::ImageMetadata
         } else {
             swprintf_s(mpBuf, L"(%.1fMP)@%d%%", megapixels, GetCurrentZoomPercent());
         }
-        PushInfoRow(rows, L"\U0001F4D0", L"Size", dimBuf, mpBuf);
+        PushInfoRow(rows, Icons::Ruler, L"Size", dimBuf, mpBuf);
     }
 
     // Row 3: File Size
@@ -3498,11 +3495,11 @@ std::vector<InfoRow> UIRenderer::BuildGridRows(const CImageLoader::ImageMetadata
         } else {
             swprintf_s(sizeBuf, L"%llu B", bytes);
         }
-        PushInfoRow(rows, L"\U0001F4BE", L"Disk", sizeBuf);
+        PushInfoRow(rows, Icons::Disk, L"Disk", sizeBuf);
     }
 
     if (!metadata.Date.empty()) {
-        PushInfoRow(rows, L"\U0001F4C5", L"Date", metadata.Date, {}, {}, TruncateMode::EndEllipsis);
+        PushInfoRow(rows, Icons::Calendar, L"Date", metadata.Date, {}, {}, TruncateMode::EndEllipsis);
     }
 
     if (!metadata.Make.empty() || !metadata.Model.empty()) {
@@ -3511,7 +3508,7 @@ std::vector<InfoRow> UIRenderer::BuildGridRows(const CImageLoader::ImageMetadata
             if (!camera.empty()) camera += L" ";
             camera += metadata.Model;
         }
-        PushInfoRow(rows, L"\U0001F4F7", L"Camera", camera, {}, camera, TruncateMode::EndEllipsis);
+        PushInfoRow(rows, Icons::Camera, L"Camera", camera, {}, camera, TruncateMode::EndEllipsis);
     }
 
     if (!metadata.ISO.empty() || !metadata.Aperture.empty() || !metadata.Shutter.empty()) {
@@ -3526,13 +3523,13 @@ std::vector<InfoRow> UIRenderer::BuildGridRows(const CImageLoader::ImageMetadata
         }
         appendExp(metadata.Aperture);
         appendExp(metadata.Shutter);
-        PushInfoRow(rows, L"\U000026A1", L"Exp", exp, metadata.ExposureBias,
+        PushInfoRow(rows, Icons::Lightning, L"Exp", exp, metadata.ExposureBias,
                     metadata.ExposureBias.empty() ? exp : (exp + L" " + metadata.ExposureBias),
                     TruncateMode::EndEllipsis);
     }
 
     if (!metadata.Lens.empty()) {
-        PushInfoRow(rows, L"\U0001F52D", L"Lens", metadata.Lens, {}, metadata.Lens, TruncateMode::EndEllipsis);
+        PushInfoRow(rows, Icons::Aperture, L"Lens", metadata.Lens, {}, metadata.Lens, TruncateMode::EndEllipsis);
     }
 
     if (!metadata.Focal.empty()) {
@@ -3540,7 +3537,7 @@ std::vector<InfoRow> UIRenderer::BuildGridRows(const CImageLoader::ImageMetadata
         if (!metadata.Focal35mm.empty() && !metadata.Focal.contains(metadata.Focal35mm)) {
             focalSub = metadata.Focal35mm;
         }
-        PushInfoRow(rows, L"\U0001F3AF", L"Focal", metadata.Focal, focalSub);
+        PushInfoRow(rows, Icons::Focus, L"Focal", metadata.Focal, focalSub);
     }
 
     {
@@ -3570,7 +3567,7 @@ std::vector<InfoRow> UIRenderer::BuildGridRows(const CImageLoader::ImageMetadata
             if (metadata.HasEmbeddedColorProfile.has_value()) {
                 colorText += (*metadata.HasEmbeddedColorProfile) ? L" [ICC]" : L" (Untagged)";
             }
-            PushInfoRow(rows, L"\U0001F3A8", L"Profile", colorText);
+            PushInfoRow(rows, Icons::Color, L"Profile", colorText);
         }
     }
 
@@ -3586,22 +3583,22 @@ std::vector<InfoRow> UIRenderer::BuildGridRows(const CImageLoader::ImageMetadata
         }
 
         if (!hdrSummary.empty() || !hdrDetailTooltip.empty()) {
-            PushInfoRow(rows, L"\U0001F31F", L"HDR",
+            PushInfoRow(rows, Icons::Sun, L"HDR",
                 hdrSummary.empty() ? std::wstring_view(L"Metadata") : std::wstring_view(hdrSummary),
                 g_runtime.ShowHdrDetailsExpanded ? std::wstring_view{} : std::wstring_view(hdrSummaryDetail),
                 hdrSummary + (hdrDetailTooltip.empty() ? L"" : L"\n" + hdrDetailTooltip),
                 TruncateMode::EndEllipsis);
         }
-        PushInfoRow(rows, L"\U0001F9EA", L"HDR Pro",
+        PushInfoRow(rows, Icons::Advanced, L"HDR Pro",
             g_runtime.ShowHdrDetailsExpanded ? L"Hide professional details" : L"Show professional details",
-            g_runtime.ShowHdrDetailsExpanded ? L"\u25BE" : L"\u25B8",
-            {}, TruncateMode::EndEllipsis, true);
+            {}, {}, TruncateMode::EndEllipsis, true);
+        rows.back().trailingIcon = g_runtime.ShowHdrDetailsExpanded ? Icons::ComboDown : Icons::Chevron;
 
         if (g_runtime.ShowHdrDetailsExpanded) {
             const auto& displayState = m_compEngine->GetDisplayColorState();
             const int bitDepth = ExtractNominalBitDepth(metadata);
 
-            PushInfoRow(rows, L"\U0001F4CC", L"D.Range", BuildDynamicRangeLabel(metadata), {}, {}, TruncateMode::EndEllipsis);
+            PushInfoRow(rows, Icons::DynamicRange, L"D.Range", BuildDynamicRangeLabel(metadata), {}, {}, TruncateMode::EndEllipsis);
             if (bitDepth > 0) {
                 wchar_t bitBuf[48];
                 const bool isFloatFormat = (metadata.FormatDetails.find(L"EXR") != std::wstring::npos ||
@@ -3610,45 +3607,45 @@ std::vector<InfoRow> UIRenderer::BuildGridRows(const CImageLoader::ImageMetadata
                                             metadata.FormatDetails.find(L"RAW") != std::wstring::npos ||
                                             metadata.FormatDetails.find(L"DDS") != std::wstring::npos);
                 swprintf_s(bitBuf, (metadata.colorInfo.IsSceneLinear() && isFloatFormat) ? L"%d-bit Float" : L"%d-bit", bitDepth);
-                PushInfoRow(rows, L"\U0001F522", L"BitDepth", bitBuf);
+                PushInfoRow(rows, Icons::BitDepth, L"BitDepth", bitBuf);
             }
             const QuickView::TransferFunction effectiveTransfer =
                 metadata.hdrMetadata.transfer != QuickView::TransferFunction::Unknown
                     ? metadata.hdrMetadata.transfer
                     : metadata.colorInfo.transfer;
-            PushInfoRow(rows, L"\U0001F4A0", L"Transfer", QuickView::ToString(effectiveTransfer));
+            PushInfoRow(rows, Icons::Transfer, L"Transfer", QuickView::ToString(effectiveTransfer));
             if (metadata.ColorSpace.empty()) {
                 const wchar_t* primaries = QuickView::ToString(metadata.hdrMetadata.primaries);
                 if (primaries && wcscmp(primaries, L"Unknown") != 0) {
-                    PushInfoRow(rows, L"\U0001F308", L"Gamut", primaries);
+                    PushInfoRow(rows, Icons::Gamut, L"Gamut", primaries);
                 }
             }
             if (metadata.hdrMetadata.maxCLLNits > 0.0f) {
-                PushInfoRow(rows, L"\U00002600", L"MaxCLL", FormatHdrNits(metadata.hdrMetadata.maxCLLNits));
+                PushInfoRow(rows, Icons::Sun, L"MaxCLL", FormatHdrNits(metadata.hdrMetadata.maxCLLNits));
             }
             if (metadata.hdrMetadata.maxFALLNits > 0.0f) {
-                PushInfoRow(rows, L"\U0001F525", L"MaxFALL", FormatHdrNits(metadata.hdrMetadata.maxFALLNits));
+                PushInfoRow(rows, Icons::SunDim, L"MaxFALL", FormatHdrNits(metadata.hdrMetadata.maxFALLNits));
             }
             const std::wstring mastering = BuildMasteringDisplayLabel(metadata.hdrMetadata);
             if (!mastering.empty()) {
-                PushInfoRow(rows, L"\U0001F5A5", L"Mastering", mastering, {}, mastering, TruncateMode::EndEllipsis);
+                PushInfoRow(rows, Icons::Wallpaper, L"Mastering", mastering, {}, mastering, TruncateMode::EndEllipsis);
             }
-            PushInfoRow(rows, L"\U0001F6E0", L"Pipeline", BuildRenderPathLabel(metadata, displayState), {}, {}, TruncateMode::EndEllipsis);
+            PushInfoRow(rows, Icons::Pipeline, L"Pipeline", BuildRenderPathLabel(metadata, displayState), {}, {}, TruncateMode::EndEllipsis);
             if (metadata.MeasuredPeakNits > 0.0f) {
-                PushInfoRow(rows, L"\U00002600", L"ImagePeak", FormatHdrNits(metadata.MeasuredPeakNits), {}, L"Max content luminance detected by SIMD scan");
+                PushInfoRow(rows, Icons::Gauge, L"ImagePeak", FormatHdrNits(metadata.MeasuredPeakNits), {}, L"Max content luminance detected by SIMD scan");
             }
-            PushInfoRow(rows, L"\U0001F4A1", L"Display", BuildDisplayHeadroomLabel(displayState), {}, {}, TruncateMode::EndEllipsis);
+            PushInfoRow(rows, Icons::Display, L"Display", BuildDisplayHeadroomLabel(displayState), {}, {}, TruncateMode::EndEllipsis);
 
             if (metadata.hdrMetadata.hasGainMap) {
-                PushInfoRow(rows, L"\U0001F5BC", L"Base", L"SDR Base Layer", {}, {}, TruncateMode::EndEllipsis);
-                PushInfoRow(rows, L"\U0001F4C8", L"GainMap", L"Present (ISO 21496-1)", metadata.hdrMetadata.gainMapApplied ? L"Applied" : L"Detected", {}, TruncateMode::EndEllipsis);
+                PushInfoRow(rows, Icons::Image, L"Base", L"SDR Base Layer", {}, {}, TruncateMode::EndEllipsis);
+                PushInfoRow(rows, Icons::GainMap, L"GainMap", L"Present (ISO 21496-1)", metadata.hdrMetadata.gainMapApplied ? L"Applied" : L"Detected", {}, TruncateMode::EndEllipsis);
                 const std::wstring gainRatio = BuildGainRatioLabel(metadata.hdrMetadata);
                 if (!gainRatio.empty()) {
-                    PushInfoRow(rows, L"\U00002696", L"GainRatio", gainRatio, {}, gainRatio, TruncateMode::EndEllipsis);
+                    PushInfoRow(rows, Icons::Scales, L"GainRatio", gainRatio, {}, gainRatio, TruncateMode::EndEllipsis);
                 }
                 const std::wstring gainWeight = BuildGainBlendWeightLabel(metadata.hdrMetadata, displayState);
                 if (!gainWeight.empty()) {
-                    PushInfoRow(rows, L"\U0001F500", L"Blend", gainWeight, {}, gainWeight, TruncateMode::EndEllipsis);
+                    PushInfoRow(rows, Icons::Blend, L"Blend", gainWeight, {}, gainWeight, TruncateMode::EndEllipsis);
                 }
             }
         }
@@ -3656,19 +3653,19 @@ std::vector<InfoRow> UIRenderer::BuildGridRows(const CImageLoader::ImageMetadata
 
     // Restore Missing EXIF Rows for Info Panel
     if (!metadata.Flash.empty()) {
-        PushInfoRow(rows, L"\U0001F4A1", L"Flash", metadata.Flash);
+        PushInfoRow(rows, Icons::Bulb, L"Flash", metadata.Flash);
     }
     if (!metadata.WhiteBalance.empty()) {
-        PushInfoRow(rows, L"\U0001F321", L"W.Bal", metadata.WhiteBalance);
+        PushInfoRow(rows, Icons::Temperature, L"W.Bal", metadata.WhiteBalance);
     }
     if (!metadata.MeteringMode.empty()) {
-        PushInfoRow(rows, L"\U000025CE", L"Meter", metadata.MeteringMode);
+        PushInfoRow(rows, Icons::Meter, L"Meter", metadata.MeteringMode);
     }
     if (!metadata.ExposureProgram.empty()) {
-        PushInfoRow(rows, L"\U0001F4CA", L"Prog", metadata.ExposureProgram, {}, metadata.ExposureProgram, TruncateMode::EndEllipsis);
+        PushInfoRow(rows, Icons::Advanced, L"Prog", metadata.ExposureProgram, {}, metadata.ExposureProgram, TruncateMode::EndEllipsis);
     }
     if (!metadata.Software.empty()) {
-        PushInfoRow(rows, L"\U0001F4BB", L"Program", metadata.Software, {}, metadata.Software, TruncateMode::EndEllipsis);
+        PushInfoRow(rows, Icons::Application, L"Program", metadata.Software, {}, metadata.Software, TruncateMode::EndEllipsis);
     }
 
 	    if (!metadata.Format.empty() || !metadata.FormatDetails.empty()) {
@@ -3691,24 +3688,24 @@ std::vector<InfoRow> UIRenderer::BuildGridRows(const CImageLoader::ImageMetadata
 	        }
 
 	        AppendFormatToken(formatText, formatTokens);
-	        PushInfoRow(rows, L"\U0001F39E", L"Format", formatText, {}, metadata.FormatDetails, TruncateMode::EndEllipsis);
+	        PushInfoRow(rows, Icons::FilmStrip, L"Format", formatText, {}, metadata.FormatDetails, TruncateMode::EndEllipsis);
 	    }
 
     // Advanced Metrics at the very bottom
     if (metadata.HasSharpness) {
         wchar_t buf[32]; swprintf_s(buf, L"%.0f", metadata.Sharpness);
-        PushInfoRow(rows, L"\U0001F3AF", L"Sharp", buf);
+        PushInfoRow(rows, Icons::Focus, L"Sharp", buf);
     }
     if (metadata.HasEntropy) {
         wchar_t buf[32]; swprintf_s(buf, L"%.2f", metadata.Entropy);
-        PushInfoRow(rows, L"\U0001F4CA", L"Ent", buf);
+        PushInfoRow(rows, Icons::BarChart, L"Ent", buf);
     }
     
     // BPP (Bits Per Pixel)
     if (metadata.Width > 0 && metadata.Height > 0 && metadata.FileSize > 0) {
         double bpp = (double)(metadata.FileSize * 8) / ((double)metadata.Width * metadata.Height);
         wchar_t bppBuf[32]; swprintf_s(bppBuf, L"%.2f bpp", bpp);
-        PushInfoRow(rows, L"\U0001F4C8", L"BPP", bppBuf);
+        PushInfoRow(rows, Icons::LineChart, L"BPP", bppBuf);
     }
 
     // Add extra tooltips based on label
@@ -4086,10 +4083,9 @@ void UIRenderer::DrawInfoGrid(ID2D1DeviceContext* dc, float startX, float startY
         }
         
         // Icon column
-        D2D1_RECT_F iconRect = D2D1::RectF(startX, y, startX + iconW, y + rowH);
-        if (row.icon) {
-            dc->DrawText(row.icon, (UINT32)wcslen(row.icon), m_panelFormat.Get(), iconRect, brushMain.Get());
-        }
+        const float iconSize = GRID_ICON_SIZE * s;
+        const auto iconRect = D2D1::RectF(startX, y, startX + iconSize, y + rowH);
+        QuickView::UI::GeekIconRenderer::DrawCentered(dc, row.icon, iconRect, iconSize, brushMain.Get());
         
         // Label column (theme-aware dim)
         D2D1_RECT_F labelRect = D2D1::RectF(startX + iconW, y, valueColStart, y + rowH);
@@ -4100,7 +4096,8 @@ void UIRenderer::DrawInfoGrid(ID2D1DeviceContext* dc, float startX, float startY
         
         // Value column - apply truncation
         const float mainW = MeasureTextWidth(row.valueMain) + 4.0f * s;
-        const float subW = row.valueSub.empty() ? 0.0f : MeasureTextWidth(row.valueSub) + 8.0f * s;
+        const float subW = row.trailingIcon ? 16.0f * s :
+            (row.valueSub.empty() ? 0.0f : MeasureTextWidth(row.valueSub) + 8.0f * s);
         
         float mainMaxWidth = mainW;
         float subWidth = subW;
@@ -4168,7 +4165,11 @@ void UIRenderer::DrawInfoGrid(ID2D1DeviceContext* dc, float startX, float startY
         }
         
         // Draw sub value (theme-aware dim)
-        if (!row.valueSub.empty()) {
+        if (row.trailingIcon) {
+            const float left = valueColStart + mainMaxWidth;
+            const auto caret = D2D1::RectF(left, y, left + subWidth, y + rowH);
+            QuickView::UI::GeekIconRenderer::DrawCentered(dc, row.trailingIcon, caret, 11.0f * s, brushDim.Get());
+        } else if (!row.valueSub.empty()) {
             D2D1_RECT_F subRect = D2D1::RectF(valueColStart + mainMaxWidth, y, startX + width, y + rowH);
             dc->DrawText(displaySub.c_str(), (UINT32)displaySub.length(), m_panelFormat.Get(), subRect, brushDim.Get());
         }
@@ -4563,10 +4564,10 @@ void UIRenderer::DrawCompactInfo(ID2D1DeviceContext* dc) {
     }
     
     // Draw expand button "+"
-    dc->DrawText(L"+", 1, m_panelFormat.Get(), D2D1::RectF(m_panelToggleRect.left + 4.0f * s, m_panelToggleRect.top, m_panelToggleRect.right, m_panelToggleRect.bottom), brushYellow.Get());
+    QuickView::UI::GeekIconRenderer::DrawCentered(dc, Icons::Expand, m_panelToggleRect, 15.0f * s, brushYellow.Get());
     
     // Draw close button "x"
-    dc->DrawText(L"x", 1, m_panelFormat.Get(), D2D1::RectF(m_panelCloseRect.left + 4.0f * s, m_panelCloseRect.top, m_panelCloseRect.right, m_panelCloseRect.bottom), brushRed.Get());
+    QuickView::UI::GeekIconRenderer::DrawCentered(dc, Icons::Close, m_panelCloseRect, 15.0f * s, brushRed.Get());
 }
 
 float UIRenderer::EstimateCanvasLuminance() const {
@@ -4762,7 +4763,8 @@ void UIRenderer::DrawInfoPanel(ID2D1DeviceContext* dc) {
     const float baseWidth = (GRID_ICON_WIDTH + GRID_LABEL_WIDTH + GRID_PADDING) * s;
     for (const auto& row : m_infoGrid) {
         float rowWidth = baseWidth + MeasureTextWidth(row.valueMain) + 16.0f * s;
-        if (!row.valueSub.empty()) rowWidth += MeasureTextWidth(row.valueSub) + 16.0f * s;
+        if (row.trailingIcon) rowWidth += 16.0f * s;
+        else if (!row.valueSub.empty()) rowWidth += MeasureTextWidth(row.valueSub) + 16.0f * s;
         width = (std::max)(width, rowWidth);
     }
     width = (std::clamp)(width, 220.0f * s, 300.0f * s);
@@ -4875,10 +4877,10 @@ void UIRenderer::DrawInfoPanel(ID2D1DeviceContext* dc) {
     
     // Buttons
     m_panelCloseRect = D2D1::RectF(startX + width - 20.0f * s, startY + 4.0f * s, startX + width - 4.0f * s, startY + 20.0f * s);
-    dc->DrawText(L"x", 1, m_panelFormat.Get(), D2D1::RectF(m_panelCloseRect.left + 4.0f * s, m_panelCloseRect.top, m_panelCloseRect.right, m_panelCloseRect.bottom), brushMain.Get());
+    QuickView::UI::GeekIconRenderer::DrawCentered(dc, Icons::Close, m_panelCloseRect, 15.0f * s, brushMain.Get());
     
     m_panelToggleRect = D2D1::RectF(startX + width - 40.0f * s, startY + 4.0f * s, startX + width - 24.0f * s, startY + 20.0f * s);
-    dc->DrawText(L"-", 1, m_panelFormat.Get(), D2D1::RectF(m_panelToggleRect.left + 5.0f * s, m_panelToggleRect.top, m_panelToggleRect.right, m_panelToggleRect.bottom), brushMain.Get());
+    QuickView::UI::GeekIconRenderer::DrawCentered(dc, Icons::Minimize, m_panelToggleRect, 15.0f * s, brushMain.Get());
 
     // Grid
     float gridStartY = startY + 26.0f * s;
@@ -5606,8 +5608,8 @@ void UIRenderer::DrawCompareInfoHUD(ID2D1DeviceContext* dc) {
         DrawMetrics(rightMetrics, splitX + centerGap, false, rightTextBrush.Get(), rightWinBrush.Get());
 
         // Draw expand button "+" and close button "x" with warning / danger color
-        dc->DrawText(L"+", 1, m_panelFormat.Get(), D2D1::RectF(m_panelToggleRect.left + 4.0f * s, m_panelToggleRect.top, m_panelToggleRect.right, m_panelToggleRect.bottom), rightYellowBrush.Get());
-        dc->DrawText(L"x", 1, m_panelFormat.Get(), D2D1::RectF(m_panelCloseRect.left + 4.0f * s, m_panelCloseRect.top, m_panelCloseRect.right, m_panelCloseRect.bottom), rightRedBrush.Get());
+        QuickView::UI::GeekIconRenderer::DrawCentered(dc, Icons::Expand, m_panelToggleRect, 15.0f * s, rightYellowBrush.Get());
+        QuickView::UI::GeekIconRenderer::DrawCentered(dc, Icons::Close, m_panelCloseRect, 15.0f * s, rightRedBrush.Get());
 
         // Update Hit Rect for the whole Lite HUD line (prevent click-through)
         m_lastHUDRect = D2D1::RectF(0, 0, (float)m_width, y + totalHeight);
@@ -5682,41 +5684,26 @@ void UIRenderer::DrawCompareInfoHUD(ID2D1DeviceContext* dc) {
     auto& rightRows = m_compareRightRows;
 
     // --- Smart Logic (Quality Assessment) ---
-    auto GetQualityTag = [](const CImageLoader::ImageMetadata& meta, int& outColor) -> std::wstring {
-        outColor = 0; // 0=Good, 1=Bad, 2=Warn
-        if (!meta.HasSharpness || !meta.HasEntropy) return L"";
-        
-        // 1. Fake High-Res Detection (High Res but Extremely Low Sharpness)
-        // This is a strong indicator of upscaling, checked first.
-        if (meta.Width >= 3000 && meta.Sharpness < 100.0) {
-            outColor = 1; // Bad
-            return L"⚠️ Fake High-Res";
-        }
-        
-        // 2. Noisy / Raw (Extreme Sharpness and Entropy)
-        // Must be checked before "Photo (Perfect)" to avoid being swallowed.
-        if (meta.Sharpness > 1000.0 && meta.Entropy > 7.5) {
-            outColor = 2; // Warn
-            return L"⚡ Noisy / Raw";
-        }
-        
-        // 3. Soft / Blurry (Low Sharpness and Entropy)
-        if (meta.Sharpness < 150.0 && meta.Entropy < 6.8) {
-            outColor = 2; // Warn
-            return L"💨 Soft / Blurry";
-        }
-        
-        // 4. Photo (Perfect) (High Entropy and Solid Sharpness)
-        if (meta.Entropy > 7.0 && meta.Sharpness > 400.0) {
-            outColor = 0; // Good
-            return L"🏆 Photo (Perfect)";
-        }
-        
-        return L"";
+    struct QualityTag {
+        std::wstring_view label;
+        Icons::IconGlyph icon;
+        int color;
     };
-    int leftColor = 0, rightColor = 0;
-    std::wstring leftTag = GetQualityTag(leftMeta, leftColor);
-    std::wstring rightTag = GetQualityTag(rightMeta, rightColor);
+    auto GetQualityTag = [](const CImageLoader::ImageMetadata& meta) -> QualityTag {
+        if (!meta.HasSharpness || !meta.HasEntropy) return {};
+        // Keep the existing priority: upscaling and noise take precedence.
+        if (meta.Width >= 3000 && meta.Sharpness < 100.0)
+            return { L"Fake High-Res", Icons::Warning, 1 };
+        if (meta.Sharpness > 1000.0 && meta.Entropy > 7.5)
+            return { L"Noisy / Raw", Icons::Lightning, 2 };
+        if (meta.Sharpness < 150.0 && meta.Entropy < 6.8)
+            return { L"Soft / Blurry", Icons::Focus, 2 };
+        if (meta.Entropy > 7.0 && meta.Sharpness > 400.0)
+            return { L"Photo (Perfect)", Icons::Star, 0 };
+        return {};
+    };
+    const auto leftTag = GetQualityTag(leftMeta);
+    const auto rightTag = GetQualityTag(rightMeta);
 
 	    EnsureTextFormats();
 	    if (!m_panelFormat) return;
@@ -5767,8 +5754,8 @@ void UIRenderer::DrawCompareInfoHUD(ID2D1DeviceContext* dc) {
 
 		    const float rowH = 20.0f * s;
 		    const float padding = 6.0f * s;
-		    const float headerH = (leftTag.empty() && rightTag.empty()) ? 0 : 24.0f * s;
-		    const float labelW = 64.0f * s;
+		    const float headerH = (leftTag.label.empty() && rightTag.label.empty()) ? 0 : 24.0f * s;
+		    const float labelW = (GRID_ICON_WIDTH + 48.0f) * s;
 		    const float valGap = 4.0f * s;
 
 			    float desiredValW = 120.0f * s;
@@ -5901,10 +5888,20 @@ void UIRenderer::DrawCompareInfoHUD(ID2D1DeviceContext* dc) {
     };
 
     m_panelFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-    if (!leftTag.empty()) dc->DrawText(leftTag.c_str(), (UINT32)leftTag.length(), m_panelFormat.Get(), D2D1::RectF(panelX + padding, y, panelX + 300*s, y + headerH), getBrush(leftColor));
-    m_panelFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-    if (!rightTag.empty()) dc->DrawText(rightTag.c_str(), (UINT32)rightTag.length(), m_panelFormat.Get(), D2D1::RectF(panelX + panelW - 300*s, y, panelX + panelW - padding, y + headerH), getBrush(rightColor));
-    m_panelFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    auto drawTag = [&](const QualityTag& tag, bool right) {
+        if (tag.label.empty()) return;
+        auto* brush = getBrush(tag.color);
+        const float side = 15.0f * s;
+        const float gap = 4.0f * s;
+        const float edge = panelX + panelW - padding;
+        const float left = right ? edge - MeasureTextWidth(tag.label, m_panelFormat.Get()) - side - gap : panelX + padding;
+        const auto symbol = D2D1::RectF(left, y, left + side, y + headerH);
+        QuickView::UI::GeekIconRenderer::DrawCentered(dc, tag.icon, symbol, side, brush);
+        const auto text = D2D1::RectF(symbol.right + gap, y, edge, y + headerH);
+        dc->DrawText(tag.label.data(), static_cast<UINT32>(tag.label.size()), m_panelFormat.Get(), text, brush);
+    };
+    drawTag(leftTag, false);
+    drawTag(rightTag, true);
 
     y += headerH;
 
@@ -5975,25 +5972,27 @@ void UIRenderer::DrawCompareInfoHUD(ID2D1DeviceContext* dc) {
             }
 
             // Draw Label + Icon
-            const wchar_t* icon = lRow ? lRow->icon : (rRow ? rRow->icon : nullptr);
+            const auto icon = lRow ? lRow->icon : (rRow ? rRow->icon : nullptr);
             
             // Reset text alignment to LEADING to prevent state leak from previous row's DrawValue (e.g. when right value is missing)
             m_panelFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             
-            // [Layout Fix] Re-sync with DrawInfoGrid: Use Segoe UI (panelFormat) for icons to avoid box glyphs
-            float iconSize = 16.0f * s;
+            const float iconSize = GRID_ICON_SIZE * s;
             D2D1_RECT_F iconRect = D2D1::RectF(labelX, y, labelX + iconSize, y + rowH);
-            D2D1_RECT_F nameRect = D2D1::RectF(labelX + iconSize, y, labelX + labelW, y + rowH);
+            D2D1_RECT_F nameRect = D2D1::RectF(labelX + GRID_ICON_WIDTH * s, y, labelX + labelW, y + rowH);
             
-            // Use brushText (basePalette.foreground) for icons, and m_panelFormat for better fallback support
-            if (icon) {
-                dc->DrawText(icon, (UINT32)wcslen(icon), m_panelFormat.Get(), iconRect, brushText.Get());
-            }
+            QuickView::UI::GeekIconRenderer::DrawCentered(dc, icon, iconRect, iconSize, brushText.Get());
             dc->DrawText(label.data(), (UINT32)label.length(), m_panelFormat.Get(), nameRect, brushLabel.Get());
 
             // Draw Values
-	            auto DrawValue = [&](const InfoRow* row, float x, float w, bool isLeft) {
-	                if (!row) return;
+            auto DrawValue = [&](const InfoRow* row, float x, float w, bool isLeft) {
+                if (!row) return;
+                if (row->trailingIcon) {
+                    const float reserve = (std::min)(16.0f * s, w);
+                    const auto caret = D2D1::RectF(x + w - reserve, y, x + w, y + rowH);
+                    QuickView::UI::GeekIconRenderer::DrawCentered(dc, row->trailingIcon, caret, 11.0f * s, brushLabel.Get());
+                    w -= reserve;
+                }
 	                
 		                bool diff = false;
 		                if (lRow && rRow) {
@@ -6170,32 +6169,11 @@ void UIRenderer::DrawCompareInfoHUD(ID2D1DeviceContext* dc) {
     m_hudToggleLiteRect = D2D1::RectF(liteIconX - 4 * s, iconAreaY, liteIconX + iconSize + 4 * s, iconAreaY + bottomBarH);
     m_hudToggleExpandRect = D2D1::RectF(expandIconX - 4 * s, iconAreaY, expandIconX + iconSize + 4 * s, iconAreaY + bottomBarH);
     m_panelCloseRect = D2D1::RectF(closeIconX - 4 * s, iconAreaY, closeIconX + iconSize + 4 * s, iconAreaY + bottomBarH);
-    auto FitHudIconRect = [](const D2D1_RECT_F& r, float scale) {
-        const float w = r.right - r.left;
-        const float h = r.bottom - r.top;
-        const float side = (std::min)(w, h) * scale;
-        const float cx = (r.left + r.right) * 0.5f;
-        const float cy = (r.top + r.bottom) * 0.5f;
-        return D2D1::RectF(cx - side * 0.5f, cy - side * 0.5f, cx + side * 0.5f, cy + side * 0.5f);
-    };
-
-    // Lite Mode Icon: keep it simple and stable (horizontal minus)
-    ID2D1SolidColorBrush* liteBrush = (hudMode == 0) ? brushGood.Get() : brushLabel.Get();
-    D2D1_RECT_F liteRect = FitHudIconRect(m_hudToggleLiteRect, 0.44f);
-    const float liteY = (liteRect.top + liteRect.bottom) * 0.5f;
-    dc->DrawLine(
-        D2D1::Point2F(liteRect.left, liteY),
-        D2D1::Point2F(liteRect.right, liteY),
-        liteBrush,
-        1.8f * s);
-
-    // Expand Mode Icon
-    Icons::IconGlyph expandIcon = (hudMode == 2) ? Icons::ChevronUp : Icons::ChevronDown;
-    ID2D1SolidColorBrush* expandBrush = (hudMode == 2) ? brushGood.Get() : brushLabel.Get();
-    QuickView::UI::GeekIconRenderer::DrawVectorIcon(dc, *expandIcon, FitHudIconRect(m_hudToggleExpandRect, 0.42f), expandBrush);
-
-    // Close Icon
-    QuickView::UI::GeekIconRenderer::DrawVectorIcon(dc, *Icons::Close, FitHudIconRect(m_panelCloseRect, 0.44f), brushLabel.Get());
+    QuickView::UI::GeekIconRenderer::DrawCentered(dc, Icons::Minimize, m_hudToggleLiteRect, iconSize,
+        hudMode == 0 ? brushGood.Get() : brushLabel.Get());
+    QuickView::UI::GeekIconRenderer::DrawCentered(dc, hudMode == 2 ? Icons::Collapse : Icons::Expand,
+        m_hudToggleExpandRect, iconSize, hudMode == 2 ? brushGood.Get() : brushLabel.Get());
+    QuickView::UI::GeekIconRenderer::DrawCentered(dc, Icons::Close, m_panelCloseRect, iconSize, brushLabel.Get());
 
     // Reset hover if outside HUD
     if (!PointInRect((float)m_lastMousePos.x, (float)m_lastMousePos.y, m_lastHUDRect)) {
@@ -6536,10 +6514,10 @@ void UIRenderer::DrawWelcomeScreen(ID2D1DeviceContext *dc) {
                                       ? AppStrings::g.Context_OpenFolder
                                       : L"Open Folder";
 
-  DrawWelcomeButton(dc, m_welcomeOpenFileRect, cleanOpenText.data(), Icons::OpenVector,
+  DrawWelcomeButton(dc, m_welcomeOpenFileRect, cleanOpenText.data(), *Icons::Open,
                     m_hoverWelcomeBtn == 1);
   DrawWelcomeButton(dc, m_welcomeOpenFolderRect, openFolderText,
-                    Icons::FolderVector, m_hoverWelcomeBtn == 2);
+                    *Icons::Folder, m_hoverWelcomeBtn == 2);
 }
 
 void UIRenderer::DrawWelcomeButton(ID2D1DeviceContext *dc, const D2D1_RECT_F &r,
@@ -6885,30 +6863,12 @@ void UIRenderer::DrawNavigator(ID2D1DeviceContext* dc) {
         
         ComPtr<ID2D1SolidColorBrush> xBrush;
         dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, minimap.isCloseHovered ? 1.0f : 0.6f), &xBrush);
-        float padding = 4.0f * s;
-        D2D1_RECT_F r = minimap.closeBtnRect;
-        dc->DrawLine(
-            D2D1::Point2F(r.left + padding, r.top + padding),
-            D2D1::Point2F(r.right - padding, r.bottom - padding),
-            borderShadowBrush.Get(), 3.0f * s
-        );
-        dc->DrawLine(
-            D2D1::Point2F(r.right - padding, r.top + padding),
-            D2D1::Point2F(r.left + padding, r.bottom - padding),
-            borderShadowBrush.Get(), 3.0f * s
-        );
-        
-        dc->DrawLine(
-            D2D1::Point2F(r.left + padding, r.top + padding),
-            D2D1::Point2F(r.right - padding, r.bottom - padding),
-            xBrush.Get(), 1.5f * s
-        );
-        dc->DrawLine(
-            D2D1::Point2F(r.right - padding, r.top + padding),
-            D2D1::Point2F(r.left + padding, r.bottom - padding),
-            xBrush.Get(), 1.5f * s
-        );
-        
+        auto shadow = minimap.closeBtnRect;
+        shadow.top += s;
+        shadow.bottom += s;
+        QuickView::UI::GeekIconRenderer::DrawCentered(dc, Icons::Close, shadow, 16.0f * s, borderShadowBrush.Get());
+        QuickView::UI::GeekIconRenderer::DrawCentered(dc, Icons::Close, minimap.closeBtnRect, 16.0f * s, xBrush.Get());
+
         dc->PopLayer();
         dc->SetTransform(oldTransform);
         
@@ -7036,18 +6996,10 @@ void UIRenderer::DrawCropOverlay(ID2D1DeviceContext* dc, HWND hwnd) {
             dc->FillRoundedRectangle(roundExec, g_cropState.InpaintHoverExecute ? btnHover.Get() : btnBg.Get());
             dc->DrawRoundedRectangle(roundExec, m_accentBrush.Get(), 1.0f * m_uiScale);
 
-            const wchar_t* execText = L"✨ 开始重绘 ↵";
-            ComPtr<IDWriteTextLayout> execLayout;
-            if (m_dwriteFactory && m_osdFormat) {
-                m_dwriteFactory->CreateTextLayout(execText, static_cast<UINT32>(wcslen(execText)), m_osdFormat.Get(), execBtnW, execBtnRect.bottom - execBtnRect.top, &execLayout);
-            }
-            if (execLayout) {
-                execLayout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                execLayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                ComPtr<ID2D1SolidColorBrush> onAccentBrush;
-                dc->CreateSolidColorBrush(tp.onAccentText, &onAccentBrush);
-                dc->DrawTextLayout(D2D1::Point2F(execBtnRect.left, execBtnRect.top), execLayout.Get(), onAccentBrush ? onAccentBrush.Get() : m_whiteBrush.Get());
-            }
+            ComPtr<ID2D1SolidColorBrush> onAccentBrush;
+            dc->CreateSolidColorBrush(tp.onAccentText, &onAccentBrush);
+            QuickView::UI::GeekWidgets::DrawCenteredLabel(dc, m_dwriteFactory, m_osdFormat.Get(), m_uiScale,
+                execBtnRect, Icons::AiAction, L"开始重绘 ↵", onAccentBrush ? onAccentBrush.Get() : m_whiteBrush.Get());
 
             // Close Button (✕ 取消)
             D2D1_RECT_F closeBtnRect = D2D1::RectF(execBtnRect.right + padH, execBtnRect.top,
@@ -7065,16 +7017,8 @@ void UIRenderer::DrawCropOverlay(ID2D1DeviceContext* dc, HWND hwnd) {
                 dc->FillRoundedRectangle(roundClose, cancelBg.Get());
             }
             dc->DrawRoundedRectangle(roundClose, capBorder.Get(), 0.8f * m_uiScale);
-            const wchar_t* cancelText = L"✕ 取消";
-            ComPtr<IDWriteTextLayout> closeLayout;
-            if (m_dwriteFactory && m_osdFormat) {
-                m_dwriteFactory->CreateTextLayout(cancelText, static_cast<UINT32>(wcslen(cancelText)), m_osdFormat.Get(), closeBtnW, closeBtnRect.bottom - closeBtnRect.top, &closeLayout);
-            }
-            if (closeLayout) {
-                closeLayout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                closeLayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                dc->DrawTextLayout(D2D1::Point2F(closeBtnRect.left, closeBtnRect.top), closeLayout.Get(), m_whiteBrush.Get());
-            }
+            QuickView::UI::GeekWidgets::DrawCenteredLabel(dc, m_dwriteFactory, m_osdFormat.Get(), m_uiScale,
+                closeBtnRect, Icons::Close, L"取消", m_whiteBrush.Get());
         }
         return;
     }
