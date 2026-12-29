@@ -11400,7 +11400,1669 @@ static LRESULT HandleWmCommand(HWND hwnd, WPARAM wParam, [[maybe_unused]] LPARAM
             break;
         }
         case IDM_OPENWITH_DEFAULT: {
-            if (!CheckUnsavedChanges(hwnd)... 86804 bytes omitted ...nce().Compare.contextPane, contextIsRaw, contextIsFullDecode) && contextIsRaw) {
+            if (!CheckUnsavedChanges(hwnd)) break;
+            // Use native SHOpenWithDialog on the physical host path, with rundll32 fallback
+            if (!physicalContextPath.empty()) {
+                OPENASINFO oai = {};
+                oai.pcszFile = physicalContextPath.c_str();
+                oai.pcszClass = nullptr;
+                oai.oaifInFlags = OAIF_ALLOW_REGISTRATION | OAIF_EXEC;
+                HRESULT hrOpenWith = SHOpenWithDialog(hwnd, &oai);
+                if (FAILED(hrOpenWith) && hrOpenWith != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+                    std::wstring args = L"shell32.dll,OpenAs_RunDLL " + physicalContextPath;
+                    ShellExecuteW(hwnd, nullptr, L"rundll32.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+                }
+            }
+            break;
+        }
+        case IDM_EDIT: {
+            if (!CheckUnsavedChanges(hwnd)) break;
+            // Open with default editor (use "edit" verb, fallback to mspaint)
+            if (!physicalContextPath.empty()) {
+                bool customEditorFailed = false;
+                if (!g_config.CustomEditorPath.empty()) {
+                    // Try to launch the custom editor
+                    std::wstring args = L"\"" + physicalContextPath + L"\"";
+                    HINSTANCE result = ShellExecuteW(hwnd, L"open", g_config.CustomEditorPath.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
+                    if ((intptr_t)result <= 32) {
+                        customEditorFailed = true;
+                        g_config.CustomEditorPath = L"";
+                        SaveConfig();
+                        extern SettingsOverlay g_settingsOverlay;
+                        if (g_settingsInitialized) {
+                            g_settingsOverlay.RebuildMenu();
+                        }
+                        g_osd.Show(hwnd, AppStrings::g.OSD_EditorLaunchFailed);
+                    }
+                }
+
+                if (g_config.CustomEditorPath.empty() && !customEditorFailed) {
+                    HINSTANCE result = ShellExecuteW(hwnd, L"edit", physicalContextPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    if ((intptr_t)result <= 32) {
+                        // No editor registered, try mspaint
+                        std::wstring quotedPath = L"\"" + physicalContextPath + L"\"";
+                        ShellExecuteW(hwnd, L"open", L"mspaint.exe", quotedPath.c_str(), nullptr, SW_SHOWNORMAL);
+                    }
+                }
+            }
+            break;
+        }
+        case IDM_SHOW_IN_EXPLORER: {
+            if (!CheckUnsavedChanges(hwnd)) break;
+            if (!physicalContextPath.empty()) {
+                std::wstring cmd = L"/select,\"" + physicalContextPath + L"\"";
+                ShellExecuteW(nullptr, nullptr, L"explorer.exe", cmd.c_str(), nullptr, SW_SHOWNORMAL);
+            }
+            break;
+        }
+        case IDM_OPEN_FOLDER: {
+            if (!CheckUnsavedChanges(hwnd)) break;
+            const std::wstring selectedFolder = PickFolder(hwnd, physicalContextPath);
+            if (!selectedFolder.empty()) {
+                OpenPathOrDirectory(hwnd, selectedFolder);
+            }
+            break;
+        }
+        case IDM_COPY_PATH: {
+            if (!CheckUnsavedChanges(hwnd)) break;
+            std::wstring pathToCopy = physicalContextPath;
+            
+            if (!pathToCopy.empty() && OpenClipboard(hwnd)) {
+                EmptyClipboard();
+                size_t len = (pathToCopy.length() + 1) * sizeof(wchar_t);
+                HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, len);
+                if (hMem) {
+                    memcpy(GlobalLock(hMem), pathToCopy.c_str(), len);
+                    GlobalUnlock(hMem);
+                    SetClipboardData(CF_UNICODETEXT, hMem);
+                }
+                CloseClipboard();
+                g_osd.Show(hwnd, AppStrings::g.OSD_FilePathCopied, false);
+                // Ensure UI updates to show OSD
+                RequestRepaint(PaintLayer::Dynamic);
+            }
+            break;
+        }
+        case IDM_COPY_PIXELS: {
+            const auto& pane = GetPaneContext(contextLeft ? PaneSlot::Left : PaneSlot::Primary);
+            std::wstring targetPath = !contextPath.empty() ? contextPath : (!pane.path.empty() ? pane.path : g_imagePath);
+
+            QuickView::ExportOptions opts;
+            opts.InputPath = targetPath;
+            int baseExif = pane.view.ExifOrientation;
+            int effExif = GetEffectiveExifOrientation(baseExif, pane.editState);
+            Transform2D t = Transform2D::FromExif(effExif);
+
+            opts.Rotation = t.Rotation;
+            opts.FlipH = t.FlipH;
+            opts.FlipV = false;
+            opts.RawForceFullDecode = g_runtime.ForceRawDecode;
+
+            std::shared_ptr<QuickView::RawImageFrame> capturedSrFrame;
+            float srScale = 1.0f;
+            if (pane.resource.promotedSrTexture || pane.resource.promotedSrBitmap) {
+                capturedSrFrame = std::make_shared<QuickView::RawImageFrame>();
+                HRESULT hrExtract = E_FAIL;
+                if (g_pRenderEngine) {
+                    if (pane.resource.promotedSrTexture) {
+                        hrExtract = g_pRenderEngine->ExtractTexturePixels(pane.resource.promotedSrTexture.Get(), capturedSrFrame.get());
+                    } else if (pane.resource.promotedSrBitmap) {
+                        hrExtract = g_pRenderEngine->ExtractBitmapPixels(pane.resource.promotedSrBitmap.Get(), capturedSrFrame.get());
+                    }
+                }
+                if (SUCCEEDED(hrExtract) && capturedSrFrame->pixels && capturedSrFrame->width > 0) {
+                    srScale = (pane.resource.srScale > 1.0f) ? pane.resource.srScale : ((pane.resource.promotedSrScale > 1.0f) ? pane.resource.promotedSrScale : 2.0f);
+                    opts.SourceFrame = capturedSrFrame;
+                } else {
+                    capturedSrFrame.reset();
+                }
+            } else if (pane.editState.HasModifiedFrame && pane.currentFrame && pane.currentFrame->pixels && pane.currentFrame->width > 0) {
+                opts.SourceFrame = pane.currentFrame;
+            } else if (pane.editState.HasModifiedFrame && pane.resource.bitmap && g_pRenderEngine) {
+                auto memFrame = std::make_shared<QuickView::RawImageFrame>();
+                if (SUCCEEDED(g_pRenderEngine->ExtractBitmapPixels(pane.resource.bitmap.Get(), memFrame.get())) && memFrame->pixels && memFrame->width > 0) {
+                    opts.SourceFrame = std::move(memFrame);
+                }
+            }
+
+            const float cropScale = (opts.SourceFrame && srScale > 1.0f) ? srScale : 1.0f;
+            if (!contextLeft && g_cropState.IsActive) {
+                const long cL = std::lround((std::min)(g_cropState.CropLeft, g_cropState.CropRight) * cropScale);
+                const long cT = std::lround((std::min)(g_cropState.CropTop, g_cropState.CropBottom) * cropScale);
+                const long cR = std::lround((std::max)(g_cropState.CropLeft, g_cropState.CropRight) * cropScale);
+                const long cB = std::lround((std::max)(g_cropState.CropTop, g_cropState.CropBottom) * cropScale);
+                opts.CropX = static_cast<int>(cL);
+                opts.CropY = static_cast<int>(cT);
+                opts.CropWidth = static_cast<int>((std::max)(0L, cR - cL));
+                opts.CropHeight = static_cast<int>((std::max)(0L, cB - cT));
+            } else if (!contextLeft && pane.editState.HasCrop) {
+                const long cL = std::lround((std::min)(pane.editState.CropLeft, pane.editState.CropRight) * cropScale);
+                const long cT = std::lround((std::min)(pane.editState.CropTop, pane.editState.CropBottom) * cropScale);
+                const long cR = std::lround((std::max)(pane.editState.CropLeft, pane.editState.CropRight) * cropScale);
+                const long cB = std::lround((std::max)(pane.editState.CropTop, pane.editState.CropBottom) * cropScale);
+                opts.CropX = static_cast<int>(cL);
+                opts.CropY = static_cast<int>(cT);
+                opts.CropWidth = static_cast<int>((std::max)(0L, cR - cL));
+                opts.CropHeight = static_cast<int>((std::max)(0L, cB - cT));
+            } else {
+                opts.CropX = 0;
+                opts.CropY = 0;
+                opts.CropWidth = 0;
+                opts.CropHeight = 0;
+            }
+
+            opts.DisplayZoom = (std::max)(1.0f, pane.view.Zoom);
+
+            if (!opts.SourceFrame && pane.resource.animator) {
+                extern std::mutex g_animatorMutex;
+                std::lock_guard<std::mutex> lock(g_animatorMutex);
+                opts.SourceFrame = pane.resource.animator->SeekToFrame(pane.resource.frameMeta.index);
+            }
+            if (!opts.SourceFrame && pane.metadata.IsIcoOverview) {
+                opts.SourceFrame = DecodeLargestIcoOriginalFrame(targetPath);
+                if (opts.SourceFrame) {
+                    opts.InputPath = FileNavigator::GetPhysicalPath(targetPath);
+                }
+            }
+
+            g_pendingClipboard.filePath = targetPath;
+            g_pendingClipboard.options = opts;
+            g_pendingClipboard.memoryFrame = opts.SourceFrame;
+            g_pendingClipboard.isValid = (!targetPath.empty() || opts.SourceFrame != nullptr);
+
+            if (g_pendingClipboard.isValid) {
+                auto res = QuickView::ImageExporter::SetupDelayedClipboard(hwnd, g_pendingClipboard);
+                if (res.has_value()) {
+                    bool isHeavy = (QuickView::IsRawPath(targetPath) && opts.RawForceFullDecode) ||
+                                   QuickView::ShouldTriggerTitanByDimensions(
+                                       pane.metadata.Width, pane.metadata.Height, GetMaxBitmapSurfaceSize()) ||
+                                   pane.resource.isWebView;
+                    if (isHeavy) {
+                        g_osd.Show(hwnd, AppStrings::g.OSD_PixelsExtracting, false, false, QuickView::UI::Theme::GetThemePalette().accentText, OSDPosition::Bottom, 60000);
+                    } else {
+                        g_osd.Show(hwnd, g_cropState.IsActive ? AppStrings::g.OSD_CropCopied : AppStrings::g.OSD_PixelsCopied, false);
+                    }
+                    RequestRepaint(PaintLayer::Dynamic);
+                }
+            }
+            break;
+        }
+        case IDM_COPY_FILE: {
+            if (!CheckUnsavedChanges(hwnd)) break;
+            std::wstring rawTargetPath = !contextPath.empty() ? contextPath : (!GetPaneContext(PaneSlot::Primary).path.empty() ? GetPaneContext(PaneSlot::Primary).path : g_imagePath);
+            std::wstring targetPath = FileNavigator::GetPhysicalPath(rawTargetPath);
+            if (!targetPath.empty() && OpenClipboard(hwnd)) {
+                EmptyClipboard();
+                
+                // CF_HDROP format for file copy
+                size_t pathLen = (targetPath.length() + 1) * sizeof(wchar_t);
+                size_t totalSize = sizeof(DROPFILES) + pathLen + sizeof(wchar_t); // Extra null for double-null terminator
+                HGLOBAL hDrop = GlobalAlloc(GHND, totalSize);
+                if (hDrop) {
+                    DROPFILES* df = (DROPFILES*)GlobalLock(hDrop);
+                    df->pFiles = sizeof(DROPFILES);
+                    df->fWide = TRUE;
+                    memcpy((char*)df + sizeof(DROPFILES), targetPath.c_str(), pathLen);
+                    GlobalUnlock(hDrop);
+                    SetClipboardData(CF_HDROP, hDrop);
+                }
+                
+                CloseClipboard();
+                g_osd.Show(hwnd, AppStrings::g.OSD_FileCopied, false);
+                RequestRepaint(PaintLayer::Dynamic);
+            }
+            break;
+        }
+        case IDM_SAVE_AS: {
+            PaneSlot activeSlot = (IsCompareModeActive() && AppContext::GetInstance().Compare.activePane == ComparePane::Left) ? PaneSlot::Left : PaneSlot::Primary;
+            const auto& pane = GetPaneContext(activeSlot);
+            std::wstring targetPath = !contextPath.empty() ? contextPath : (!pane.path.empty() ? pane.path : g_imagePath);
+            if (!targetPath.empty()) {
+                int targetW = 0;
+                int targetH = 0;
+                GetExportBaseVisualDimensions(pane, targetW, targetH);
+                auto customFrame = pane.editState.HasModifiedFrame ? pane.currentFrame : nullptr;
+                if (!customFrame && pane.metadata.IsIcoOverview) {
+                    customFrame = DecodeLargestIcoOriginalFrame(targetPath);
+                    if (customFrame) {
+                        targetW = customFrame->width;
+                        targetH = customFrame->height;
+                        targetPath = FileNavigator::GetPhysicalPath(targetPath);
+                    }
+                }
+                QuickView::ExportPanel::GetInstance().Show(hwnd, targetW, targetH, targetPath, QuickView::PendingAction::None, activeSlot, customFrame);
+                RequestRepaint(PaintLayer::All);
+            }
+            break;
+        }
+        case IDM_PRINT: {
+            if (!CheckUnsavedChanges(hwnd)) break;
+            if (!contextPath.empty()) {
+                SaveOverlayWindowState(hwnd);
+                
+                int targetW = 900 * g_uiScale;
+                int targetH = 650 * g_uiScale;
+                
+                RECT rcWin, bounds;
+                GetWindowRect(hwnd, &rcWin);
+                HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi = {};
+                mi.cbSize = sizeof(mi);
+                GetMonitorInfo(hMon, &mi);
+                bounds = mi.rcWork;
+                
+                if ((rcWin.right - rcWin.left < targetW) || (rcWin.bottom - rcWin.top < targetH)) {
+                    RECT newRect = ExpandWindowRectToTargetWithinBounds(rcWin, targetW, targetH, bounds);
+                    SetWindowPos(hwnd, nullptr, newRect.left, newRect.top, 
+                                 newRect.right - newRect.left, newRect.bottom - newRect.top,
+                                 SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+
+                std::wstring proofIcc = L"";
+                const auto& pane = GetPaneContext(PaneSlot::Primary);
+                if (pane.EnableSoftProofing && !pane.SoftProofProfilePath.empty()) {
+                    proofIcc = pane.SoftProofProfilePath;
+                }
+                
+                float pw = (float)pane.metadata.Width;
+                float ph = (float)pane.metadata.Height;
+                if (pw == 0 || ph == 0) {
+                    auto rsize = pane.resource.GetSize();
+                    pw = rsize.width;
+                    ph = rsize.height;
+                }
+                QuickView::PrintPreviewUI::GetInstance().Show(hwnd, contextPath, pw, ph);
+                RequestRepaint(PaintLayer::All);
+            }
+            break;
+        }
+        case IDM_SLIDESHOW: {
+            HandleHotkeyAction(hwnd, HotkeyAction::ToggleSlideshow);
+            break;
+        }
+        case IDM_FULLSCREEN: {
+            SetFullscreenMode(hwnd, !g_isFullScreen);
+            // Trigger repaint to center/resize image
+            RequestRepaint(PaintLayer::All);
+            ScheduleDebouncedSuperResolution(hwnd);
+            break;
+        }
+        case IDM_RENAME: {
+            if (isBookModeContext) break;
+            if (!CheckUnsavedChanges(hwnd)) break;
+            if (IsCompareModeActive() && AppContext::GetInstance().Compare.contextPane == ComparePane::Left && !GetPaneContext(PaneSlot::Left).path.empty()) {
+                const std::wstring leftPhysicalPath = FileNavigator::GetPhysicalPath(GetPaneContext(PaneSlot::Left).path);
+                std::wstring currentFolder = L"";
+                std::wstring currentName = L"";
+                size_t lastSlash = leftPhysicalPath.find_last_of(L"\\/");
+                if (lastSlash != std::wstring::npos) {
+                    currentFolder = leftPhysicalPath.substr(0, lastSlash + 1);
+                    currentName = leftPhysicalPath.substr(lastSlash + 1);
+                } else {
+                    currentName = leftPhysicalPath;
+                }
+
+                AppContext::GetInstance().CompareCtrl->CenterDialogOnPaneIfNeeded(hwnd, ComparePane::Left);
+                std::wstring newName = AppContext::GetInstance().DialogCtrl->ShowInputDialog(
+                    hwnd, StripMenuShortcut(AppStrings::g.Context_Rename),
+                    AppStrings::g.Dialog_Prompt_EnterNewFilename ? AppStrings::g.Dialog_Prompt_EnterNewFilename : L"Enter new filename:",
+                    currentName);
+                ClearDialogCenter();
+                if (!newName.empty()) {
+                    bool newHasExt = (newName.find_last_of(L'.') != std::wstring::npos);
+                    if (!newHasExt) {
+                        size_t dotPos = currentName.find_last_of(L'.');
+                        if (dotPos != std::wstring::npos) {
+                            newName += currentName.substr(dotPos);
+                        }
+                    }
+                }
+
+                if (!newName.empty() && newName != currentName) {
+                    std::wstring newPath = currentFolder + newName;
+                    std::wstring oldPath = leftPhysicalPath;
+                    if (MoveFileW(oldPath.c_str(), newPath.c_str())) {
+                        g_undoManager.PushRename(oldPath, newPath, true);
+                        AppContext::GetInstance().CompareCtrl->LoadImageIntoLeftSlot(hwnd, newPath, CompareSlotCallback(
+                            [](void* u, bool success) {
+                                auto h = static_cast<HWND>(u);
+                                if (IsWindow(h) && success) {
+                                    g_osd.Show(h, AppStrings::g.OSD_Renamed ? AppStrings::g.OSD_Renamed : L"Renamed", false);
+                                    MarkCompareDirty();
+                                    RequestRepaint(PaintLayer::Image | PaintLayer::Static);
+                                }
+                            },
+                            hwnd
+                        ));
+                    } else {
+                        g_osd.Show(hwnd, AppStrings::g.OSD_RenameFailed ? AppStrings::g.OSD_RenameFailed : L"Rename Failed", true);
+                    }
+                }
+                break;
+            }
+
+            if (!GetPaneContext(PaneSlot::Primary).path.empty()) {
+                const std::wstring primaryPhysicalPath = FileNavigator::GetPhysicalPath(GetPaneContext(PaneSlot::Primary).path);
+                // [RAW+JPEG Pairing] Route folded pairs to HandlePairedRename
+                if (!IsCompareModeActive()) {
+                    auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
+                    const std::wstring cur = primaryPhysicalPath;
+                    std::wstring renderedPath, rawPath;
+                    if (const auto* pr = nav.GetPairedRaw(FileNavigator::PathToImageID(cur))) {
+                        renderedPath = cur;                       // viewing the rendered face
+                        rawPath = pr->path;
+                    } else if (!g_pairViewRawPath.empty() && cur == g_pairViewRawPath &&
+                               !g_pairViewRenderedPath.empty()) {
+                        rawPath = cur;                            // viewing the RAW face
+                        renderedPath = g_pairViewRenderedPath;
+                    }
+                    if (!renderedPath.empty() && !rawPath.empty()) {
+                        HandlePairedRename(hwnd, renderedPath, rawPath);
+                        break;
+                    }
+                }
+
+                std::wstring currentFolder = L"";
+                std::wstring currentName = L"";
+                size_t lastSlash = primaryPhysicalPath.find_last_of(L"\\/");
+                if (lastSlash != std::wstring::npos) {
+                    currentFolder = primaryPhysicalPath.substr(0, lastSlash + 1);
+                    currentName = primaryPhysicalPath.substr(lastSlash + 1);
+                } else {
+                    currentName = primaryPhysicalPath;
+                }
+                
+                // Show Input Dialog
+                AppContext::GetInstance().CompareCtrl->CenterDialogOnPaneIfNeeded(hwnd, ComparePane::Right);
+                std::wstring newName = AppContext::GetInstance().DialogCtrl->ShowInputDialog(
+                    hwnd, StripMenuShortcut(AppStrings::g.Context_Rename),
+                    AppStrings::g.Dialog_Prompt_EnterNewFilename ? AppStrings::g.Dialog_Prompt_EnterNewFilename : L"Enter new filename:",
+                    currentName);
+                ClearDialogCenter();
+                
+                // [Feature] Auto-append extension if missing
+                if (!newName.empty()) {
+                    bool newHasExt = (newName.find_last_of(L'.') != std::wstring::npos);
+                    if (!newHasExt) {
+                         size_t dotPos = currentName.find_last_of(L'.');
+                         if (dotPos != std::wstring::npos) {
+                             newName += currentName.substr(dotPos);
+                         }
+                    }
+                }
+                
+                if (!newName.empty() && newName != currentName) {
+                    std::wstring newPath = currentFolder + newName;
+                    
+                    // Release resources before rename (Critical)
+                    ReleaseImageResources();
+                    
+                    std::wstring oldPath = primaryPhysicalPath;
+                    if (MoveFileW(oldPath.c_str(), newPath.c_str())) {
+                        g_undoManager.PushRename(oldPath, newPath, false);
+                        GetPaneContext(PaneSlot::Primary).path = newPath;
+                        GetPaneContext(PaneSlot::Primary).navigator.Initialize(newPath, hwnd); // Update navigator list explicitly
+                        
+                        // Reload image from new path
+                        g_preservedViewState = GetPaneContext(PaneSlot::Primary).view;
+                        g_preserveViewStateOnNextLoad = true;
+                        LoadImageAsync(hwnd, GetPaneContext(PaneSlot::Primary).navigator.GetResolvedPath(newPath).c_str()); 
+                        
+                        g_osd.Show(hwnd, AppStrings::g.OSD_Renamed ? AppStrings::g.OSD_Renamed : L"Renamed", false);
+                    } else {
+                        // Failed, reload original
+                        g_preservedViewState = GetPaneContext(PaneSlot::Primary).view;
+                        g_preserveViewStateOnNextLoad = true;
+                        LoadImageAsync(hwnd, GetPaneContext(PaneSlot::Primary).path); 
+                        g_osd.Show(hwnd, AppStrings::g.OSD_RenameFailed ? AppStrings::g.OSD_RenameFailed : L"Rename Failed", true);
+                    }
+                }
+                RequestRepaint(PaintLayer::All);
+            }
+            break;
+        }
+        case IDM_DELETE: {
+            if (isBookModeContext) break;
+            if (IsCompareModeActive() && AppContext::GetInstance().Compare.contextPane == ComparePane::Left && !GetPaneContext(PaneSlot::Left).path.empty()) {
+                std::wstring recycleTarget = FileNavigator::GetPhysicalPath(GetPaneContext(PaneSlot::Left).path);
+                size_t lastSlash = recycleTarget.find_last_of(L"\\/");
+                std::wstring filename = (lastSlash != std::wstring::npos) ? recycleTarget.substr(lastSlash + 1) : recycleTarget;
+                auto& leftNavigator = GetPaneContext(PaneSlot::Left).navigator;
+                if (leftNavigator.Count() <= 0 || leftNavigator.GetFile(leftNavigator.Index()) != recycleTarget) {
+                    leftNavigator.Initialize(recycleTarget);
+                }
+
+                bool confirmed = true;
+                if (g_config.ConfirmDelete) {
+                    const wchar_t* dlgMessage = AppStrings::g.Dialog_Prompt_MoveToRecycleBin ? AppStrings::g.Dialog_Prompt_MoveToRecycleBin : L"Move to Recycle Bin?";
+                    const wchar_t* delLabel = AppStrings::g.Dialog_Button_Delete ? AppStrings::g.Dialog_Button_Delete : L"Delete";
+                    const wchar_t* cancelLabel = AppStrings::g.Dialog_Cancel ? AppStrings::g.Dialog_Cancel : L"Cancel";
+                    std::vector<DialogButton> dlgButtons;
+                    dlgButtons.emplace_back(DialogResult::Yes, delLabel);
+                    dlgButtons.emplace_back(DialogResult::Cancel, cancelLabel);
+                    if (IsCompareModeActive()) {
+                        const D2D1_RECT_F vp = AppContext::GetInstance().CompareCtrl->GetViewport(hwnd, AppContext::GetInstance().Compare.contextPane);
+                        SetDialogCenter((vp.left + vp.right) * 0.5f, (vp.top + vp.bottom) * 0.5f);
+                    }
+                    DialogResult dlgResult = AppContext::GetInstance().DialogCtrl->ShowDialog(hwnd, filename.c_str(), dlgMessage,
+                                                                  D2D1::ColorF(0.85f, 0.25f, 0.25f), dlgButtons, true, AppStrings::g.Checkbox_NeverConfirmDelete, L"");
+                    ClearDialogCenter();
+                    confirmed = (dlgResult == DialogResult::Yes);
+                    if (confirmed && AppContext::GetInstance().Dialog.IsChecked) {
+                        g_config.ConfirmDelete = false;
+                        SaveConfig();
+                    }
+                }
+
+                if (confirmed) {
+                    std::wstring pathCopy = recycleTarget;
+                    pathCopy.push_back(L'\0');
+                    SHFILEOPSTRUCTW op = {};
+                    op.wFunc = FO_DELETE;
+                    op.pFrom = pathCopy.c_str();
+                    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT;
+                    if (SHFileOperationW(&op) == 0) {
+                        g_osd.Show(hwnd, AppStrings::g.OSD_MovedToRecycleBin, false);
+                        g_undoManager.PushDelete(recycleTarget, true);
+
+                        std::wstring nextPath = leftNavigator.PeekNext();
+                        if (nextPath == recycleTarget) nextPath = leftNavigator.PeekPrevious();
+
+                        if (!nextPath.empty()) {
+                            AppContext::GetInstance().CompareCtrl->LoadImageIntoLeftSlot(hwnd, nextPath, CompareSlotCallback(
+                                [](void* u, bool success) {
+                                    auto h = static_cast<HWND>(u);
+                                    if (!IsWindow(h)) return;
+                                    if (success) {
+                                        AppContext::GetInstance().Compare.activePane = ComparePane::Left;
+                                        AppContext::GetInstance().Compare.contextPane = ComparePane::Left;
+                                        AppContext::GetInstance().Compare.selectedPane = ComparePane::Left;
+                                        MarkCompareDirty();
+                                        RequestRepaint(PaintLayer::Image | PaintLayer::Static | PaintLayer::Dynamic);
+                                    } else {
+                                        GetPaneContext(PaneSlot::Left).Reset();
+                                        AppContext::GetInstance().CompareCtrl->ExitMode(h);
+                                        RequestRepaint(PaintLayer::All);
+                                    }
+                                },
+                                hwnd
+                            ));
+                        } else {
+                            GetPaneContext(PaneSlot::Left).Reset();
+                            AppContext::GetInstance().CompareCtrl->ExitMode(hwnd);
+                            RequestRepaint(PaintLayer::All);
+                        }
+                    }
+                }
+                break;
+            }
+
+            // [RAW+JPEG Pairing] Deleting a folded pair is a three-way choice
+            // (whole pair / RAW only / rendered only) -- it must never silently
+            // recycle both, per the #201 discussion. Shown for a folded pair in
+            // single view whether the rendered face or the RAW face (via D) is
+            // on screen; the choice IS the confirmation, so it appears even when
+            // Confirm-on-Delete is off (the target is otherwise ambiguous).
+            // An in-progress edit (IsDirty -- OriginalFilePath is set on every
+            // clean load, so it is not the edit-mode signal) falls through to
+            // the edit-aware path below.
+            if (!IsCompareModeActive() &&
+                !GetPaneContext(PaneSlot::Primary).editState.IsDirty) {
+                auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
+                const std::wstring cur = GetPaneContext(PaneSlot::Primary).path;
+                std::wstring renderedPath, rawPath;
+                if (const auto* pr = nav.GetPairedRaw(nav.GetImageID(nav.Index()))) {
+                    renderedPath = cur;                       // viewing the rendered face
+                    rawPath = pr->path;
+                } else if (!g_pairViewRawPath.empty() && cur == g_pairViewRawPath &&
+                           !g_pairViewRenderedPath.empty()) {
+                    rawPath = cur;                            // viewing the RAW face
+                    renderedPath = g_pairViewRenderedPath;
+                }
+                if (!renderedPath.empty() && !rawPath.empty()) {
+                    HandlePairedDelete(hwnd, renderedPath, rawPath, true);
+                    break;
+                }
+            }
+
+            // [v9.9 Fix] Handle Deletion during Edit/Transform
+            // Determine actual target to recycle and temp file to map
+            std::wstring recycleTarget = FileNavigator::GetPhysicalPath(GetPaneContext(PaneSlot::Primary).path);
+            std::wstring tempToDelete = L"";
+            
+            if (!GetPaneContext(PaneSlot::Primary).editState.OriginalFilePath.empty()) {
+                // We are in edit mode (Rotate/Flip), so target is the ORIGINAL file
+                recycleTarget = FileNavigator::GetPhysicalPath(GetPaneContext(PaneSlot::Primary).editState.OriginalFilePath);
+                // And we must cleanup the temp file too
+                tempToDelete = GetPaneContext(PaneSlot::Primary).editState.TempFilePath;
+            }
+
+            if (!recycleTarget.empty()) {
+                // Get filename for display
+                size_t lastSlash = recycleTarget.find_last_of(L"\\/");
+                std::wstring filename = (lastSlash != std::wstring::npos) ? recycleTarget.substr(lastSlash + 1) : recycleTarget;
+                
+                bool confirmed = true; // Default to confirmed if ConfirmDelete is off
+                
+                // Show confirmation dialog only if ConfirmDelete is enabled
+                if (g_config.ConfirmDelete) {
+                    const wchar_t* dlgMessage = AppStrings::g.Dialog_Prompt_MoveToRecycleBin ? AppStrings::g.Dialog_Prompt_MoveToRecycleBin : L"Move to Recycle Bin?";
+                    const wchar_t* delLabel = AppStrings::g.Dialog_Button_Delete ? AppStrings::g.Dialog_Button_Delete : L"Delete";
+                    const wchar_t* cancelLabel = AppStrings::g.Dialog_Cancel ? AppStrings::g.Dialog_Cancel : L"Cancel";
+                    std::vector<DialogButton> dlgButtons;
+                    dlgButtons.emplace_back(DialogResult::Yes, delLabel);
+                    dlgButtons.emplace_back(DialogResult::Cancel, cancelLabel);
+                    if (IsCompareModeActive() && AppContext::GetInstance().Compare.contextPane == ComparePane::Right) {
+                        const D2D1_RECT_F vp = AppContext::GetInstance().CompareCtrl->GetViewport(hwnd, ComparePane::Right);
+                        SetDialogCenter((vp.left + vp.right) * 0.5f, (vp.top + vp.bottom) * 0.5f);
+                    }
+
+                    DialogResult dlgResult = AppContext::GetInstance().DialogCtrl->ShowDialog(hwnd, filename.c_str(), dlgMessage,
+                                                                 D2D1::ColorF(0.85f, 0.25f, 0.25f), dlgButtons, true, AppStrings::g.Checkbox_NeverConfirmDelete, L"");
+                    ClearDialogCenter();
+                    confirmed = (dlgResult == DialogResult::Yes);
+                    if (confirmed && AppContext::GetInstance().Dialog.IsChecked) {
+                        g_config.ConfirmDelete = false;
+                        SaveConfig();
+                    }
+                }
+
+                
+                if (confirmed) {
+                    // Peek next using Navigator (which should still track the collection)
+                    std::wstring nextPath = GetPaneContext(PaneSlot::Primary).navigator.PeekNext();
+                    if (nextPath == recycleTarget) nextPath = GetPaneContext(PaneSlot::Primary).navigator.PeekPrevious();
+                    
+                    // Release image before delete (Critical for file lock)
+                    ReleaseImageResources();
+                    
+                    // Use SHFileOperation for recycle bin
+                    std::wstring pathCopy = recycleTarget;
+                    pathCopy.push_back(L'\0'); // Double null terminator
+                    SHFILEOPSTRUCTW op = {};
+                    op.wFunc = FO_DELETE;
+                    op.pFrom = pathCopy.c_str();
+                    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT;
+                    
+                    if (SHFileOperationW(&op) == 0) {
+                        g_osd.Show(hwnd, AppStrings::g.OSD_MovedToRecycleBin, false);
+                        g_undoManager.PushDelete(recycleTarget, false);
+                        ImageID targetId = FileNavigator::PathToImageID(recycleTarget);
+                        g_thumbMgr.Evict(targetId);
+                        if (g_gallery.IsVisible()) {
+                            g_gallery.Initialize(&g_thumbMgr, &GetPaneContext(PaneSlot::Primary).navigator);
+                        }
+                        
+                        // [Fix] Verify and delete the temp file if it exists
+                        if (!tempToDelete.empty() && FileExists(tempToDelete.c_str())) {
+                             DeleteFileW(tempToDelete.c_str());
+                        }
+
+                        RequestRepaint(PaintLayer::All);
+                        GetPaneContext(PaneSlot::Primary).editState.Reset();
+                        GetPaneContext(PaneSlot::Primary).view.Reset();
+                        GetPaneContext(PaneSlot::Primary).resource.Reset();
+                        
+                        // Re-init navigator if needed (though usually list is handled by next/prev logic, 
+                        // strictly we might want to refresh list, but let's stick to PeekNext flow)
+                        // Ideally we should remove the file from navigator list too, but Initialize handles that.
+                        // For QuickView, re-init is safer to sync with FS changes.
+                        if (!nextPath.empty()) {
+                             // Initialize will scan directory again
+                             // But wait, if we scan, we might lose 'nextPath' context if folder content changed vastly?
+                             // Optimization: Just load nextPath. Initialize inside Navigate will handle it?
+                             // NavigateTo doesn't init navigator. 
+                             // Let's call Initialize(nextPath) to refresh list and set index.
+                             GetPaneContext(PaneSlot::Primary).navigator.Initialize(nextPath, hwnd);
+                             LoadImageAsync(hwnd, GetPaneContext(PaneSlot::Primary).navigator.GetResolvedPath(nextPath).c_str());
+                             if (IsCompareModeActive()) {
+                                 MarkCompareDirty();
+                             }
+                        } else {
+                             // Empty folder?
+                             GetPaneContext(PaneSlot::Primary).navigator.Initialize(L"", hwnd);
+                             if (IsCompareModeActive()) {
+                                 AppContext::GetInstance().CompareCtrl->ExitMode(hwnd);
+                             }
+                             RequestRepaint(PaintLayer::All);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case IDM_LOCK_WINDOW_SIZE: {
+            SetLockWindowSize(hwnd, !g_runtime.LockWindowSize);
+            break;
+        }
+        case IDM_SHOW_INFO_PANEL: {
+            g_runtime.ShowInfoPanel = !g_runtime.ShowInfoPanel;
+            
+            // When turning on, set expanded state based on ToolbarInfoDefault config
+            if (g_runtime.ShowInfoPanel) {
+                if (g_gallery.IsVisible() && !g_gallery.IsPinned()) {
+                    g_gallery.Close();
+                    NotifyGallerySessionEnded();
+                    RestoreOverlayWindowState(hwnd);
+                }
+                g_runtime.InfoPanelExpanded = (g_config.ToolbarInfoDefault == 1); // 0=Lite, 1=Full
+                EnsureInfoPanelDataLoaded(hwnd);
+            }
+ 
+            g_toolbar.SetExifState(g_runtime.ShowInfoPanel);
+            if (g_runtime.ShowInfoPanel) {
+                AdjustWindowForOverlay(hwnd, false);
+            } else {
+                AdjustWindowForOverlay(hwnd, true);
+            }
+            RequestRepaint(PaintLayer::Static);
+            break;
+        }
+        case IDM_ALWAYS_ON_TOP: {
+            g_config.AlwaysOnTop = !g_config.AlwaysOnTop;
+            SaveConfig();
+            SetWindowPos(hwnd, g_config.AlwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST,
+                         0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            g_osd.Show(hwnd, g_config.AlwaysOnTop ? AppStrings::g.OSD_AlwaysOnTopOn : AppStrings::g.OSD_AlwaysOnTopOff, false);
+            RequestRepaint(PaintLayer::Static | PaintLayer::Dynamic);
+            break;
+        }
+
+        case IDM_COMPARE_MODE: {
+            if (IsCompareModeActive()) {
+                AppContext::GetInstance().CompareCtrl->ExitMode(hwnd);
+                ReturnToPairFaceAfterCompareExit(hwnd);
+            } else {
+                AppContext::GetInstance().CompareCtrl->EnterMode(hwnd);
+            }
+            RequestRepaint(PaintLayer::All);
+            break;
+        }
+
+        case IDM_OVERLAY_MODE: {
+            if (IsOverlayModeActive()) ExitOverlayMode(hwnd);
+            else EnterOverlayMode(hwnd);
+            RequestRepaint(PaintLayer::All);
+            break;
+        }
+
+        case IDM_TOGGLE_SPAN: {
+             // [Persistence] Update Config & Runtime
+             g_config.EnableCrossMonitor = !g_config.EnableCrossMonitor;
+             g_runtime.CrossMonitorMode = g_config.EnableCrossMonitor;
+             SaveConfig();
+
+             // If fullscreen, re-apply fullscreen directly to avoid a windowed/maximized flash
+             if (g_isFullScreen) {
+                 SetFullscreenMode(hwnd, true);
+                 RequestRepaint(PaintLayer::All);
+                 ScheduleDebouncedSuperResolution(hwnd);
+             }
+             std::wstring msg = g_runtime.CrossMonitorMode ? AppStrings::g.OSD_SpanOn : AppStrings::g.OSD_SpanOff;
+             g_osd.Show(hwnd, msg, false);
+             break;
+        }
+        
+        case IDM_HUD_GALLERY: HandleHotkeyAction(hwnd, HotkeyAction::ToggleGallery); break;
+
+        case IDM_LITE_INFO:
+             g_runtime.ShowInfoPanel = true;
+             g_runtime.InfoPanelExpanded = false; // Lite = not expanded
+             EnsureInfoPanelDataLoaded(hwnd);
+             g_toolbar.SetExifState(true);
+             AdjustWindowForOverlay(hwnd, false);
+             RequestRepaint(PaintLayer::Static);
+             break;
+
+        case IDM_FULL_INFO:
+             g_runtime.ShowInfoPanel = true;
+             g_runtime.InfoPanelExpanded = true; // Full = expanded
+             EnsureInfoPanelDataLoaded(hwnd);
+             g_toolbar.SetExifState(true);
+             AdjustWindowForOverlay(hwnd, false);
+             RequestRepaint(PaintLayer::Static);
+             break;
+
+        // Invoke the actions directly: these used to be routed by faking a
+        // keypress, which only worked through the hardcoded 0/1 fallback.
+        case IDM_ZOOM_100: HandleHotkeyAction(hwnd, HotkeyAction::Zoom100); break;
+        case IDM_ZOOM_FIT: HandleHotkeyAction(hwnd, HotkeyAction::ZoomFit); break;
+        case IDM_ZOOM_FIT_WINDOW: HandleHotkeyAction(hwnd, HotkeyAction::ZoomFitWindow); break;
+        case IDM_ZOOM_FILL: HandleHotkeyAction(hwnd, HotkeyAction::ZoomFill); break;
+        case IDM_ZOOM_IN:  SendMessage(hwnd, WM_KEYDOWN, VK_ADD, 0); break;
+        case IDM_ZOOM_OUT: SendMessage(hwnd, WM_KEYDOWN, VK_SUBTRACT, 0); break;
+
+        case IDM_ROTATE_CW:  PerformTransform(hwnd, TransformType::Rotate90CW); break;
+        case IDM_ROTATE_CCW: PerformTransform(hwnd, TransformType::Rotate90CCW); break;
+        case IDM_FLIP_H:     PerformTransform(hwnd, TransformType::FlipHorizontal); break;
+        case IDM_FLIP_V:     PerformTransform(hwnd, TransformType::FlipVertical); break;
+
+        case IDM_RENDER_RAW: {
+             // [RAW+JPEG Pairing] For a paired item in single view this action
+             // switches the DISPLAYED FILE: rendered JPG <-> hidden RAW (full
+             // decode -- the RAW's embedded preview is essentially the JPG).
+             if (!contextLeft && !IsCompareModeActive() && !contextPath.empty()) {
+                 const auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
+                 const FileNavigator::PairedRaw* pairedRaw = nav.GetPairedRaw(FileNavigator::PathToImageID(contextPath));
+                 std::wstring renderedBack;
+                 if (!pairedRaw) {
+                     if (!g_pairViewRawPath.empty() && contextPath == g_pairViewRawPath) {
+                         // Currently viewing the RAW side (tracked state: robust
+                         // even if a rescan unfolded the pair meanwhile)
+                         renderedBack = g_pairViewRenderedPath;
+                     } else {
+                         std::wstring r = nav.GetResolvedPath(contextPath);
+                         if (r != contextPath) renderedBack = std::move(r);
+                     }
+                 }
+                 if (pairedRaw || !renderedBack.empty()) {
+                     const bool toRaw = (pairedRaw != nullptr);
+                     // Remember the pair BEFORE loading: the load pipeline uses
+                     // this to treat the switch as "same photo" (preserves
+                     // ForceRawDecode and other temporary state)
+                     g_pairViewRawPath = toRaw ? pairedRaw->path : contextPath;
+                     g_pairViewRenderedPath = toRaw ? contextPath : renderedBack;
+
+                     g_runtime.ForceRawDecode = toRaw;
+                     g_toolbar.SetRawState(true, toRaw, true);
+                     if (g_imageEngine) {
+                         g_imageEngine->UpdateConfig(g_runtime);
+                         // No SetForceRefresh: the two sides are different
+                         // files, and the engine's RAW quality check decides
+                         // between a cached frame and a re-decode.
+                     }
+                     g_preservedViewState = GetPaneContext(PaneSlot::Primary).view;
+                     g_preserveViewStateOnNextLoad = true;
+                     ReleaseImageResources();
+                     LoadImageAsync(hwnd, toRaw ? g_pairViewRawPath.c_str() : g_pairViewRenderedPath.c_str());
+                     g_osd.Show(hwnd, toRaw ? L"Paired RAW (Full Decode)" : L"Paired Rendered Image", false);
+                     RequestRepaint(PaintLayer::All);
+                     break;
+                 }
+             }
+
+             // [Fix] Toggle Force RAW Decode based on the selected pane's ACTUAL decode state.
+             // This prevents "double click required" bugs when switching panes with mismatched states.
+             bool isFullDecode = contextLeft ? GetPaneContext(PaneSlot::Left).metadata.IsRawFullDecode : GetPaneContext(PaneSlot::Primary).metadata.IsRawFullDecode;
+             g_runtime.ForceRawDecode = !isFullDecode;
+             g_toolbar.SetRawState(true, g_runtime.ForceRawDecode); // Update toolbar icon
+             
+             if (!contextPath.empty()) {
+                 if (contextLeft) {
+                     AppContext::GetInstance().CompareCtrl->LoadImageIntoLeftSlot(hwnd, contextPath, [](bool success){
+                         if (success) {
+                             AppContext::GetInstance().Compare.activePane = ComparePane::Left;
+                             MarkCompareDirty();
+                             RequestRepaint(PaintLayer::Image | PaintLayer::Static);
+                         }
+                     });
+                 } else {
+                     if (g_imageEngine) {
+                         g_imageEngine->UpdateConfig(g_runtime); // [Fix] Push config to engine
+                         g_imageEngine->SetForceRefresh(true);
+                     }
+                     g_preservedViewState = GetPaneContext(PaneSlot::Primary).view;
+                     g_preserveViewStateOnNextLoad = true;
+                     ReleaseImageResources();
+                     LoadImageAsync(hwnd, contextPath.c_str()); 
+                 }
+             }
+             
+             std::wstring msg = g_runtime.ForceRawDecode ? L"RAW: Full Decode (Temporary)" : L"RAW: Embedded Preview (Temporary)";
+             g_osd.Show(hwnd, msg, false);
+             RequestRepaint(PaintLayer::All);
+             break;
+        }
+
+        case IDM_SORT_AUTO:
+        case IDM_SORT_NAME:
+        case IDM_SORT_MODIFIED:
+        case IDM_SORT_DATE_TAKEN:
+        case IDM_SORT_SIZE:
+        case IDM_SORT_TYPE: {
+            ApplySortPreferences(wmId - IDM_SORT_AUTO, g_config.SortDescending, hwnd);
+            break;
+        }
+
+        case IDM_SORT_ASCENDING:
+        case IDM_SORT_DESCENDING: {
+            ApplySortPreferences(g_config.SortOrder, wmId == IDM_SORT_DESCENDING, hwnd);
+            break;
+        }
+
+        case IDM_NAV_LOOP: {
+            g_config.NavLoop = !g_config.NavLoop;
+            g_runtime.NavLoop = g_config.NavLoop;
+            SaveConfig();
+            g_osd.Show(hwnd, g_runtime.NavLoop ? L"Navigation Loop: ON" : L"Navigation Loop: OFF", false);
+            break;
+        }
+        case IDM_NAV_THROUGH: {
+            g_config.NavTraverse = !g_config.NavTraverse;
+            g_runtime.NavTraverse = g_config.NavTraverse;
+            SaveConfig();
+            g_osd.Show(hwnd, g_runtime.NavTraverse ? L"Traverse Subfolders: ON" : L"Traverse Subfolders: OFF", false);
+            break;
+        }
+
+        case IDM_CMS_UNMANAGED:
+        case IDM_CMS_AUTO:
+        case IDM_CMS_SRGB:
+        case IDM_CMS_P3:
+        case IDM_CMS_ADOBERGB:
+        case IDM_CMS_GRAY:
+        case IDM_CMS_PROPHOTO: {
+             int newMode = (int)cmdId - (int)IDM_CMS_UNMANAGED;
+             if (contextLeft) {
+                 GetPaneContext(PaneSlot::Left).CmsModeOverride = newMode;
+             } else {
+                 g_runtime.CmsModeOverride = newMode;
+             }
+             
+             UpdateTargetColorSpaceForEngine(hwnd);
+
+             // If currently displaying a RAW file in Full Decode mode, re-trigger decode with the new color space
+             const auto& pane = GetPaneContext(contextLeft ? PaneSlot::Left : PaneSlot::Primary);
+             if (QuickView::IsRawPath(pane.path) && pane.metadata.IsRawFullDecode) {
+                 ReloadCurrentImage(hwnd);
+             } else {
+                 RefreshImageDisplay(hwnd);
+             }
+             if (!contextLeft) ScheduleGamutWarningAnalysis(hwnd);
+
+             std::wstring msg = L"Color Space: ";
+             switch (newMode) {
+                 case 0: msg += AppStrings::g.Settings_Option_CmsUnmanaged; break;
+                 case 1: msg += AppStrings::g.Settings_Option_Auto; break;
+                 case 2: msg += AppStrings::g.Settings_Option_CmssRGB; break;
+                 case 3: msg += AppStrings::g.Settings_Option_CmsP3; break;
+                 case 4: msg += AppStrings::g.Settings_Option_CmsAdobeRGB; break;
+                 case 5: msg += AppStrings::g.Settings_Option_CmsGray; break;
+                 case 6: msg += AppStrings::g.Settings_Option_CmsProPhoto; break;
+             }
+             g_osd.Show(hwnd, msg, false);
+             RequestRepaint(PaintLayer::All);
+             break;
+        }
+
+        case IDM_SOFT_PROOF_TOGGLE: {
+             std::wstring& currentProfile = contextLeft ? GetPaneContext(PaneSlot::Left).SoftProofProfilePath : g_runtime.SoftProofProfilePath;
+             bool& currentEnable = contextLeft ? GetPaneContext(PaneSlot::Left).EnableSoftProofing : g_runtime.EnableSoftProofing;
+
+             if (currentProfile.empty() && !g_config.CustomSoftProofProfile.empty()) {
+                 currentProfile = g_config.CustomSoftProofProfile;
+             }
+             if (currentProfile.empty()) {
+                 g_osd.Show(hwnd, L"Please select a Soft Proof Profile first.", false);
+                 break;
+             }
+             currentEnable = !currentEnable;
+             RefreshImageDisplay(hwnd);
+             if (!contextLeft) ScheduleGamutWarningAnalysis(hwnd);
+             g_osd.Show(hwnd, currentEnable ? L"Soft Proofing: ON" : L"Soft Proofing: OFF", false);
+             break;
+        }
+        case IDM_SOFT_PROOF_CUSTOM: {
+             if (contextLeft) {
+                 GetPaneContext(PaneSlot::Left).SoftProofProfilePath = g_config.CustomSoftProofProfile;
+                 GetPaneContext(PaneSlot::Left).EnableSoftProofing = true;
+             } else {
+                 g_runtime.SoftProofProfilePath = g_config.CustomSoftProofProfile;
+                 g_runtime.EnableSoftProofing = true;
+             }
+             RefreshImageDisplay(hwnd);
+             if (!contextLeft) ScheduleGamutWarningAnalysis(hwnd);
+             g_osd.Show(hwnd, L"Soft Proofing Target Updated", false);
+             break;
+        }
+
+        case IDM_PIXEL_ART_MODE: {
+             // Toggle Pixel Art Mode (Nearest Neighbor) - Temporary runtime override
+             bool isCurrentlyPixelArt = GetCurrentPixelArtState(hwnd);
+
+             if (isCurrentlyPixelArt) {
+                 g_runtime.PixelArtModeOverride = 2; // Force OFF
+                 g_osd.Show(hwnd, L"Pixel Art Mode: OFF", false);
+             } else {
+                 g_runtime.PixelArtModeOverride = 1; // Force ON
+                 g_osd.Show(hwnd, L"Pixel Art Mode: ON", false);
+             }
+
+             // Update interpolation immediately by redrawing the surface
+             if (GetPaneContext(PaneSlot::Primary).resource) {
+                 RenderImageToDComp(hwnd, GetPaneContext(PaneSlot::Primary).resource, true);
+                 if (g_compEngine && g_compEngine->IsInitialized()) {
+                     RECT rc; GetClientRect(hwnd, &rc);
+                     SyncDCompState(hwnd, (float)rc.right, (float)rc.bottom);
+                 }
+             }
+             RequestRepaint(PaintLayer::All);
+             break;
+        }
+
+        case IDM_WALLPAPER_FILL:
+        case IDM_WALLPAPER_FIT:
+        case IDM_WALLPAPER_TILE: {
+            if (!contextPath.empty()) {
+                // Use IDesktopWallpaper COM interface
+                CoInitialize(nullptr);
+                IDesktopWallpaper* pWallpaper = nullptr;
+                HRESULT hr = CoCreateInstance(__uuidof(DesktopWallpaper), nullptr, CLSCTX_ALL, 
+                                              IID_PPV_ARGS(&pWallpaper));
+                if (SUCCEEDED(hr) && pWallpaper) {
+                    DESKTOP_WALLPAPER_POSITION pos = DWPOS_FILL;
+                    if (cmdId == IDM_WALLPAPER_FIT) pos = DWPOS_FIT;
+                    else if (cmdId == IDM_WALLPAPER_TILE) pos = DWPOS_TILE;
+                    
+                    pWallpaper->SetPosition(pos);
+                    hr = pWallpaper->SetWallpaper(nullptr, contextPath.c_str());
+                    pWallpaper->Release();
+                    
+                    if (SUCCEEDED(hr)) {
+                        g_osd.Show(hwnd, AppStrings::g.OSD_WallpaperSet, false);
+                    } else {
+                        g_osd.Show(hwnd, AppStrings::g.OSD_WallpaperFailed, true);
+                    }
+                    RequestRepaint(PaintLayer::Dynamic);
+                }
+                CoUninitialize();
+            }
+            break;
+        }
+
+        case IDM_FIX_EXTENSION: {
+            if (!contextPath.empty() && !contextMeta.Format.empty()) {
+                std::wstring fmt = contextMeta.Format;
+                std::transform(fmt.begin(), fmt.end(), fmt.begin(), ::towlower);
+                
+                std::wstring_view newExt = GetPrimaryExtensionForFormat(fmt);
+                
+                if (!newExt.empty()) {
+                    size_t lastDot = contextPath.find_last_of(L'.');
+                    std::wstring basePath = (lastDot != std::wstring_view::npos) ? std::wstring(contextPath.substr(0, lastDot)) : std::wstring(contextPath);
+                    std::wstring newPath = basePath + std::wstring(newExt);
+                    
+                    std::wstring msg = L"Format detected: " + contextMeta.Format + L"\nChange extension to " + std::wstring(newExt) + L"?";
+                    
+                    std::vector<DialogButton> buttons = {
+                        { DialogResult::Yes, L"Rename", true },
+                        { DialogResult::Cancel, L"Cancel" }
+                    };
+                    
+                    DialogResult result = AppContext::GetInstance().DialogCtrl->ShowDialog(hwnd, L"Fix Extension", msg, D2D1::ColorF(D2D1::ColorF::Orange), buttons);
+                    if (result == DialogResult::Yes) {
+                        if (contextLeft) {
+                            if (MoveFileW(contextPath.c_str(), newPath.c_str())) {
+                                AppContext::GetInstance().CompareCtrl->LoadImageIntoLeftSlot(hwnd, newPath, CompareSlotCallback(
+                                    [](void* u, bool success) {
+                                        auto h = static_cast<HWND>(u);
+                                        if (IsWindow(h) && success) {
+                                            g_osd.Show(h, L"Extension Fixed (Left)", false);
+                                            MarkCompareDirty();
+                                            RequestRepaint(PaintLayer::Image | PaintLayer::Static);
+                                        }
+                                    },
+                                    hwnd
+                                ));
+                            } else {
+                                g_osd.Show(hwnd, std::wstring(L"Rename Failed"), true);
+                            }
+                        } else {
+                            ReleaseImageResources();
+                            if (MoveFileW(contextPath.c_str(), newPath.c_str())) {
+                                GetPaneContext(PaneSlot::Primary).path = newPath;
+                                g_preservedViewState = GetPaneContext(PaneSlot::Primary).view;
+                                g_preserveViewStateOnNextLoad = true;
+                                LoadImageAsync(hwnd, newPath);
+                                g_osd.Show(hwnd, L"Extension Fixed", false);
+                            } else {
+                                g_preservedViewState = GetPaneContext(PaneSlot::Primary).view;
+                                g_preserveViewStateOnNextLoad = true;
+                                LoadImageAsync(hwnd, GetPaneContext(PaneSlot::Primary).path); // Reload old
+                                g_osd.Show(hwnd, std::wstring(L"Rename Failed"), true);
+                            }
+                        }
+                    }
+                    RequestRepaint(PaintLayer::All);
+                }
+            }
+            break;
+        }
+        case IDM_SETTINGS: {
+            EnsureSettingsInitialized(hwnd);
+            if (g_settingsOverlay.IsVisible()) {
+                g_settingsOverlay.OpenTab(0);
+            } else {
+                if (g_gallery.IsVisible()) {
+                    g_gallery.Close();
+                    NotifyGallerySessionEnded();
+                    RestoreOverlayWindowState(hwnd);
+                }
+                SaveOverlayWindowState(hwnd);
+                g_settingsOverlay.Toggle(); // Open
+            }
+            RequestRepaint(PaintLayer::Static);
+            break;
+        }
+
+        case IDM_EXIT: {
+            RequestCloseWindow(hwnd);
+            break;
+        }
+        // TODO: Implement other menu commands
+        default:
+            break;
+        }
+        return 0;
+}
+
+static void ExecuteSmartZoom(HWND hwnd, POINT pt) {
+    if (IsCompareModeActive()) {
+        ComparePane pane = AppContext::GetInstance().CompareCtrl->HitTest(hwnd, pt);
+        const float fit = ComputeComparePaneFitScale(hwnd, pane);
+        const float zoom100 = 1.0f / fit;
+        const float curZoom = (pane == ComparePane::Left) ? GetPaneContext(PaneSlot::Left).view.Zoom : GetRightCompareView().Zoom;
+        const bool targetTo100 = (fabsf(curZoom - zoom100) >= 0.001f);
+
+        if (AppContext::GetInstance().Compare.syncZoom) {
+            SetComparePaneZoomPreset(hwnd, ComparePane::Left, targetTo100);
+            SetComparePaneZoomPreset(hwnd, ComparePane::Right, targetTo100);
+        } else {
+            SetComparePaneZoomPreset(hwnd, pane, targetTo100);
+        }
+
+        if (AppContext::GetInstance().Compare.syncPan) {
+            if (pane == ComparePane::Left) {
+                GetPaneContext(PaneSlot::Primary).view.PanX = GetPaneContext(PaneSlot::Left).view.PanX;
+                GetPaneContext(PaneSlot::Primary).view.PanY = GetPaneContext(PaneSlot::Left).view.PanY;
+            } else {
+                GetPaneContext(PaneSlot::Left).view.PanX = GetPaneContext(PaneSlot::Primary).view.PanX;
+                GetPaneContext(PaneSlot::Left).view.PanY = GetPaneContext(PaneSlot::Primary).view.PanY;
+            }
+        }
+        MarkCompareDirty();
+        RequestRepaint(PaintLayer::Image | PaintLayer::Dynamic);
+
+        wchar_t leftBuf[32], rightBuf[32];
+        swprintf_s(leftBuf, L"%s%d%%", AppStrings::g.OSD_ZoomPrefix, (int)std::round(GetPaneContext(PaneSlot::Left).view.Zoom * 100.0f));
+        swprintf_s(rightBuf, L"%s%d%%", AppStrings::g.OSD_ZoomPrefix, (int)std::round(GetRightCompareView().Zoom * 100.0f));
+        g_osd.ShowCompare(hwnd, leftBuf, rightBuf);
+        return;
+    }
+
+    if (GetPaneContext(PaneSlot::Primary).resource) {
+        float currentRealScale = GetCurrentRealScale(hwnd);
+        bool is100Percent = (fabsf(currentRealScale - 1.0f) < 0.001f);
+
+        HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{}; mi.cbSize = sizeof(mi); GetMonitorInfoW(hMon, &mi);
+        int maxW = mi.rcWork.right - mi.rcWork.left;
+        int maxH = mi.rcWork.bottom - mi.rcWork.top;
+        
+        RECT rcWin; GetWindowRect(hwnd, &rcWin);
+        int winWidth = rcWin.right - rcWin.left;
+        int winHeight = rcWin.bottom - rcWin.top;
+
+        bool isMaximizedOrFullscreen = IsZoomed(hwnd) || g_isFullScreen;
+        bool isWindowFixed = isMaximizedOrFullscreen || g_runtime.LockWindowSize;
+        bool isFitWindow = (winWidth >= maxW - 2 || winHeight >= maxH - 2) || isMaximizedOrFullscreen;
+
+        if (isWindowFixed) {
+            if (is100Percent) {
+                PerformZoomFit(hwnd);
+            } else {
+                PerformZoom100(hwnd);
+            }
+        } else {
+            if (is100Percent) {
+                if (s_restoredWindowRect.right > s_restoredWindowRect.left) {
+                    PerformRestoreWindow(hwnd);
+                } else {
+                    GetWindowRect(hwnd, &s_restoredWindowRect);
+                    PerformZoomFit(hwnd, 1.0f);
+                }
+            } else if (isFitWindow) {
+                PerformZoom100(hwnd);
+            } else {
+                if (s_restoredWindowRect.right == 0) GetWindowRect(hwnd, &s_restoredWindowRect);
+                PerformZoomFit(hwnd, 1.0f);
+            }
+        }
+    }
+}
+
+static void ShowContextMenuAtClientPt(HWND hwnd, POINT ptClient);
+
+static bool g_wheelPanModeActive = false;
+
+void ResetWheelPanMode() {
+    g_wheelPanModeActive = false;
+}
+
+static uint8_t GetCurrentMouseModifiers(uint16_t excludeVk = 0) {
+    uint8_t mods = 0;
+    if (GetKeyState(VK_CONTROL) & 0x8000) mods |= MouseModMask::Ctrl;
+    if (GetKeyState(VK_SHIFT) & 0x8000)   mods |= MouseModMask::Shift;
+    if (GetKeyState(VK_MENU) & 0x8000)    mods |= MouseModMask::Alt;
+
+    if (excludeVk != VK_LBUTTON && (GetKeyState(VK_LBUTTON) & 0x8000)) mods |= MouseModMask::HoldLeft;
+    if (excludeVk != VK_RBUTTON && (GetKeyState(VK_RBUTTON) & 0x8000)) mods |= MouseModMask::HoldRight;
+    if (excludeVk != VK_MBUTTON && (GetKeyState(VK_MBUTTON) & 0x8000)) mods |= MouseModMask::HoldMiddle;
+
+    const uint16_t physX1 = g_config.InvertXButton ? VK_XBUTTON2 : VK_XBUTTON1;
+    const uint16_t physX2 = g_config.InvertXButton ? VK_XBUTTON1 : VK_XBUTTON2;
+    if (excludeVk != VK_XBUTTON1 && (GetKeyState(physX1) & 0x8000)) mods |= MouseModMask::HoldX1;
+    if (excludeVk != VK_XBUTTON2 && (GetKeyState(physX2) & 0x8000)) mods |= MouseModMask::HoldX2;
+    return mods;
+}
+
+static void PerformWheelPan(HWND hwnd, float delta, bool isHorizontal) {
+    const float panStep = g_config.PanStepNormal;
+    const float offset = delta * panStep;
+    const float dx = isHorizontal ? offset : 0.0f;
+    const float dy = isHorizontal ? 0.0f : offset;
+
+    if (IsCompareModeActive()) {
+        if (AppContext::GetInstance().Compare.activePane == ComparePane::Left) {
+            GetPaneContext(PaneSlot::Left).view.PanX += dx;
+            GetPaneContext(PaneSlot::Left).view.PanY += dy;
+            if (AppContext::GetInstance().Compare.syncPan) {
+                GetPaneContext(PaneSlot::Primary).view.PanX += dx;
+                GetPaneContext(PaneSlot::Primary).view.PanY += dy;
+            }
+        } else {
+            GetPaneContext(PaneSlot::Primary).view.PanX += dx;
+            GetPaneContext(PaneSlot::Primary).view.PanY += dy;
+            if (AppContext::GetInstance().Compare.syncPan) {
+                GetPaneContext(PaneSlot::Left).view.PanX += dx;
+                GetPaneContext(PaneSlot::Left).view.PanY += dy;
+            }
+        }
+        MarkCompareDirty();
+        RequestRepaint(PaintLayer::Image | PaintLayer::Static);
+    } else if (GetPaneContext(PaneSlot::Primary).resource) {
+        GetPaneContext(PaneSlot::Primary).view.PanX += dx;
+        GetPaneContext(PaneSlot::Primary).view.PanY += dy;
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        SyncDCompState(hwnd, static_cast<float>(rc.right), static_cast<float>(rc.bottom));
+        NotifyBorderGlowInteraction(hwnd);
+        RequestRepaint(PaintLayer::Dynamic | PaintLayer::Static);
+        RefreshSvgSurfaceAfterZoom(hwnd);
+    }
+}
+
+static void ExecuteToggleWheelSwapMode(HWND hwnd) {
+    const MouseActionTarget vAct = g_config.GetMouseGestureAction(MouseModMask::None, MouseTrigger::VerticalWheel);
+    const MouseActionTarget hAct = g_config.GetMouseGestureAction(MouseModMask::None, MouseTrigger::HorizontalWheel);
+    if (vAct == MouseActionTarget::None && hAct == MouseActionTarget::None) return;
+
+    g_config.SetMouseGesture(0, 0, MouseTrigger::VerticalWheel, hAct);
+    g_config.SetMouseGesture(0, 0, MouseTrigger::HorizontalWheel, vAct);
+
+    // Keep Shift+VerticalWheel synced when it matches the swapped thumb wheel action
+    const MouseActionTarget shiftVAct = g_config.GetMouseGestureAction(MouseModMask::Shift, MouseTrigger::VerticalWheel);
+    if (shiftVAct == hAct) {
+        g_config.SetMouseGesture(static_cast<uint8_t>(MouseModifier::Shift), 0, MouseTrigger::VerticalWheel, vAct);
+    }
+
+    SaveMouseGesturesConfig();
+    if (g_settingsOverlay.IsVisible()) {
+        g_settingsOverlay.RequestRebuild();
+    }
+
+    const std::wstring vName = AppStrings::GetMouseActionTargetName(hAct);
+    const std::wstring hName = AppStrings::GetMouseActionTargetName(vAct);
+    const std::wstring fmt = AppStrings::GetOsdWheelMode1SwappedFmt();
+    wchar_t osdBuf[256] = {};
+    _snwprintf_s(osdBuf, _countof(osdBuf), _TRUNCATE, fmt.c_str(), vName.c_str(), hName.c_str());
+    g_osd.Show(hwnd, osdBuf, false);
+}
+
+static void ExecuteToggleWheelPanMode(HWND hwnd) {
+    g_wheelPanModeActive = !g_wheelPanModeActive;
+    if (g_wheelPanModeActive) {
+        const std::wstring panText = AppStrings::GetOsdWheelMode2PanText();
+        g_osd.Show(hwnd, panText.c_str(), false);
+    } else {
+        const MouseActionTarget vAct = g_config.GetMouseGestureAction(MouseModMask::None, MouseTrigger::VerticalWheel);
+        const MouseActionTarget hAct = g_config.GetMouseGestureAction(MouseModMask::None, MouseTrigger::HorizontalWheel);
+        const std::wstring vName = AppStrings::GetMouseActionTargetName(vAct);
+        const std::wstring hName = AppStrings::GetMouseActionTargetName(hAct);
+        const std::wstring fmt = AppStrings::GetOsdWheelMode2DefaultFmt();
+        wchar_t osdBuf[256] = {};
+        _snwprintf_s(osdBuf, _countof(osdBuf), _TRUNCATE, fmt.c_str(), vName.c_str(), hName.c_str());
+        g_osd.Show(hwnd, osdBuf, false);
+    }
+}
+
+static bool PreparePrimaryCropReEditIfNeeded(HWND hwnd);
+static bool ViewPan_IsActive() noexcept;
+static void ViewPan_Begin(HWND hwnd, POINT anchorPt, POINT cursorPt, QuickView::ViewPanMode mode);
+static void ViewPan_Stop(HWND hwnd, bool requestFinalHqRepaint);
+
+static bool ExecuteMouseActionTarget(HWND hwnd, MouseActionTarget action, POINT pt) {
+    switch (action) {
+    case MouseActionTarget::PanImage:
+        GetPaneContext(PaneSlot::Primary).view.PanX = 0.0f;
+        GetPaneContext(PaneSlot::Primary).view.PanY = 0.0f;
+        if (IsCompareModeActive()) {
+            GetPaneContext(PaneSlot::Left).view.PanX = 0.0f;
+            GetPaneContext(PaneSlot::Left).view.PanY = 0.0f;
+            MarkCompareDirty();
+        }
+        if (g_compEngine && g_compEngine->IsInitialized()) {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            SyncDCompState(hwnd, static_cast<float>(rc.right), static_cast<float>(rc.bottom));
+        }
+        RequestRepaint(PaintLayer::Dynamic | PaintLayer::Static);
+        return true;
+    case MouseActionTarget::ExitApp:
+        RequestCloseWindow(hwnd);
+        return true;
+    case MouseActionTarget::ContextMenu: {
+        ShowContextMenuAtClientPt(hwnd, pt);
+        return true;
+    }
+    case MouseActionTarget::SmartZoom:
+        ExecuteSmartZoom(hwnd, pt);
+        return true;
+    case MouseActionTarget::Navigate:
+    case MouseActionTarget::NavNext:
+        Navigate(hwnd, 1);
+        return true;
+    case MouseActionTarget::NavPrev:
+        Navigate(hwnd, -1);
+        return true;
+    case MouseActionTarget::NavFirst:
+        NavigateEdge(hwnd, false);
+        return true;
+    case MouseActionTarget::NavLast:
+        NavigateEdge(hwnd, true);
+        return true;
+    case MouseActionTarget::ZoomIn:
+        HandleHotkeyAction(hwnd, HotkeyAction::ZoomIn);
+        return true;
+    case MouseActionTarget::ZoomOut:
+        HandleHotkeyAction(hwnd, HotkeyAction::ZoomOut);
+        return true;
+    case MouseActionTarget::Zoom100:
+        HandleHotkeyAction(hwnd, HotkeyAction::Zoom100);
+        return true;
+    case MouseActionTarget::ZoomFit:
+        HandleHotkeyAction(hwnd, HotkeyAction::ZoomFit);
+        return true;
+    case MouseActionTarget::ZoomFitWindow:
+        HandleHotkeyAction(hwnd, HotkeyAction::ZoomFitWindow);
+        return true;
+    case MouseActionTarget::ZoomFill:
+        HandleHotkeyAction(hwnd, HotkeyAction::ZoomFill);
+        return true;
+    case MouseActionTarget::RotateCW:
+        HandleHotkeyAction(hwnd, HotkeyAction::RotateCW);
+        return true;
+    case MouseActionTarget::RotateCCW:
+        HandleHotkeyAction(hwnd, HotkeyAction::RotateCCW);
+        return true;
+    case MouseActionTarget::FlipH:
+        HandleHotkeyAction(hwnd, HotkeyAction::FlipH);
+        return true;
+    case MouseActionTarget::FlipV:
+        HandleHotkeyAction(hwnd, HotkeyAction::FlipV);
+        return true;
+    case MouseActionTarget::ToggleFullscreen:
+        HandleHotkeyAction(hwnd, HotkeyAction::ToggleFullscreen);
+        return true;
+    case MouseActionTarget::ToggleGallery:
+        HandleHotkeyAction(hwnd, HotkeyAction::ToggleGallery);
+        return true;
+    case MouseActionTarget::ToggleFilmstrip:
+        HandleHotkeyAction(hwnd, HotkeyAction::ToggleFilmstrip);
+        return true;
+    case MouseActionTarget::ToggleInfoPanel:
+        HandleHotkeyAction(hwnd, HotkeyAction::ToggleInfoPanel);
+        return true;
+    case MouseActionTarget::ToggleExifPanel:
+        HandleHotkeyAction(hwnd, HotkeyAction::ToggleExifPanel);
+        return true;
+    case MouseActionTarget::ToggleCompare:
+        HandleHotkeyAction(hwnd, HotkeyAction::ToggleCompare);
+        return true;
+    case MouseActionTarget::OpenFile:
+        HandleHotkeyAction(hwnd, HotkeyAction::OpenFile);
+        return true;
+    case MouseActionTarget::EditFile:
+        HandleHotkeyAction(hwnd, HotkeyAction::EditFile);
+        return true;
+    case MouseActionTarget::CopyPixels:
+        HandleHotkeyAction(hwnd, HotkeyAction::CopyPixels);
+        return true;
+    case MouseActionTarget::CopyFilePath:
+        HandleHotkeyAction(hwnd, HotkeyAction::CopyPath);
+        return true;
+    case MouseActionTarget::ShowInExplorer:
+        HandleHotkeyAction(hwnd, HotkeyAction::ShowInExplorer);
+        return true;
+    case MouseActionTarget::EnterCropMode:
+        HandleHotkeyAction(hwnd, HotkeyAction::EnterCropMode);
+        return true;
+    case MouseActionTarget::Loupe:
+        HandleHotkeyAction(hwnd, HotkeyAction::Loupe);
+        return true;
+    case MouseActionTarget::ToggleWheelSwapMode:
+        ExecuteToggleWheelSwapMode(hwnd);
+        return true;
+    case MouseActionTarget::ToggleWheelPanMode:
+        ExecuteToggleWheelPanMode(hwnd);
+        return true;
+    case MouseActionTarget::NextFrameOrPage:
+        HandlePageOrFrameStep(hwnd, true);
+        return true;
+    case MouseActionTarget::PrevFrameOrPage:
+        HandlePageOrFrameStep(hwnd, false);
+        return true;
+    case MouseActionTarget::ToggleBookMode:
+        ToggleBookMode(hwnd);
+        return true;
+    case MouseActionTarget::ViewPan:
+        if (ViewPan_IsActive()) {
+            ViewPan_Stop(hwnd, true);
+        } else if (CanPan(hwnd)) {
+            ViewPan_Begin(hwnd, pt, pt, QuickView::ViewPanMode::Toggle);
+        }
+        return true;
+    default:
+        return false;
+    }
+}
+
+struct CustomMouseDragState {
+    bool isPending = false;
+    bool isDragging = false;
+    uint32_t triggerBtn = 0;
+    MouseActionTarget action = MouseActionTarget::None;
+    POINT startPt = { 0, 0 };
+    DWORD startTime = 0;
+};
+static CustomMouseDragState g_customMouseDrag;
+static uint8_t g_mouseHoldConsumedMask = 0;
+
+static void CancelPendingButtonDragForHold(HWND hwnd, uint8_t holdMask) {
+    if (holdMask == 0) return;
+    auto& view = GetPaneContext(PaneSlot::Primary).view;
+    bool canceledCapture = false;
+
+    if (g_customMouseDrag.isPending || g_customMouseDrag.isDragging) {
+        const uint32_t tb = g_customMouseDrag.triggerBtn;
+        const bool matchLeft = (tb == VK_LBUTTON) && (holdMask & MouseModMask::HoldLeft);
+        const bool matchRight = (tb == VK_RBUTTON) && (holdMask & MouseModMask::HoldRight);
+        const bool matchMiddle = (tb == VK_MBUTTON) && (holdMask & MouseModMask::HoldMiddle);
+        const bool matchX1 = (tb == VK_XBUTTON1) && (holdMask & MouseModMask::HoldX1);
+        const bool matchX2 = (tb == VK_XBUTTON2) && (holdMask & MouseModMask::HoldX2);
+        if (matchLeft || matchRight || matchMiddle || matchX1 || matchX2) {
+            if (g_customMouseDrag.isDragging && g_customMouseDrag.action == MouseActionTarget::PanImage) {
+                view.IsDragging = false;
+                view.IsInteracting = false;
+                SetCursor(g_currentCursor ? g_currentCursor : LoadCursor(nullptr, IDC_ARROW));
+            } else if (g_customMouseDrag.isDragging && g_customMouseDrag.action == MouseActionTarget::ViewPan) {
+                ViewPan_Stop(hwnd, true);
+            }
+            g_customMouseDrag = {};
+            canceledCapture = true;
+        }
+    }
+
+    if (holdMask & MouseModMask::HoldRight) {
+        if (view.IsRightButtonDown || view.IsRightButtonDragZoom) {
+            view.IsRightButtonDown = false;
+            view.IsRightButtonDragZoom = false;
+            view.RightDragZoomStartScreenPos = { 0, 0 };
+            view.RightDragZoomStartTotalScale = 1.0f;
+            g_hasRightDragZoomStartViews = false;
+            canceledCapture = true;
+        }
+    }
+    if (holdMask & (MouseModMask::HoldLeft | MouseModMask::HoldMiddle)) {
+        if (view.IsDragging || view.IsMiddleDragWindow || view.IsPendingFullscreenExitDrag) {
+            view.IsDragging = false;
+            view.IsInteracting = false;
+            view.IsMiddleDragWindow = false;
+            view.IsPendingFullscreenExitDrag = false;
+            SetCursor(g_currentCursor ? g_currentCursor : LoadCursor(nullptr, IDC_ARROW));
+            canceledCapture = true;
+        }
+    }
+
+    if (canceledCapture && GetCapture() == hwnd) {
+        ReleaseCapture();
+    }
+}
+
+static bool CheckAndTriggerLeftRightChord(HWND hwnd, POINT pt) {
+    // Strip HoldLeft/HoldRight so keyboard & side-button modifiers still apply cleanly
+    uint8_t mods = GetCurrentMouseModifiers(0) & ~(MouseModMask::HoldLeft | MouseModMask::HoldRight);
+    MouseActionTarget chordAct = g_config.GetMouseGestureAction(mods, MouseTrigger::LeftRightChord);
+    if (chordAct == MouseActionTarget::None) return false;
+
+    const uint8_t consumedBits = MouseModMask::HoldLeft | MouseModMask::HoldRight | (mods & MouseModMask::HoldAnyMouseButton);
+    g_mouseHoldConsumedMask |= consumedBits;
+    CancelPendingButtonDragForHold(hwnd, consumedBits);
+    ExecuteMouseActionTarget(hwnd, chordAct, pt);
+    return true;
+}
+
+static void ApplyViewportLoupeZoom(HWND hwnd, POINT cursorClient, float targetLoupeZoom, float prevWheelLoupeZoom, bool isInitialActivation) {
+    auto& app = AppContext::GetInstance();
+    auto& pane = GetPaneContext(PaneSlot::Primary);
+    if (!pane.resource) return;
+
+    KillTimer(hwnd, IDT_SMOOTH_ZOOM);
+
+    if (IsCompareModeActive() && app.CompareCtrl) {
+        if (isInitialActivation) {
+            app.Compare.activePane = app.CompareCtrl->HitTest(hwnd, cursorClient);
+        }
+        const ComparePane activeP = app.Compare.activePane;
+        auto& activePane = (activeP == ComparePane::Left && GetPaneContext(PaneSlot::Left).valid)
+            ? GetPaneContext(PaneSlot::Left)
+            : pane;
+        if (!activePane.resource) return;
+
+        const D2D1_RECT_F vp = app.CompareCtrl->GetViewport(hwnd, activeP);
+        const float vpW = vp.right - vp.left;
+        const float vpH = vp.bottom - vp.top;
+        if (vpW <= 1.0f || vpH <= 1.0f) return;
+        const float vpCx = (vp.left + vp.right) * 0.5f;
+        const float vpCy = (vp.top + vp.bottom) * 0.5f;
+
+        const float fitScale = ComputeComparePaneFitScale(hwnd, activeP);
+        const int exif = (activeP == ComparePane::Left) ? activePane.view.ExifOrientation : GetRightCompareView().ExifOrientation;
+        D2D1_SIZE_F orientedSize = GetOrientedSize(activePane.resource, exif);
+        const float bmpScale = (activePane.resource.srScale > 0.001f) ? activePane.resource.srScale : 1.0f;
+        orientedSize.width /= bmpScale;
+        orientedSize.height /= bmpScale;
+        if (orientedSize.width <= 0.0f || orientedSize.height <= 0.0f) return;
+
+        const float newTotalScale = std::clamp(targetLoupeZoom, 1.0f, 8.0f);
+        const float newZoom = (fitScale > 0.0001f) ? (newTotalScale / fitScale) : newTotalScale;
+
+        if (isInitialActivation) {
+            const float curTotalScale = fitScale * (std::max)(0.02f, activePane.view.Zoom);
+            const float imgDrawX = vpCx + activePane.view.PanX - orientedSize.width * 0.5f * curTotalScale;
+            const float imgDrawY = vpCy + activePane.view.PanY - orientedSize.height * 0.5f * curTotalScale;
+            const float imgX = (static_cast<float>(cursorClient.x) - imgDrawX) / curTotalScale;
+            const float imgY = (static_cast<float>(cursorClient.y) - imgDrawY) / curTotalScale;
+            activePane.view.PanX = static_cast<float>(cursorClient.x) - vpCx + (orientedSize.width * 0.5f - imgX) * newTotalScale;
+            activePane.view.PanY = static_cast<float>(cursorClient.y) - vpCy + (orientedSize.height * 0.5f - imgY) * newTotalScale;
+        } else {
+            const float oldTotalScale = (prevWheelLoupeZoom > 0.0001f) ? prevWheelLoupeZoom : (fitScale * (std::max)(0.02f, activePane.view.Zoom));
+            activePane.view.PanX = static_cast<float>(cursorClient.x) - vpCx - ((static_cast<float>(cursorClient.x) - vpCx - activePane.view.PanX) / oldTotalScale) * newTotalScale;
+            activePane.view.PanY = static_cast<float>(cursorClient.y) - vpCy - ((static_cast<float>(cursorClient.y) - vpCy - activePane.view.PanY) / oldTotalScale) * newTotalScale;
+        }
+        activePane.view.Zoom = newZoom;
+
+        auto& siblingPane = (activeP == ComparePane::Left) ? pane : GetPaneContext(PaneSlot::Left);
+        if ((activeP == ComparePane::Right && siblingPane.valid) || activeP == ComparePane::Left) {
+            if (app.Compare.syncZoom) siblingPane.view.Zoom = activePane.view.Zoom;
+            if (app.Compare.syncPan) {
+                siblingPane.view.PanX = activePane.view.PanX;
+                siblingPane.view.PanY = activePane.view.PanY;
+            }
+        }
+        MarkCompareDirty();
+        return;
+    }
+
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    const float winW = static_cast<float>(rc.right - rc.left);
+    const float winH = static_cast<float>(rc.bottom - rc.top);
+    const float galleryH = (g_gallery.IsPinned() && g_gallery.IsVisible()) ? g_gallery.GetVisualHeight(winH) : 0.0f;
+    const float effWinH = (std::max)(1.0f, winH - galleryH);
+    const float vpCx = winW * 0.5f;
+    const float vpCy = winH * 0.5f + galleryH * 0.5f;
+
+    const VisualState vs = GetVisualState();
+    if (vs.VisualSize.width <= 0.0f || vs.VisualSize.height <= 0.0f || winW <= 1.0f || effWinH <= 1.0f) return;
+
+    const float fitScale = ComputeEffectiveBaseFitScale(vs, winW, winH);
+    const float newTotalScale = std::clamp(targetLoupeZoom, 1.0f, 8.0f);
+    const float newZoom = (fitScale > 0.0001f) ? (newTotalScale / fitScale) : newTotalScale;
+
+    if (isInitialActivation) {
+        float imgX = 0.0f, imgY = 0.0f;
+        if (!ScreenToImageSpace(hwnd, cursorClient.x, cursorClient.y, imgX, imgY, PaneSlot::Primary)) return;
+        pane.view.PanX = static_cast<float>(cursorClient.x) - vpCx + (vs.VisualSize.width * 0.5f - imgX) * newTotalScale;
+        pane.view.PanY = static_cast<float>(cursorClient.y) - vpCy + (vs.VisualSize.height * 0.5f - imgY) * newTotalScale;
+    } else {
+        const float oldTotalScale = fitScale * (std::max)(0.0001f, pane.view.Zoom);
+        pane.view.PanX = static_cast<float>(cursorClient.x) - vpCx - ((static_cast<float>(cursorClient.x) - vpCx - pane.view.PanX) / oldTotalScale) * newTotalScale;
+        pane.view.PanY = static_cast<float>(cursorClient.y) - vpCy - ((static_cast<float>(cursorClient.y) - vpCy - pane.view.PanY) / oldTotalScale) * newTotalScale;
+    }
+    pane.view.Zoom = newZoom;
+    if (app.ZoomAnimCtrl) {
+        app.ZoomAnimCtrl->SyncToLogical(winW, effWinH, false);
+    }
+}
+
+void DeactivateLoupe() {
+    auto& loupe = AppContext::GetInstance().Loupe;
+    if (!loupe.active) return;
+    if (loupe.isViewportMode) {
+        auto& pane = GetPaneContext(PaneSlot::Primary);
+        pane.view = loupe.baselineView;
+        if (IsCompareModeActive() && AppContext::GetInstance().CompareCtrl) {
+            auto& leftPane = GetPaneContext(PaneSlot::Left);
+            if (leftPane.valid && AppContext::GetInstance().Compare.syncZoom) leftPane.view.Zoom = pane.view.Zoom;
+            if (leftPane.valid && AppContext::GetInstance().Compare.syncPan) {
+                leftPane.view.PanX = pane.view.PanX;
+                leftPane.view.PanY = pane.view.PanY;
+            }
+            MarkCompareDirty();
+        }
+        loupe.isViewportMode = false;
+        RequestRepaint(PaintLayer::All);
+    } else {
+        RequestRepaint(PaintLayer::Dynamic);
+    }
+    loupe.active = false;
+    loupe.triggerMouseBtn = 0;
+    if (g_customMouseDrag.action == MouseActionTarget::Loupe) {
+        g_customMouseDrag = {};
+    }
+    SetCursor(g_currentCursor ? g_currentCursor : LoadCursor(nullptr, IDC_ARROW));
+    if (loupe.sizeChanged) {
+        loupe.sizeChanged = false;
+        SaveConfig();
+    }
+}
+
+void SaveMouseGesturesConfig() {
+    SaveConfig();
+}
+
+void SaveHotkeysConfig() {
+    SaveConfig();
+}
+
+static void FinishCustomMouseDrag(HWND hwnd, MouseActionTarget act) {
+    if (act == MouseActionTarget::Loupe) {
+        DeactivateLoupe();
+    } else if (act == MouseActionTarget::WindowDrag) {
+        GetPaneContext(PaneSlot::Primary).view.IsMiddleDragWindow = false;
+        GetPaneContext(PaneSlot::Primary).view.IsPendingFullscreenExitDrag = false;
+    } else if (act == MouseActionTarget::PanImage) {
+        GetPaneContext(PaneSlot::Primary).view.IsDragging = false;
+        GetPaneContext(PaneSlot::Primary).view.IsInteracting = false;
+        SetCursor(g_currentCursor ? g_currentCursor : LoadCursor(nullptr, IDC_ARROW));
+        RequestRepaint(PaintLayer::Image | PaintLayer::Dynamic);
+    } else if (act == MouseActionTarget::ViewPan) {
+        ViewPan_Stop(hwnd, true);
+    } else if (act == MouseActionTarget::Zoom) {
+        GetPaneContext(PaneSlot::Primary).view.IsRightButtonDragZoom = false;
+        GetPaneContext(PaneSlot::Primary).view.IsRightButtonDown = false;
+        GetPaneContext(PaneSlot::Primary).view.RightDragZoomStartScreenPos = { 0, 0 };
+        GetPaneContext(PaneSlot::Primary).view.RightDragZoomStartTotalScale = 1.0f;
+        g_hasRightDragZoomStartViews = false;
+    } else if (act == MouseActionTarget::CropRegionDrag && g_cropState.IsDragging) {
+        g_cropState.IsDragging = false;
+        g_cropState.ActiveHandle = -1;
+        if (g_cropState.CropLeft > g_cropState.CropRight) std::swap(g_cropState.CropLeft, g_cropState.CropRight);
+        if (g_cropState.CropTop > g_cropState.CropBottom) std::swap(g_cropState.CropTop, g_cropState.CropBottom);
+        g_cropState.IsQuickActionVisible = true;
+        g_toolbar.SetCropMode(true);
+        g_toolbar.SetVisible(true);
+        RECT rcWnd; GetClientRect(hwnd, &rcWnd);
+        g_toolbar.UpdateLayout((float)rcWnd.right, (float)rcWnd.bottom);
+        RequestRepaint(PaintLayer::All);
+    }
+}
+
+static void ShowContextMenuAtClientPt(HWND hwnd, POINT ptClient) {
+    POINT pt = ptClient;
+    ClientToScreen(hwnd, &pt);
+
+    if (g_gallery.IsVisible()) {
+        RECT rcClient; GetClientRect(hwnd, &rcClient);
+        float winW = (float)(rcClient.right - rcClient.left);
+        float winH = (float)(rcClient.bottom - rcClient.top);
+        if (g_gallery.HitTestArea(ptClient.x, ptClient.y, winW, winH)) {
+            int idx = g_gallery.HitTestClient(ptClient.x, ptClient.y);
+            if (idx >= 0) {
+                g_galleryContextMenuIndex = idx;
+                ShowGalleryContextMenu(hwnd, pt);
+                SyncDecodeProgressTimer(hwnd);
+            }
+            return;
+        }
+    }
+
+    if (IsCompareModeActive()) {
+        AppContext::GetInstance().Compare.contextPane = AppContext::GetInstance().CompareCtrl->HitTest(hwnd, ptClient);
+        AppContext::GetInstance().Compare.activePane = AppContext::GetInstance().Compare.contextPane;
+        AppContext::GetInstance().Compare.selectedPane = AppContext::GetInstance().Compare.contextPane;
+        MarkCompareDirty();
+        RequestRepaint(PaintLayer::Image | PaintLayer::Static);
+    }
+
+    bool hasImage = GetPaneContext(PaneSlot::Primary).resource;
+    bool extensionFixNeeded = false;
+    bool isRaw = false;
+    bool renderRaw = g_runtime.ForceRawDecode;
+    std::wstring targetPath = GetPaneContext(PaneSlot::Primary).path;
+    std::wstring targetFmt = GetPaneContext(PaneSlot::Primary).metadata.Format;
+
+    if (IsCompareModeActive() && AppContext::GetInstance().Compare.contextPane == ComparePane::Left) {
+        hasImage = GetPaneContext(PaneSlot::Left).valid;
+        targetPath = GetPaneContext(PaneSlot::Left).path;
+        targetFmt = GetPaneContext(PaneSlot::Left).metadata.Format;
+    }
+
+    if (IsCompareModeActive()) {
+        bool contextIsRaw = false;
+        bool contextIsFullDecode = false;
+        if (AppContext::GetInstance().CompareCtrl->GetPaneRawState(AppContext::GetInstance().Compare.contextPane, contextIsRaw, contextIsFullDecode) && contextIsRaw) {
             renderRaw = contextIsFullDecode;
         }
     }
