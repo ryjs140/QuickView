@@ -191,7 +191,6 @@ private:
 
     // Rendering
     void Paint();
-    void RenderCapsule();
     void RenderActionRow();
     void RenderItems();
     void RenderItem(const GeekMenuItem& item, int index);
@@ -224,7 +223,6 @@ private:
     void StartAnimation();
     void TickAnimation();
     void ApplyAnimation();
-    float ActionRadius() const;
 
     // --- Data ---
     std::vector<ActionButton> m_actions;
@@ -256,8 +254,6 @@ private:
     ComPtr<ID2D1SolidColorBrush> m_bevelLightBrush;
     ComPtr<ID2D1SolidColorBrush> m_bevelDarkBrush;
     ComPtr<ID2D1LinearGradientBrush> m_diagBrush;
-    ComPtr<ID2D1SolidColorBrush> m_capsuleBrush;
-    ComPtr<ID2D1SolidColorBrush> m_capsuleBorderBrush;
     ComPtr<ID2D1SolidColorBrush> m_dangerTextBrush;
 
     // State
@@ -272,7 +268,7 @@ private:
     bool m_isTouch = false;
     float m_scale = 1.0f;
     float m_monitorDpiScale = 1.0f;
-    float GetDwmCornerRadiusDIP() const;
+    float PanelRadiusDIP() const;
 
     // Animation
     float m_animT = 0.0f;
@@ -292,7 +288,6 @@ private:
 
     // Layout metrics (in DIPs)
     float m_menuW = 0;
-    float m_actionRowH = 0;
     float m_bodyStartY = 0;
     float m_scrollOffset = 0.0f;
     float m_maxBodyH = 0.0f;
@@ -306,11 +301,12 @@ private:
 
     // Layout constants (logical px / DIPs, multiplied by m_scale at runtime for HWND size)
     static constexpr float MENU_WIDTH   = 280.0f;
+    static constexpr float ACTION_INSET = 20.0f;
     static constexpr float ACTION_BUTTON_H = 36.0f;
     static constexpr float ITEM_H       = 36.0f;
     static constexpr float SEP_H        = 9.0f;
     static constexpr float ICON_SIZE    = 16.0f;
-    static constexpr float CORNER_R     = 8.0f;
+    static constexpr float CORNER_R     = 10.0f;
     static constexpr float MENU_PAD     = 6.0f;
     static constexpr float ICON_LEFT    = 14.0f;
     static constexpr float TEXT_LEFT    = 44.0f;

@@ -581,11 +581,6 @@ void GeekContextMenu::CreateResources() {
 
     m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, L ? 0.55f : 0.14f), &m_bevelLightBrush);
     m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, L ? 0.22f : 0.40f), &m_bevelDarkBrush);
-    m_d2dContext->CreateSolidColorBrush(
-        L ? D2D1::ColorF(0, 0, 0, 0.045f) : D2D1::ColorF(0, 0, 0, 0.20f), &m_capsuleBrush);
-    m_d2dContext->CreateSolidColorBrush(
-        L ? D2D1::ColorF(0, 0, 0, 0.10f) : D2D1::ColorF(0, 0, 0, 0.30f), &m_capsuleBorderBrush);
-
     auto sz = m_d2dContext->GetSize();
     D2D1_GRADIENT_STOP stops[2];
     if (L) {
@@ -617,7 +612,6 @@ void GeekContextMenu::DiscardResources() {
     m_hoverBrush.Reset(); m_dangerBrush.Reset(); m_dangerTextBrush.Reset();
     m_accentBrush.Reset(); m_sepBrush.Reset();
     m_bevelLightBrush.Reset(); m_bevelDarkBrush.Reset();
-    m_capsuleBrush.Reset(); m_capsuleBorderBrush.Reset();
     m_glassEngine.ReleaseResources();
 }
 
@@ -628,16 +622,14 @@ void GeekContextMenu::CalculateLayout() {
     float touchFactor = m_isTouch ? 1.2f : 1.0f;
     float itemH = ITEM_H * touchFactor;
     m_menuW = MENU_WIDTH;
-    m_actionRowH = m_actions.empty() ? 0.0f : MENU_PAD + ACTION_BUTTON_H * touchFactor + 2.0f;
-    m_bodyStartY = m_actionRowH + (m_actions.empty() ? 16.0f : 0.0f);
-
+    m_bodyStartY = 16.0f;
     if (!m_actions.empty()) {
-        float pad = MENU_PAD;
-        float bw = (m_menuW - pad * 2) / static_cast<float>(m_actions.size());
-        for (int i = 0; i < static_cast<int>(m_actions.size()); i++) {
-            m_actions[i].hitRect = D2D1::RectF(
-                pad + i * bw, pad,
-                pad + (i + 1) * bw, m_actionRowH - 2);
+        const float bottom = MENU_PAD + ACTION_BUTTON_H * touchFactor;
+        m_bodyStartY = bottom + SEP_H;
+        const float bw = (m_menuW - 2 * ACTION_INSET) / static_cast<float>(m_actions.size());
+        for (int i = 0; i < static_cast<int>(m_actions.size()); ++i) {
+            m_actions[i].hitRect = D2D1::RectF(ACTION_INSET + i * bw, MENU_PAD,
+                                               ACTION_INSET + (i + 1) * bw, bottom);
         }
     }
 
@@ -696,54 +688,35 @@ SIZE GeekContextMenu::GetWindowSize() const {
 // ============================================================
 void GeekContextMenu::Paint() { RenderAndUI(); }
 
-float GeekContextMenu::ActionRadius() const {
-    // 6 DIP inside the standard 8 DIP flyout, including custom UI scaling.
-    return GetDwmCornerRadiusDIP() * 0.75f;
-}
-
-void GeekContextMenu::RenderCapsule() {
-    if (m_actions.empty() || !m_capsuleBrush) return;
-    float pad = MENU_PAD;
-    D2D1_RECT_F capsR = D2D1::RectF(pad, pad, m_menuW - pad, m_actionRowH - 2);
-    const float cr = ActionRadius();
-    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(capsR, cr, cr);
-    m_d2dContext->FillRoundedRectangle(rr, m_capsuleBrush.Get());
-    if (m_capsuleBorderBrush)
-        m_d2dContext->DrawRoundedRectangle(rr, m_capsuleBorderBrush.Get(), 0.8f);
-
-    if (m_capsuleBorderBrush) {
-        for (int i = 1; i < static_cast<int>(m_actions.size()); i++) {
-            float x = m_actions[i].hitRect.left;
-            m_d2dContext->DrawLine(
-                D2D1::Point2F(x, capsR.top + 10),
-                D2D1::Point2F(x, capsR.bottom - 10),
-                m_capsuleBorderBrush.Get(), 0.8f);
-        }
-    }
-}
-
 void GeekContextMenu::RenderActionRow() {
     if (m_actions.empty()) return;
     constexpr float icoSz = ICON_SIZE;
+    if (m_sepBrush) {
+        // Align the hairline to a single physical pixel at fractional UI scales.
+        const float y = (std::floor((m_bodyStartY - SEP_H * 0.5f) * m_scale) + 0.5f) / m_scale;
+        m_d2dContext->DrawLine(D2D1::Point2F(ICON_LEFT, y),
+            D2D1::Point2F(m_menuW - ICON_LEFT, y), m_sepBrush.Get(), 1.0f / m_scale);
+    }
 
-    for (int i = 0; i < static_cast<int>(m_actions.size()); i++) {
+    for (int i = 0; i < static_cast<int>(m_actions.size()); ++i) {
         const auto& btn = m_actions[i];
-        D2D1_RECT_F r = btn.hitRect;
-
-        if (i == m_hoverAction && btn.isEnabled) {
-            D2D1_ROUNDED_RECT hr = D2D1::RoundedRect(r, ActionRadius(), ActionRadius());
-            if (btn.isDanger)
-                m_d2dContext->FillRoundedRectangle(hr, m_dangerBrush.Get());
-            else
-                m_d2dContext->FillRoundedRectangle(hr, m_hoverBrush.Get());
+        const auto& r = btn.hitRect;
+        const float cx = (r.left + r.right) * 0.5f;
+        const bool hovered = i == m_hoverAction && btn.isEnabled;
+        if (hovered) {
+            // Keep the full cell clickable while highlighting only the icon.
+            const float half = std::min(r.right - r.left, r.bottom - r.top) * 0.5f;
+            const auto bounds = D2D1::RectF(cx - half, r.top, cx + half, r.bottom);
+            const float radius = g_config.RoundedCorners ? 6.0f : 0.0f;
+            m_d2dContext->FillRoundedRectangle(D2D1::RoundedRect(bounds, radius, radius),
+                                                m_hoverBrush.Get());
         }
 
-        float cx = (r.left + r.right) / 2;
         float iconY = (r.top + r.bottom - icoSz) / 2;
         D2D1_RECT_F iconR = D2D1::RectF(cx - icoSz / 2, iconY, cx + icoSz / 2, iconY + icoSz);
 
-        ID2D1Brush* iconBrush = btn.isEnabled ? m_accentBrush.Get() : m_disabledBrush.Get();
-        if (btn.isDanger && btn.isEnabled) iconBrush = m_dangerTextBrush.Get();
+        ID2D1Brush* iconBrush = btn.isEnabled ? m_textBrush.Get() : m_disabledBrush.Get();
+        if (btn.isDanger && hovered) iconBrush = m_dangerTextBrush.Get();
 
         if (btn.iconGlyph) {
             GeekIconRenderer::DrawVectorIcon(m_d2dContext.Get(), *btn.iconGlyph, iconR, iconBrush);
@@ -877,15 +850,16 @@ void GeekContextMenu::RenderSeparator(float y) {
     }
 }
 
-float GeekContextMenu::GetDwmCornerRadiusDIP() const {
+float GeekContextMenu::PanelRadiusDIP() const {
     if (!SystemInfo::IsWindows11OrGreater() || !g_config.RoundedCorners) return 0.0f;
-    float physicalRadius = CORNER_R * m_monitorDpiScale;
+    // Round the painted panel and border while retaining native DWM shadow and backdrop.
+    const float physicalRadius = CORNER_R * m_monitorDpiScale;
     return (m_scale > 0.0f) ? (physicalRadius / m_scale) : CORNER_R;
 }
 
 void GeekContextMenu::RenderBevel() {
     auto sz = m_d2dContext->GetSize();
-    const float cr = GetDwmCornerRadiusDIP();
+    const float cr = PanelRadiusDIP();
     // Outer contrast border stays visible on bright/white images and Mica backdrops
     if (m_bevelDarkBrush) {
         D2D1_ROUNDED_RECT outerRR = D2D1::RoundedRect(
@@ -1230,7 +1204,7 @@ void GeekContextMenu::RenderAndUI() {
     // When using Mica or Mica Alt (MenuBackdropStyle != 0), tint film opacity is forced to 0.
     config.opacity = (g_config.MenuBackdropStyle != 0) ? 0.0f : std::clamp(g_config.GlassMenusOpacity / 100.0f, 0.0f, 1.0f);
     config.panelBounds = D2D1::RectF(0, 0, dipW, dipH);
-    config.cornerRadius = GetDwmCornerRadiusDIP();
+    config.cornerRadius = PanelRadiusDIP();
     config.track = QuickView::UI::GeekGlass::RenderTrack::TrackB_DWM;
 
     m_glassEngine.DrawGeekGlassPanel(m_d2dContext.Get(), config);
@@ -1238,7 +1212,6 @@ void GeekContextMenu::RenderAndUI() {
     if (m_bevelLightBrush) m_bevelLightBrush->SetOpacity(m_isLight ? std::max(0.45f, config.opacity) : std::max(0.70f, config.opacity));
     if (m_bevelDarkBrush) m_bevelDarkBrush->SetOpacity(1.0f);
 
-    RenderCapsule();
     RenderActionRow();
     RenderItems();
     RenderBevel();
