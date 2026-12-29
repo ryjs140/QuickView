@@ -3,6 +3,7 @@
 #include "Toolbar.h"
 #include "PhotoSeek.h"
 #include "RailMaterial.h"
+#include "ToolbarStyle.h"
 #include "ToolbarIcons.h"
 #include <algorithm>
 #include <cmath>
@@ -19,6 +20,7 @@
 
 using QuickView::UI::GeekIconRenderer;
 using QuickView::Motion::ToolbarSpring;
+namespace ToolbarStyle = QuickView::UI::ToolbarStyle;
 
 extern AppConfig g_config;
 extern FileNavigator& g_navigator;
@@ -500,7 +502,8 @@ void Toolbar::UpdateLayout(float winW, float winH) {
   const float height = buttonSize + padY * 2;
   const float radius = height * .5f;
   const bool showSeek = photoMode && PhotoSeek::HasRailSpace(totalW - 2*radius, effectiveBottom, m_uiScale);
-  const float startY = std::round((std::max)(4.f * m_uiScale, effectiveBottom - bottomMargin - height));
+  const float minTop = showSeek ? PhotoSeek::MinRailTop(effectiveBottom, m_uiScale) : 4.f * m_uiScale;
+  const float startY = std::round((std::max)(minTop, effectiveBottom - bottomMargin - height));
   if (m_bgRect.rect.left != startX || m_bgRect.rect.right != startX + totalW ||
       m_bgRect.rect.top != startY || m_bgRect.radiusX != radius) m_railGeometry.Reset();
   if (!showSeek) ClearPhotoHover();
@@ -592,6 +595,7 @@ void Toolbar::UpdateLayout(float winW, float winH) {
       }
     } else {
       btn.rect = D2D1::RectF(0, 0, 0, 0); // Hide
+      btn.hover.Snap(false);
     }
   }
 }
@@ -821,13 +825,13 @@ void Toolbar::DrawPhotoRail(ID2D1RenderTarget* rt, float x, const PhotoSeek::Rai
   }
 
   const auto& palette = QuickView::UI::Theme::GetThemePalette();
+  const auto paint = PhotoSeek::MaterialFor(palette, m_highContrast);
   using QuickView::UI::Theme::AccentRgb;
   const uint64_t key = (uint64_t(palette.isLight) << 48) |
       (uint64_t(AccentRgb(palette.accentFill)) << 24) | AccentRgb(palette.accentText);
   if (!m_highContrast && key != m_railColorKey) {
     m_railInk.Reset();
     m_railLight.Reset();
-    const auto paint = PhotoSeek::MaterialFor(palette);
     auto collection = [rt](const auto& stops) {
       ComPtr<ID2D1GradientStopCollection> colors;
       rt->CreateGradientStopCollection(stops, static_cast<UINT32>(std::size(stops)), &colors);
@@ -843,15 +847,15 @@ void Toolbar::DrawPhotoRail(ID2D1RenderTarget* rt, float x, const PhotoSeek::Rai
     if (auto c = collection(lightStops)) rt->CreateLinearGradientBrush(linear, c.Get(), &m_railLight);
     m_railColorKey = key;
   }
-  auto trail = palette.text;
-  trail.a = m_highContrast ? .55f : (palette.isLight ? .25f : .22f);
-  m_brushWork->SetColor(trail);
+  m_brushWork->SetColor(paint.track);
   rt->FillGeometry(m_railGeometry.Get(), m_brushWork.Get());
   {
     auto clip = rect;
-    if (x < m_photoTrack.right || rail.radius > 0.f) clip.right = x;
+    const bool complete = x >= m_photoTrack.right && rail.radius == 0.f;
+    if (!complete) clip.right = x;
     rt->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_ALIASED);
-    ID2D1Brush* ink = m_brushIconActive.Get();
+    m_brushWork->SetColor(paint.end);
+    ID2D1Brush* ink = m_brushWork.Get();
     if (!m_highContrast && m_railInk) {
       m_railInk->SetStartPoint({rect.left + .12f * r, rect.top});
       m_railInk->SetEndPoint({x, rect.top});
@@ -859,19 +863,24 @@ void Toolbar::DrawPhotoRail(ID2D1RenderTarget* rt, float x, const PhotoSeek::Rai
     }
     rt->FillGeometry(m_railGeometry.Get(), ink);
     rt->PopAxisAlignedClip();
+    // The rounded end sits on the same index as the drag disk. At the
+    // last photo the full tapered shoulder finishes the stroke instead.
+    if (!complete && rail.radius == 0.f) {
+      const float cap = rail.thickness * .5f;
+      rt->FillEllipse(D2D1::Ellipse({x, rail.centerY}, cap, cap), ink);
+    }
   }
   if (hover > 0 && !m_highContrast && m_railLight) {
-    const float half = 9.f * m_uiScale;
+    const float half = 14.f * m_uiScale;
     m_railLight->SetStartPoint({light.x - half, rect.top});
     m_railLight->SetEndPoint({light.x + half, rect.top});
     m_railLight->SetOpacity(hover);
     rt->FillGeometry(m_railGeometry.Get(), m_railLight.Get());
   }
   if (rail.radius > 0.f) {
-    // Flat porcelain disk, with only a hairline for contrast on pale photos.
     const auto center = D2D1::Point2F(light.x, light.y);
     const float inner = rail.radius - rail.rim;
-    m_brushWork->SetColor({.09f,.12f,.17f, m_highContrast ? 1.f : .64f});
+    m_brushWork->SetColor(paint.rim);
     rt->FillEllipse(D2D1::Ellipse(center, rail.radius, rail.radius), m_brushWork.Get());
     m_brushWork->SetColor({1,1,1,1});
     rt->FillEllipse(D2D1::Ellipse(center, inner, inner), m_brushWork.Get());
@@ -1090,12 +1099,6 @@ void Toolbar::Render(ID2D1RenderTarget *pRT, float controlWidth) {
       if (btn.rect.right == 0)
         continue;
 
-      if (btn.isHovered) {
-        D2D1_ROUNDED_RECT hoverRect =
-            D2D1::RoundedRect(btn.rect, 6.0f * m_uiScale, 6.0f * m_uiScale);
-        pRT->FillRoundedRectangle(hoverRect, m_brushHover.Get());
-      }
-
       ID2D1SolidColorBrush *pBrush = m_brushIcon.Get();
       if (btn.isToggled)
         pBrush = m_brushIconActive.Get();
@@ -1116,6 +1119,25 @@ void Toolbar::Render(ID2D1RenderTarget *pRT, float controlWidth) {
         pBrush = m_brushIconActive.Get();
       if (btn.id == ToolbarButtonID::CropCancel)
         pBrush = m_brushWarning.Get();
+
+      const float highlight = btn.hover.Value();
+      if (highlight > 0.f && !IsSeekingPhoto() && pBrush != m_brushIconDisabled.Get()) {
+        const auto disk = ToolbarStyle::HoverDisk(btn.rect);
+        auto style = ToolbarStyle::ButtonHover(tp, m_highContrast);
+        style.fill.a *= highlight;
+        style.edge.a *= highlight;
+        m_brushWork->SetColor(style.fill);
+        pRT->FillEllipse(disk, m_brushWork.Get());
+        m_brushWork->SetColor(style.edge);
+        pRT->DrawEllipse(disk, m_brushWork.Get(), (std::max)(1.f, .75f * m_uiScale));
+        // Keep warning glyphs and toggled controls distinct from navigation.
+        const auto from = pBrush->GetColor();
+        const auto to = pBrush == m_brushWarning.Get() ? style.warning :
+                        pBrush == m_brushIconActive.Get() ? style.active : style.icon;
+        m_brushWork->SetColor({std::lerp(from.r, to.r, highlight), std::lerp(from.g, to.g, highlight),
+                               std::lerp(from.b, to.b, highlight), 1.f});
+        pBrush = m_brushWork.Get();
+      }
 
       const float targetSize = (btn.rect.bottom - btn.rect.top) *
           (btn.id == ToolbarButtonID::CompareExit ? 21.f / 48.f : .5f);
@@ -1232,7 +1254,7 @@ void Toolbar::DrawTooltip(ID2D1RenderTarget* pRT) {
   D2D1_RECT_F activeRect = {0, 0, 0, 0};
 
   for (const auto &btn : m_buttons) {
-    if (btn.isHovered) {
+    if (btn.hover.Target()) {
       activeTip = GetTooltipText(btn);
       activeRect = btn.rect;
       break;
@@ -1321,15 +1343,19 @@ bool Toolbar::OnMouseMove(float x, float y) {
   m_photoHover = hover;
   if (hover >= 0) m_fadingPhoto = hover;
   const bool show = hover >= 0 || IsSeekingPhoto();
-  m_railHover.Set(show, QuickView::Motion::Now(),
+  const double now = QuickView::Motion::Now();
+  m_railHover.Set(show, now,
       !MotionEnabled() ? 0.0 : show ? ToolbarSpring::PreviewIn : ToolbarSpring::PreviewOut);
   const float clientY = y;
   y -= LiftOffset();
   bool stepHover = false, stepUpHover = false, stepDownHover = false;
   for (auto &btn : m_buttons) {
-    bool wasHovered = btn.isHovered;
-    btn.isHovered = (!m_isDraggingProgress && btn.rect.right > 0 && x >= btn.rect.left && x < btn.rect.right && y >= btn.rect.top && y < btn.rect.bottom);
-    if (btn.isHovered != wasHovered) changed = true;
+    const bool inside = !m_isDraggingProgress && btn.rect.right > 0 &&
+        x >= btn.rect.left && x < btn.rect.right && y >= btn.rect.top && y < btn.rect.bottom;
+    if (inside == btn.hover.Target()) continue;
+    const double duration = inside ? ToolbarSpring::ButtonIn : ToolbarSpring::ButtonOut;
+    btn.hover.Set(inside, now, MotionEnabled() && !m_highContrast ? duration : 0.);
+    changed = true;
   }
   if ((m_compareMode || m_overlayMode) && m_compareStepRect.right > m_compareStepRect.left) {
     if (x >= m_compareStepRect.left && x < m_compareStepRect.right && y >= m_compareStepRect.top && y < m_compareStepRect.bottom) {
@@ -1454,6 +1480,8 @@ void Toolbar::RefreshSystemMotion() {
   HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW), 0, nullptr};
   m_highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
                    (contrast.dwFlags & HCF_HIGHCONTRASTON);
+  if (m_highContrast || !MotionEnabled())
+    for (auto& btn : m_buttons) btn.hover.Snap(btn.hover.Target());
   if (!MotionEnabled()) {
     m_fade.Snap(m_fade.Target());
     m_railHover.Snap(m_railHover.Target());
@@ -1476,17 +1504,20 @@ bool Toolbar::UpdateAnimation() {
   const double now = QuickView::Motion::Now();
   const bool dragChanged = m_seekPaint.Advance();
   if (!MotionEnabled()) {
-    const bool changed = m_fade.Active() || m_railHover.Active() || m_photoContent.Active();
+    const bool changed = IsAnimating();
+    for (auto& btn : m_buttons) btn.hover.Snap(btn.hover.Target());
     m_fade.Snap(m_fade.Target());
     m_railHover.Snap(m_railHover.Target());
     m_photoContent = {};
     return changed || dragChanged;
   }
+  bool buttonChanged = false;
+  for (auto& btn : m_buttons) buttonChanged |= btn.hover.Advance(now);
   const bool hoverChanged = m_railHover.Advance(now);
   const bool fadeChanged = m_fade.Advance(now);
   if (!HasPreview()) m_photoContent = {};
   const bool contentChanged = m_photoContent.Advance(now);
-  return dragChanged || hoverChanged || fadeChanged || contentChanged;
+  return dragChanged || buttonChanged || hoverChanged || fadeChanged || contentChanged;
 }
 
 void Toolbar::SetLockState(bool locked) {

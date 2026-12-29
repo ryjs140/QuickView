@@ -12,6 +12,7 @@ class ToolbarSpring {
 public:
     static constexpr double Reveal = .380, Dismiss = .420;
     static constexpr double PreviewIn = .205, PreviewOut = .165;
+    static constexpr double ButtonIn = .120, ButtonOut = .090;
     static constexpr float Lift = 6.0f;
 
     float Value() const noexcept { return static_cast<float>(m_value); }

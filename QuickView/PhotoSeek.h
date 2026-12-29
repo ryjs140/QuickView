@@ -9,13 +9,16 @@ namespace PhotoSeek {
 inline constexpr float PixelTolerance = .5f;
 inline constexpr float HitAbove = 10.f;
 inline constexpr float HitBelow = 6.f;
+inline constexpr float RailThickness = 3.5f;
+inline constexpr float DragRadius = 6.f;
+inline constexpr float DragRim = 1.5f;
 
 // A manually narrowed window or a low maximum screen percentage can leave
 // very little space above the rail. Keep the centre free of hover padding
 // without taking away the rail or the rim of the drag-only circle.
 inline float HoverTop(float toolbarTop, float windowHeight, float scale, bool expanded) {
     const float normal = toolbarTop - (expanded ? 36.f : HitAbove) * scale;
-    constexpr float dragClearance = 5.f;
+    constexpr float dragClearance = DragRadius - RailThickness * .5f + 1.f;
     const float centreLimit = (std::min)(windowHeight * .5f + 4.f * scale,
                                          toolbarTop - dragClearance * scale);
     return (std::max)(normal, centreLimit);
@@ -46,11 +49,21 @@ public:
     }
 };
 
-// No permanent handle. Keep the rail geometry stable when the light appears.
+// The disk can overhang the pointer band during capture. Keep both the rail
+// silhouette and the button hit targets fixed through press, drag and release.
 inline Rail RailAt(float top, float scale, bool dragging) {
-    const float thickness = (std::max)(1.f, std::round(1.75f * scale));
-    return {top + thickness / 2, thickness, dragging ? 3.f * scale : 0.f,
-            dragging ? (std::max)(1.f, .65f * scale) : 0.f};
+    const float thickness = (std::max)(1.f, std::round(RailThickness * scale));
+    return {top + thickness / 2, thickness, dragging ? DragRadius * scale : 0.f,
+            dragging ? (std::max)(1.f, DragRim * scale) : 0.f};
+}
+
+// Reserve the same space before and during a drag. In the shortest manual
+// windows this borrows a few pixels from the bottom margin, so the disk
+// clears the central 12 DIP of the picture even at fractional DPI.
+inline float MinRailTop(float availableHeight, float scale) {
+    constexpr float halfClearance = 6.f;
+    const auto disk = RailAt(0.f, scale, true);
+    return std::ceil(availableHeight * .5f + halfClearance * scale + disk.radius - disk.centerY);
 }
 
 // Keep lighting and drag feedback continuous even for a two-file directory.

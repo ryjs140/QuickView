@@ -60,8 +60,8 @@ struct ToolbarButton {
     bool isEnabled = true;
     bool isToggled = false; // For Lock/Exif/Raw
     bool isWarning = false; // For FixExtension
-    bool isHovered = false;
     bool isPaired = false;  // [RAW+JPEG Pairing] RawToggle switches a pair
+    QuickView::Motion::ToolbarSpring hover{};
 };
 
 // Responsive hide: a group of buttons hidden together at the same priority level
@@ -106,7 +106,8 @@ public:
     bool IsVisible() const { return m_fade.Value() > 0.0f; }
     bool GetTargetVisible() const { return m_fade.Target(); }
     bool IsAnimating() const {
-        return m_fade.Active() || m_railHover.Active() || m_photoContent.Active() || m_seekPaint.Active();
+        return m_fade.Active() || m_railHover.Active() || m_photoContent.Active() || m_seekPaint.Active() ||
+               std::any_of(m_buttons.begin(), m_buttons.end(), [](const auto& btn) { return btn.hover.Active(); });
     }
     bool IsInteractable() const {
         return !m_windowTooNarrow && (GetTargetVisible() || m_fade.Value() >= 0.15f);

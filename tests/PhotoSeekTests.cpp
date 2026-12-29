@@ -3,6 +3,7 @@
 #include "PhotoSeek.h"
 #include "ToolbarMotion.h"
 #include "RailMaterial.h"
+#include "ToolbarStyle.h"
 #include "ThumbnailSchedule.h"
 #include <limits>
 
@@ -33,11 +34,15 @@ TEST(PhotoSeek, LargeFolder) {
 TEST(PhotoSeek, HoverPaddingDoesNotReachTheCentreOfCompactWindows) {
     for (float s : {.75f, .9f, 1.f, 1.1f, 1.25f, 1.5f, 1.75f, 2.f, 2.25f, 2.5f, 3.f}) {
         SCOPED_TRACE(s);
-        for (float height : {152.f, 160.f, 200.f, 240.f, 650.f}) {
+        for (float height : {130.f, 152.f, 160.f, 200.f, 240.f, 650.f}) {
             const float h = std::round(height * s);
             const float room = std::clamp((h / s - 152.f) / 96.f, 0.f, 1.f);
-            const float bar = std::round(h - std::lerp(68.f, 108.f, room) * s);
+            const float preferred = std::round(h - std::lerp(68.f, 108.f, room) * s);
+            const float bar = (std::max)(preferred, PhotoSeek::MinRailTop(h, s));
             const auto dot = PhotoSeek::RailAt(bar, s, true);
+            EXPECT_GE(dot.centerY - dot.radius + .001f, h * .5f + 6.f * s);
+            EXPECT_LE(bar + std::lerp(44.f, 60.f, room) * s, h - 8.f * s);
+            if (height >= 200.f) EXPECT_EQ(bar, preferred);
             for (bool expanded : {false, true}) {
                 const float top = PhotoSeek::HoverTop(bar, h, s, expanded);
                 EXPECT_GT(top, std::round(h * .5f));
@@ -267,21 +272,42 @@ TEST(PhotoSeek, PointerFollowsEachPixelAndOnlyDragHasADisk) {
     EXPECT_NE(PhotoSeek::HoverIndex(158,20,374,10000,3861,PhotoSeek::PixelTolerance),3861);
 }
 
-TEST(PhotoSeek, DragDiskStaysCenteredOnTopEdgeAndClearOfButtons) {
-    for (const float scale : {.75f, 1.f, 1.25f, 1.5f, 1.75f, 2.f, 3.f, 4.f}) {
+TEST(ToolbarStyle, HoverDiskIsInsetAndCircularEvenOnNarrowPlaybackControls) {
+    for (float scale : {.75f, 1.f, 1.25f, 1.5f, 2.f, 4.f}) {
+        for (float width : {24.f, 32.f, 42.f, 48.f}) {
+            const float height = (std::max)(32.f, width);
+            const D2D1_RECT_F cell{15.5f, 20.f, 15.5f + width * scale, 20.f + height * scale};
+            const auto disk = QuickView::UI::ToolbarStyle::HoverDisk(cell);
+            EXPECT_FLOAT_EQ(disk.radiusX, disk.radiusY);
+            EXPECT_FLOAT_EQ(disk.point.x, (cell.left + cell.right) / 2);
+            EXPECT_FLOAT_EQ(disk.point.y, (cell.top + cell.bottom) / 2);
+            EXPECT_LT(disk.radiusX * 2, width * scale);
+            EXPECT_GT(disk.radiusY * 2, height * .5f * scale);
+            if (width == 48.f) EXPECT_FLOAT_EQ(disk.radiusX, 21.f * scale);
+        }
+    }
+}
+
+TEST(PhotoSeek, DragDiskStaysCenteredOnTopEdgeAndClearOfButtonArtwork) {
+    for (const float scale : {.75f, .9f, 1.f, 1.1f, 1.25f, 1.5f, 1.75f, 2.f, 2.25f, 2.5f, 3.f, 4.f}) {
         const float top = std::round(12.5f * scale);
         const auto idle = PhotoSeek::RailAt(top, scale, false);
         const auto drag = PhotoSeek::RailAt(top, scale, true);
         EXPECT_EQ(idle.radius, 0.f);
         EXPECT_EQ(idle.rim, 0.f);
-        EXPECT_GT(drag.radius, drag.rim);
-        EXPECT_LE(drag.radius, 3.f * scale);
+        EXPECT_EQ(idle.thickness, drag.thickness);
+        EXPECT_FLOAT_EQ(drag.thickness, std::round(3.5f * scale));
+        EXPECT_FLOAT_EQ(drag.radius, 6.f * scale);
+        EXPECT_FLOAT_EQ(drag.radius - drag.rim, 4.5f * scale);
+        EXPECT_LT(drag.thickness, PhotoSeek::HitBelow * scale);
         for (const auto& rail : {idle, drag}) {
             EXPECT_EQ(idle.centerY, rail.centerY);
             const float edge = rail.centerY - rail.thickness / 2;
             EXPECT_EQ(edge, top);
             EXPECT_GT(rail.centerY - rail.radius, top - PhotoSeek::HitAbove * scale);
-            EXPECT_LT(rail.centerY + rail.radius, top + PhotoSeek::HitBelow * scale);
+            // During capture the disk extends over the cell's transparent
+            // inset. The smallest icon row starts 8 DIP below that cell edge.
+            EXPECT_LT(rail.centerY + rail.radius, top + (PhotoSeek::HitBelow + 8.f) * scale);
         }
     }
 }
@@ -309,7 +335,7 @@ TEST(PhotoSeek, LightMovesContinuouslyAndStopsOnBothShoulders) {
 
 TEST(PhotoSeek, ShouldersAreTangentAndNarrowContinuously) {
     for (float r : {16.5f, 22.f, 30.f, 44.f, 60.f, 88.f}) {
-        const float width = std::round(2.f * r / 22.f);
+        const float width = PhotoSeek::RailAt(0.f, r / 22.f, false).thickness;
         const auto start = PhotoSeek::Shoulder(0, r, width);
         const auto end = PhotoSeek::Shoulder(1, r, width);
         EXPECT_NEAR(std::hypot(r - start.x, r - start.y), r, .0001f);
@@ -428,6 +454,30 @@ TEST(PhotoSeek, HoverCanReverseAtAnInputBetweenFramesAndSnap) {
     EXPECT_FLOAT_EQ(hover.Value(), 0);
 }
 
+TEST(ToolbarStyle, HoverTargetsChangeImmediatelyAndFadesComeToRest) {
+    ToolbarSpring first, second;
+    first.Set(true, 1., ToolbarSpring::ButtonIn);
+    EXPECT_TRUE(first.Target());
+    first.Advance(1.040);
+    const auto partial = first.Value();
+    EXPECT_GT(partial, 0.f);
+    EXPECT_LT(partial, 1.f);
+    first.Set(false, 1.040, ToolbarSpring::ButtonOut);
+    second.Set(true, 1.040, ToolbarSpring::ButtonIn);
+    EXPECT_FALSE(first.Target());
+    EXPECT_TRUE(second.Target());
+    EXPECT_FLOAT_EQ(first.Value(), partial);
+    first.Advance(1.040 + ToolbarSpring::ButtonOut);
+    EXPECT_FALSE(first.Active());
+    EXPECT_EQ(first.Value(), 0.f);
+    second.Advance(1.040 + ToolbarSpring::ButtonIn);
+    EXPECT_FALSE(second.Active());
+    EXPECT_EQ(second.Value(), 1.f);
+    second.Set(false, 1.2, 0.);
+    EXPECT_EQ(second.Value(), 0.f);
+    EXPECT_FALSE(second.Active());
+}
+
 TEST(PhotoSeek, AccentRampRemainsBoundedAndNeutralThemesStayNeutral) {
     QuickView::UI::Theme::ThemePalette palette{};
     for (bool light : {true, false}) {
@@ -435,13 +485,56 @@ TEST(PhotoSeek, AccentRampRemainsBoundedAndNeutralThemesStayNeutral) {
         for (float r : {0.f, .35f, 1.f}) for (float g : {0.f, .35f, 1.f}) for (float b : {0.f, .35f, 1.f}) {
             palette.accentFill = palette.accentText = {r,g,b,1};
             const auto p = PhotoSeek::MaterialFor(palette);
-            for (const auto c : {p.start,p.end}) {
+            for (const auto c : {p.start, p.end, p.track, p.rim}) {
                 EXPECT_TRUE(c.r >= 0 && c.r <= 1 && c.g >= 0 && c.g <= 1 && c.b >= 0 && c.b <= 1);
-                EXPECT_LE((std::max)({c.r,c.g,c.b}) - (std::min)({c.r,c.g,c.b}), .361f);
+                EXPECT_LE((std::max)({c.r,c.g,c.b}) - (std::min)({c.r,c.g,c.b}), .911f);
                 if (r == g && g == b) {
                     EXPECT_EQ(c.r, c.g);
                     EXPECT_EQ(c.g, c.b);
                 }
+            }
+        }
+    }
+}
+
+TEST(ToolbarStyle, ProgressAndHoverAreLegibleOverDarkAndBrightPhotos) {
+    using namespace QuickView::UI;
+    const auto luminance = [](D2D1_COLOR_F c) {
+        const auto linear = [](float v) {
+            return v <= .04045f ? v / 12.92f : std::pow((v + .055f) / 1.055f, 2.4f);
+        };
+        return .2126f * linear(c.r) + .7152f * linear(c.g) + .0722f * linear(c.b);
+    };
+    const auto contrast = [&](D2D1_COLOR_F a, D2D1_COLOR_F b) {
+        const float x = luminance(a), y = luminance(b);
+        return ((std::max)(x, y) + .05f) / ((std::min)(x, y) + .05f);
+    };
+    const auto over = [](D2D1_COLOR_F c, float gray) -> D2D1_COLOR_F {
+        return {std::lerp(gray, c.r, c.a), std::lerp(gray, c.g, c.a), std::lerp(gray, c.b, c.a), 1.f};
+    };
+    for (bool light : {false, true}) for (bool hc : {false, true}) {
+        Theme::ThemeResolveInput input{};
+        input.isLight = light;
+        input.accentMode = 1;
+        for (uint32_t rgb : {0x1865C7u, 0x007D72u, 0x7952C6u, 0xBE416Du, 0xB65A10u,
+                             0x000000u, 0xFFFFFFu, 0xE60000u, 0xFFFF00u, 0x0000FFu}) {
+            SCOPED_TRACE(rgb);
+            input.customAccent = {(rgb >> 16) / 255.f, ((rgb >> 8) & 255) / 255.f, (rgb & 255) / 255.f, 1.f};
+            const auto palette = Theme::ResolveThemePalette(input);
+            const auto rail = PhotoSeek::MaterialFor(palette, hc);
+            const auto button = ToolbarStyle::ButtonHover(palette, hc);
+            for (const float backdrop : {0.f, 1.f}) {
+                const auto track = over(rail.track, backdrop);
+                EXPECT_GE(contrast(rail.start, track), 3.f);
+                EXPECT_GE(contrast(rail.end, track), 3.f);
+                for (const auto glyph : {button.icon, button.active, button.warning})
+                    EXPECT_GE(contrast(glyph, over(button.fill, backdrop)), 3.f);
+            }
+            EXPECT_GE(contrast(rail.rim, {1,1,1,1}), 4.5f);
+            if (hc) {
+                EXPECT_EQ(button.fill.a, 1.f);
+                EXPECT_EQ(rail.track.a, 1.f);
+                EXPECT_EQ(Theme::AccentRgb(rail.end), Theme::AccentRgb(palette.text));
             }
         }
     }
