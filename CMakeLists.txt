@@ -485,6 +485,17 @@ endif()
 find_package(GTest CONFIG REQUIRED)
 enable_testing()
 
+add_executable(ThumbnailScheduleTests tests/ThumbnailScheduleTests.cpp)
+target_include_directories(ThumbnailScheduleTests PRIVATE QuickView)
+add_test(NAME ThumbnailScheduleTests COMMAND ThumbnailScheduleTests)
+
+# Link a controllable decoder in place of ImageLoader for deterministic races.
+add_executable(ThumbnailWorkerTests tests/ThumbnailWorkerTests.cpp QuickView/ThumbnailManager.cpp)
+target_include_directories(ThumbnailWorkerTests PRIVATE QuickView third_party/yyjson third_party/unrar-mini)
+target_compile_definitions(ThumbnailWorkerTests PRIVATE UNICODE _UNICODE)
+target_link_libraries(ThumbnailWorkerTests PRIVATE ZLIB::ZLIB ole32 user32)
+add_test(NAME ThumbnailWorkerTests COMMAND ThumbnailWorkerTests)
+
 add_executable(QuickViewTests
     tests/ColorMathTests.cpp
     tests/FileNavigatorTests.cpp
