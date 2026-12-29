@@ -43,6 +43,7 @@ static UINT GetSvgSurfaceSizeLimit();
 #include "TileManager.h" // [Infinity Engine]
 #include "ToolProcessProtocol.h"
 #include "ProcessRouter.h"
+#include "SeekCursor.h"
 #include "InputController.h"  // Quantum Stream: Warp Mode
 #include "ViewPanController.h" // RTS-style seamless panning
 #include "LosslessTransform.h"
@@ -9283,6 +9284,27 @@ static void TryCleanupOldVersion(int argc, LPWSTR* argv) {
 }
 HCURSOR g_currentCursor = nullptr;
 
+static HCURSOR SeekCursor(HWND hwnd, bool held) {
+    static PhotoSeek::SeekCursors hands;
+    if (g_renderEngine) {
+        if (const auto hand = hands.Get(hwnd, held, g_renderEngine->GetD2DDevice(),
+                                        g_renderEngine->GetWICFactory())) return hand;
+    }
+    return LoadCursor(nullptr, IDC_HAND);
+}
+
+static HCURSOR ToolbarCursor(HWND hwnd, float x, float y) {
+    if (!g_toolbar.IsInteractable() || !g_toolbar.HitTest(x, y)) return nullptr;
+    return g_toolbar.HitsPhotoTrack(x, y) || g_toolbar.HitsFrameCounter(x, y)
+        ? SeekCursor(hwnd, false) : LoadCursor(nullptr, IDC_HAND);
+}
+
+static void RestoreSeekCursor(HWND hwnd, LPARAM pt) {
+    g_currentCursor = ToolbarCursor(hwnd, GET_X_LPARAM(pt), GET_Y_LPARAM(pt));
+    if (!g_currentCursor) g_currentCursor = LoadCursor(nullptr, IDC_ARROW);
+    SetCursor(g_currentCursor);
+}
+
 static void ShowInitialWindow(HWND hwnd) {
     SyncWindowDwmTransitions(hwnd);
     const int showMode = g_isFullScreen ? SW_SHOWNORMAL : g_initialCmdShow;
@@ -9800,7 +9822,9 @@ ComPtr<ID2D1Bitmap> LookupPhotoPreview(int index, ID2D1RenderTarget* rt) {
 
 static void SchedulePhotoPreview(HWND hwnd) {
     if (g_toolbar.PhotoPreviewIndex() >= 0)
-        SetTimer(hwnd, TIMER_PHOTO_PREVIEW, 90, nullptr);
+        // Warm up the first picture while the preview is still translucent.
+        // During a scrub, keep debouncing intermediate thumbnail requests.
+        SetTimer(hwnd, TIMER_PHOTO_PREVIEW, g_toolbar.PreviewEntering() ? 32 : 90, nullptr);
     else
         KillTimer(hwnd, TIMER_PHOTO_PREVIEW);
 }
@@ -9819,6 +9843,22 @@ static void EnsureInfoPanelDataLoaded(HWND hwnd) {
     }
 }
 
+// A local trial beside an installed copy can share the normal profile without
+// becoming its IPC master, update target, or registered image handler. Do not
+// toggle the persisted settings to achieve this, even temporarily.
+static bool IsPreviewBuild() {
+    static const bool preview = [] {
+        std::wstring path = QuickView::GetCurrentExecutablePath();
+        const auto slash = path.find_last_of(L"\\/");
+        if (slash == std::wstring::npos) return false;
+        path.resize(slash + 1);
+        path += L"QuickView.preview";
+        const DWORD attr = GetFileAttributesW(path.c_str());
+        return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+    }();
+    return preview;
+}
+
 static bool g_bootHydrated = false;
 static void EnsureBootHydrated(HWND hwnd) {
     if (g_bootHydrated) return;
@@ -9832,7 +9872,7 @@ static void EnsureBootHydrated(HWND hwnd) {
         RequestRepaint(PaintLayer::Static);
     }
 
-    if (!SystemInfo::IsPackagedApp() && g_config.CheckUpdates && IsWindow(hwnd)) {
+    if (!IsPreviewBuild() && !SystemInfo::IsPackagedApp() && g_config.CheckUpdates && IsWindow(hwnd)) {
         SetTimer(hwnd, TIMER_ID_UPDATE_CHECK, 5000, nullptr);
     }
 }
@@ -9874,7 +9914,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
 
     // === Priority 2: Chrome-level process routing ===
     // Happens BEFORE LoadConfig / COM / D2D initialization.
-    if (!isViewerChild) {
+    if (!isViewerChild && !IsPreviewBuild()) {
         auto routeResult = QuickView::ProcessRouter::TryRoute(true);
         if (routeResult == QuickView::ProcessRouter::RouteResult::RoutedToMaster) {
             if (argv) LocalFree(argv);
@@ -13161,6 +13201,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
     }
 
     if (message == WM_SETCURSOR) {
+        if (g_toolbar.IsSeekingPhoto() || g_isDraggingAnimSeek) {
+            SetCursor(g_currentCursor = SeekCursor(hwnd, true));
+            return TRUE;
+        }
         // [Loupe] Cursor appearance while the loupe is active
         if (AppContext::GetInstance().Loupe.active && LOWORD(lParam) == HTCLIENT) {
             if (AppContext::GetInstance().Loupe.isViewportMode) {
@@ -13272,8 +13316,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         break;
     }
     case WM_CREATE: {
+        g_toolbar.RefreshSystemMotion();
         // [Startup Optimization] Defer heavy registry maintenance to idle time (1000ms)
-        if (!g_config.PortableMode && g_config.FileAssocAutoRepair) {
+        if (!IsPreviewBuild() && !g_config.PortableMode && g_config.FileAssocAutoRepair) {
             SetTimer(hwnd, TIMER_ID_REGISTRY_CHECK, 1000, nullptr);
         }
 
@@ -13396,6 +13441,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         break;
     }
     case WM_SETTINGCHANGE: {
+        if (wParam == SPI_SETCLIENTAREAANIMATION || wParam == SPI_SETHIGHCONTRAST) {
+            g_toolbar.RefreshSystemMotion();
+            SyncToolbarTimer(hwnd);
+            RequestRepaint(PaintLayer::Static);
+        }
         const bool isImmersiveColorSet =
             (lParam != 0) && (wcscmp(reinterpret_cast<LPCWSTR>(lParam), L"ImmersiveColorSet") == 0);
         if (isImmersiveColorSet && (g_config.ThemeMode == 0 || g_config.AccentMode == 0 || g_config.WindowBorderAccentMode == 0)) {
@@ -14281,7 +14331,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
         if (wParam == TIMER_ID_UPDATE_CHECK) {
             KillTimer(hwnd, TIMER_ID_UPDATE_CHECK);
-            if (!SystemInfo::IsPackagedApp() && g_config.CheckUpdates) {
+            if (!IsPreviewBuild() && !SystemInfo::IsPackagedApp() && g_config.CheckUpdates) {
                 EnsureUpdateInitialized(hwnd);
                 UpdateManager::Get().StartBackgroundCheck(
                     10, false, g_config.UpdateChannel,
@@ -14294,7 +14344,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         if (wParam == TIMER_ID_REGISTRY_CHECK) {
             KillTimer(hwnd, TIMER_ID_REGISTRY_CHECK);
             
-            if (!SystemInfo::IsPackagedApp() && !g_config.PortableMode && g_config.FileAssocAutoRepair) {
+            if (!IsPreviewBuild() && !SystemInfo::IsPackagedApp() && !g_config.PortableMode && g_config.FileAssocAutoRepair) {
                 const auto version = SettingsOverlay::GetAppVersion();
                 const auto path = QuickView::GetCurrentExecutablePath();
                 const auto hash = QuickView::FormatAssocOptionsHash(
@@ -14946,16 +14996,17 @@ case WM_DESTROY: {
                   PerformAnimSeek(hwnd, g_toolbar.FrameSeekProgress());
                   RequestRepaint(PaintLayer::Static);
               }
-              SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
+              SetCursor(g_currentCursor = SeekCursor(hwnd, true));
               return 0;
           }
           if (g_toolbar.IsSeekingPhoto()) {
-              if (g_toolbar.UpdatePhotoSeek((short)LOWORD(lParam))) {
-                  SchedulePhotoPreview(hwnd);
+              const int oldIndex = g_toolbar.PhotoPreviewIndex();
+              if (g_toolbar.UpdatePhotoSeek(GET_X_LPARAM(lParam))) {
+                  if (oldIndex != g_toolbar.PhotoPreviewIndex()) SchedulePhotoPreview(hwnd);
                   if (g_toolbar.RequestImmediateSeekPaint()) RequestRepaint(PaintLayer::Static);
                   SyncToolbarTimer(hwnd);
               }
-              SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
+              SetCursor(g_currentCursor = SeekCursor(hwnd, true));
               return 0;
           }
           POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
@@ -15507,18 +15558,19 @@ SKIP_EDGE_NAV:;
           }
 
           // Toolbar Mouse Move
-          if (g_toolbar.OnMouseMove((float)pt.x, (float)pt.y)) {
+          if (const int before = g_toolbar.PhotoPreviewIndex();
+              g_toolbar.OnMouseMove((float)pt.x, (float)pt.y)) {
+              const int after = g_toolbar.PhotoPreviewIndex();
+              // Moving the reflection inside one file's range must not keep
+              // postponing that file's thumbnail, even with a 1 kHz mouse.
+              if (before != after) SchedulePhotoPreview(hwnd);
+              if (after < 0 || g_toolbar.RequestImmediateSeekPaint())
+                  RequestRepaint(PaintLayer::Static);
               SyncToolbarTimer(hwnd);
-              SchedulePhotoPreview(hwnd);
-              RequestRepaint(PaintLayer::Static); // Toolbar is on Static layer
           }
 
           // Set hand cursor only when toolbar is actively interactable
-          if (g_toolbar.IsInteractable() && g_toolbar.HitTest((float)pt.x, (float)pt.y)) {
-              const bool canSeek = g_toolbar.HitsPhotoTrack((float)pt.x, (float)pt.y) ||
-                                   g_toolbar.HitsFrameCounter((float)pt.x, (float)pt.y);
-              g_currentCursor = LoadCursor(nullptr, canSeek ? IDC_SIZEWE : IDC_HAND);
-          }
+          if (auto hand = ToolbarCursor(hwnd, (float)pt.x, (float)pt.y)) g_currentCursor = hand;
 
           // Custom mouse drag detection for gestures
           if (g_customMouseDrag.isPending && g_customMouseDrag.action != MouseActionTarget::None) {
@@ -15938,7 +15990,9 @@ SKIP_EDGE_NAV:;
             MarkStaticLayerDirty();
         }
         if (!g_toolbar.IsSeekingPhoto() && !g_isDraggingAnimSeek) {
-            RequestToolbarHide(hwnd, true);
+            // Give a pointer crossing the bottom window boundary the same
+            // grace interval as a pointer moving back into the picture.
+            RequestToolbarHide(hwnd, !g_config.GlassUIAnimations);
         }
         if (GetPaneContext(PaneSlot::Primary).view.EdgeHoverState != 0) {
             GetPaneContext(PaneSlot::Primary).view.EdgeHoverState = 0;
@@ -16700,12 +16754,14 @@ SKIP_EDGE_NAV:;
             if (g_toolbar.BeginPhotoSeek((float)pt.x, (float)pt.y)) {
                 SchedulePhotoPreview(hwnd);
                 SetCapture(hwnd);
+                SetCursor(g_currentCursor = SeekCursor(hwnd, true));
                 RequestRepaint(PaintLayer::Static);
                 return 0;
             }
             if (g_toolbar.BeginFrameSeek((float)pt.x, (float)pt.y)) {
                 g_isDraggingAnimSeek = true;
                 SetCapture(hwnd);
+                SetCursor(g_currentCursor = SeekCursor(hwnd, true));
                 PerformAnimSeek(hwnd, g_toolbar.FrameSeekProgress());
             }
             return 0; // Handled by LBUTTONUP (or LBUTTONDOWN for sliders)
@@ -16982,6 +17038,7 @@ SKIP_EDGE_NAV:;
             g_isDraggingAnimSeek = false;
             g_toolbar.EndFrameSeek();
             ReleaseCapture();
+            RestoreSeekCursor(hwnd, lParam);
             g_toolbarHideDeadlineMs = GetTickCount64() + 800;
             SyncToolbarTimer(hwnd);
             RequestRepaint(PaintLayer::Static);
@@ -16992,6 +17049,10 @@ SKIP_EDGE_NAV:;
             const int target = g_toolbar.EndPhotoSeek();
             KillTimer(hwnd, TIMER_PHOTO_PREVIEW);
             ReleaseCapture();
+            RestoreSeekCursor(hwnd, lParam);
+            if (g_toolbar.OnMouseMove(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)))
+                SchedulePhotoPreview(hwnd);
+            SyncToolbarTimer(hwnd);
             SeekPhoto(hwnd, target);
             RequestRepaint(PaintLayer::Static);
             return 0;
@@ -17861,9 +17922,12 @@ SKIP_EDGE_NAV:;
         return 0;
     }
     case WM_CAPTURECHANGED:
+        if (g_toolbar.IsSeekingPhoto() || g_isDraggingAnimSeek)
+            SetCursor(g_currentCursor = LoadCursor(nullptr, IDC_ARROW));
         if (g_toolbar.IsSeekingPhoto()) {
             g_toolbar.EndPhotoSeek();
             KillTimer(hwnd, TIMER_PHOTO_PREVIEW);
+            SyncToolbarTimer(hwnd);
             RequestRepaint(PaintLayer::Static);
         }
         extern bool g_isDraggingFilmstrip;

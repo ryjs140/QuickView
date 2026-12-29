@@ -4,14 +4,14 @@
 #include <cstdint>
 
 namespace PhotoSeek {
-// The handle travels between the two tangency points. The shoulder beyond
-// each endpoint remains clickable, without taking space from the buttons.
-inline constexpr float ThumbHitRadius = 5.f;
+// The file scale runs between the tangency points. A pointer in the curved
+// shoulder still selects the first or last file.
+inline constexpr float PixelTolerance = .5f;
 inline constexpr float HitAbove = 10.f;
 inline constexpr float HitBelow = 6.f;
 
 struct Rail {
-    float centerY, thickness, dotRadius, ring;
+    float centerY, thickness, radius, rim;
 };
 
 inline float Smooth(float t) { return t * t * (3.f - 2.f * t); }
@@ -35,42 +35,41 @@ public:
     }
 };
 
-// RailAt applies smoothstep once. Only the radius eases, never the selected
-// file or the preview position. Direction changes resume at the visible size.
-class HoverMotion {
-    float value = 0, from = 0, target = 0;
-    double start = 0;
-
-public:
-    float Value() const { return value; }
-    bool Active() const { return value != target; }
-
-    void Set(bool hovered, double now, bool animate) {
-        const float next = hovered ? 1.f : 0.f;
-        if (target != next) {
-            target = next;
-            from = value;
-            start = now;
-        }
-        if (!animate) value = target;
-    }
-
-    bool Advance(double now, bool animate) {
-        if (!Active()) return false;
-        const float previous = value;
-        const float step = static_cast<float>((std::max)(0.0, now - start) / 0.105);
-        if (!animate || step >= std::abs(target - from)) value = target;
-        else value = target > from ? from + step : from - step;
-        return previous != value;
-    }
-};
-
-inline Rail RailAt(float top, float scale, float hover, bool dragging) {
-    const float thickness = (std::max)(1.f, std::round(2.f * scale));
-    const float radius = dragging ? 5.f : 3.85f + .7f * Smooth(std::clamp(hover, 0.f, 1.f));
-    return {top + thickness / 2, thickness, radius * scale, (std::max)(1.f, 1.05f * scale)};
+// No permanent handle. Keep the rail geometry stable when the light appears.
+inline Rail RailAt(float top, float scale, bool dragging) {
+    const float thickness = (std::max)(1.f, std::round(1.75f * scale));
+    return {top + thickness / 2, thickness, dragging ? 3.f * scale : 0.f,
+            dragging ? (std::max)(1.f, .65f * scale) : 0.f};
 }
 
+// Keep lighting and drag feedback continuous even for a two-file directory.
+// A simple click never flashes a handle. Returning to the starting pixel
+// after a drag keeps the handle visible until release or capture loss.
+struct RailPointer {
+    float x = 0, start = 0;
+    bool dragged = false;
+
+    void Press(float at) { x = start = at; dragged = false; }
+    bool Move(float at, bool captured) {
+        const bool moved = at != x;
+        x = at;
+        if (captured && moved) dragged = true;
+        return moved;
+    }
+    void Release() { dragged = false; }
+};
+
+struct LightPosition { float x, y; };
+
+inline LightPosition LightAt(float x, float left, float right, float r, const Rail& rail) {
+    // Follow the normal of the visible arc. Stop before the tapered tip so
+    // the highlight doesn't disappear if the pointer moves past the control.
+    const float radius = (std::max)(1.f, r - rail.thickness * .5f);
+    const float tangent = std::clamp(x, left, right);
+    const float dx = std::clamp(x - tangent, -.68f * radius, .68f * radius);
+    return {tangent + dx, rail.centerY + (dx == 0 ? 0.f :
+            radius - std::sqrt(radius * radius - dx * dx))};
+}
 // Outer boundary is the capsule. The inner edge approaches it along the
 // circle normal with zero change in width at both ends. Tangents are with
 // respect to t, for the cubic segments used by Direct2D.
@@ -173,30 +172,42 @@ public:
     }
 };
 
+inline constexpr float GlassInset = 3.5f;
+inline constexpr float GlassRadius = 12.f;
+inline constexpr float PreviewAspect = 1.6f;
+inline constexpr float BadgeHeight = 19.f;
+inline constexpr float BadgeGap = 5.f;
+
 inline float PreferredImageWidth(float scale, float percent) {
-    return (160 * PreviewPercent(percent) / 100 - 12) * scale;
+    return (160 * PreviewPercent(percent) / 100 - 2 * GlassInset) * scale;
 }
 
-// Geometry is determined before a cache lookup. Only the contents of the
-// image area change when a decode finishes, fails or replaces a smaller hit.
+// Reserve a separate floating counter ABOVE the glass. Geometry is independent
+// of decode and aspect ratio, so a cache miss never moves the frame or label.
 struct PreviewLayout {
     float centerX, top, bottom, halfWidth;
-    float imageWidth, imageHeight, imageCenterY, captionTop;
+    float imageWidth, imageHeight, imageCenterY, badgeTop, usableWidth;
 };
 
 inline PreviewLayout LayoutPreview(float x, float windowWidth, float bottom,
-                                   float scale, float percent) {
+                                   float scale, float percent, float controlWidth = 0) {
     const float margin = 4 * scale;
-    const float captionTop = bottom - 24 * scale;
-    const float preferredWidth = PreferredImageWidth(scale, percent) + 12 * scale;
-    const float width = (std::min)(preferredWidth, (std::max)(0.f, windowWidth - 2 * margin));
-    const float imageWidth = (std::max)(0.f, width - 12 * scale);
-    const float availableHeight = (std::max)(0.f, captionTop - 2 * margin);
-    const float imageHeight = (std::min)(imageWidth * (96.f / 148.f), availableHeight);
-    const float top = captionTop - imageHeight - margin;
-    const float inset = (std::min)(windowWidth / 2, width / 2 + margin);
-    const float cx = std::clamp(x, inset, windowWidth - inset);
-    return {cx, top, bottom, width / 2, imageWidth, imageHeight,
-            top + margin + imageHeight / 2, captionTop};
+    const float pad = GlassInset * scale;
+    // Keep a constant envelope for the entire scrub. In a very short window
+    // use the space left of the caption controls instead of covering the tag.
+    const float controlsBottom = 40 * scale;
+    const float fixed = (BadgeHeight + BadgeGap) * scale + 2 * pad;
+    const bool below = controlWidth > 0 && bottom >= controlsBottom + fixed + 16 * scale;
+    const float usable = (std::max)(0.f, windowWidth - (below ? 0.f : controlWidth));
+    const float room = (std::max)(0.f, bottom - (below ? controlsBottom : margin) - fixed);
+    const float available = (std::max)(0.f, usable - 2 * (margin + pad));
+    const float imageWidth = (std::min)({PreferredImageWidth(scale, percent), available, room * PreviewAspect});
+    const float imageHeight = imageWidth / PreviewAspect;
+    const float half = imageWidth / 2 + pad;
+    const float top = bottom - 2 * pad - imageHeight;
+    const float safe = (std::min)(usable / 2, half + margin);
+    const float cx = std::clamp(x, safe, usable - safe);
+    return {cx, top, bottom, half, imageWidth, imageHeight, (top + bottom) / 2,
+            top - (BadgeHeight + BadgeGap) * scale, usable};
 }
 }

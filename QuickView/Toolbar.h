@@ -1,5 +1,6 @@
 #pragma once
 #include "Motion.h"
+#include "ToolbarMotion.h"
 #include "pch.h"
 #include <vector>
 #include <string>
@@ -75,6 +76,8 @@ public:
 
     void Init(ID2D1RenderTarget* pRT);
     int PhotoPreviewIndex() const { return IsSeekingPhoto() ? m_seekIndex : m_photoHover; }
+    bool PreviewEntering() const { return m_railHover.Target() && m_railHover.Value() < .35f; }
+    bool HasPreview() const { return IsSeekingPhoto() || m_railHover.Value() > 0.f; }
     bool OnPhotoPreviewWheel(float x, float y, int delta, float& percent);
     bool OnFrameWheel(float x, float y, int delta, int& steps);
     bool ShowsFrameCounter() const {
@@ -92,7 +95,7 @@ public:
     bool IsSeekingPhoto() const { return m_seekCount > 0; }
 
     void UpdateLayout(float winW, float winH);
-    void Render(ID2D1RenderTarget* pRT);
+    void Render(ID2D1RenderTarget* pRT, float controlWidth);
     void SetUIScale(float scale);
     // Interaction
     bool OnMouseMove(float x, float y);
@@ -100,14 +103,17 @@ public:
     bool HitTest(float x, float y); // New method to check if point is on toolbar
     float FrameSeekProgress() const { return m_animSeekHoverProgress; }
     
-    bool IsVisible() const { return m_opacity > 0.0f; }
-    bool GetTargetVisible() const { return m_targetVisible; }
-    bool IsAnimating() const { return m_fade.Active() || m_railHover.Active() || m_seekPaint.Active(); }
+    bool IsVisible() const { return m_fade.Value() > 0.0f; }
+    bool GetTargetVisible() const { return m_fade.Target(); }
+    bool IsAnimating() const {
+        return m_fade.Active() || m_railHover.Active() || m_photoContent.Active() || m_seekPaint.Active();
+    }
     bool IsInteractable() const {
-        return !m_windowTooNarrow && (m_targetVisible || m_opacity >= 0.15f);
+        return !m_windowTooNarrow && (GetTargetVisible() || m_fade.Value() >= 0.15f);
     }
     void SetVisible(bool visible, bool immediate = false);
-    void HideImmediately() { ClearPhotoHover(); m_opacity = 0.0f; m_targetVisible = false; m_fade.Stop(); }
+    void HideImmediately() { ClearPhotoHover(); m_fade.Snap(false); }
+    void RefreshSystemMotion();
     bool IsPinned() const { return m_isPinned; }
     void TogglePin() { m_isPinned = !m_isPinned; }
     void SetPinned(bool pinned) { m_isPinned = pinned; }
@@ -179,13 +185,16 @@ private:
     const float BOTTOM_MARGIN = 48.0f; // Gap from window bottom
 
     // Animation
-    float m_opacity = 0.0f;
     float m_uiScale = 1.0f;
     float m_uiFontScale = 0.0f;
     float m_safeBottomInset = 0.0f;
-    QuickView::Motion::Tween m_fade;
-
-    bool m_targetVisible = false;
+    QuickView::Motion::ToolbarSpring m_fade;
+    bool m_systemMotion = true;
+    bool m_highContrast = false;
+    bool MotionEnabled() const;
+    float LiftOffset() const {
+        return QuickView::Motion::ToolbarSpring::Lift * m_uiScale * (1.f - m_fade.Value());
+    }
     bool m_isPinned = false;
     bool m_windowTooNarrow = false; // True only when even the last-priority buttons can't fit
     uint64_t m_responsiveHiddenSet = 0; // Bitmask of ToolbarButtonID values hidden by responsive layout
@@ -225,17 +234,29 @@ private:
     
     D2D1_RECT_F m_photoTrack = {};
     PhotoSeek::PreviewWheel m_previewWheel;
-    void ClearPhotoHover() { m_photoHover = -1; m_previewWheel.Reset(); m_railHover = {}; }
-    PhotoSeek::HoverMotion m_railHover;
+    int m_fadingPhoto = -1;
+    void ClearPhotoHover() {
+        m_photoHover = m_fadingPhoto = -1;
+        m_previewWheel.Reset();
+        m_railHover.Snap(false);
+        m_photoContent = {};
+    }
+    QuickView::Motion::ToolbarSpring m_railHover;
+    QuickView::Motion::PreviewContent m_photoContent;
     PhotoSeek::DragPaint m_seekPaint;
     ComPtr<ID2D1PathGeometry> m_railGeometry;
-    ComPtr<ID2D1LinearGradientBrush> m_railInk;
-    uint32_t m_railRgb = 0;
-    void DrawPhotoRail(ID2D1RenderTarget* rt, float x, const PhotoSeek::Rail& rail);
+    ComPtr<ID2D1LinearGradientBrush> m_railInk, m_railLight;
+    uint64_t m_railColorKey = UINT64_MAX;
+    void DrawPhotoRail(ID2D1RenderTarget* rt, float x, const PhotoSeek::Rail& rail,
+                       PhotoSeek::LightPosition light, float hover);
+    void DrawPanel(ID2D1RenderTarget* rt, QuickView::UI::GeekGlass::GeekGlassEngine& glass,
+                   D2D1_ROUNDED_RECT panel);
+    void DrawPhotoPreview(ID2D1RenderTarget* rt, const PhotoSeek::PreviewLayout& frame,
+                          int preview, int count, float opacity);
     int m_photoHover = -1;
     int m_seekCount = 0;
     int m_seekIndex = -1;
-    float m_seekStartX = 0;
+    PhotoSeek::RailPointer m_railPointer;
     bool m_multiplePhotos = false;
     float m_layoutWidth = 0, m_layoutHeight = 0;
 
@@ -261,6 +282,10 @@ private:
     
     // Geek Glass properties
     QuickView::UI::GeekGlass::GeekGlassEngine m_geekGlass;
+    QuickView::UI::GeekGlass::GeekGlassEngine m_previewGlass;
+    ComPtr<ID2D1BitmapBrush> m_previewBrush;
+    ComPtr<ID2D1Layer> m_previewLayer, m_toolbarLayer;
+    void DrawTooltip(ID2D1RenderTarget* rt);
     ID2D1CommandList* m_bgCmdList = nullptr;
     D2D1_MATRIX_3X2_F m_bgTransform = D2D1::Matrix3x2F::Identity();
 

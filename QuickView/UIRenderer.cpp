@@ -885,7 +885,10 @@ void UIRenderer::RenderStaticLayer(ID2D1DeviceContext* dc, HWND hwnd) {
     // Toolbar (Hidden if full grid gallery, settings, or help is open; remains visible for filmstrip)
     if (g_toolbar.IsVisible() && !isAnyOverlayActive) {
         g_toolbar.SetGeekGlassData(m_bgCommandList.Get(), m_compEngine ? m_compEngine->GetScreenTransform() : D2D1::Matrix3x2F::Identity());
-        g_toolbar.Render(dc);
+        g_toolbar.Render(dc, g_toolbar.HasPreview() ? GetWindowControlsWidth() : 0.f);
+        // A late thumbnail can start dissolving after the pointer and the
+        // hover transition have both stopped. Wake the same display clock.
+        if (g_toolbar.IsAnimating()) QuickView::frameClock.Set(QuickView::MotionTrack::Toolbar);
     }
 
     // ExportPanel (Save As Panel - Rendered on top of overlay mask and toolbar)
