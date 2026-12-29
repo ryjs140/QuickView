@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "GeekWidgets.h"
+#include "Motion.h"
 #include "ThemePalette.h"
 #include "GeekIconRenderer.h"
 #include "SettingsSliderMath.h"
@@ -477,7 +478,7 @@ void DrawMarqueeText(
             if (SUCCEEDED(layout->GetMetrics(&m)) && m.width > visibleW) {
                 t_marqueeOverflowActive = true;
                 const float overflow = m.width - visibleW;
-                const float rawPhase = static_cast<float>(GetTickCount64() % 2400ULL) * 0.001f;
+                const float rawPhase = static_cast<float>(std::fmod(QuickView::Motion::Now(), 2.4));
                 float t = 0.0f;
                 if (rawPhase < 0.4f) {
                     t = 0.0f;

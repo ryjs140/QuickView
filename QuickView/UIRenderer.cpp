@@ -1,4 +1,5 @@
 #include "UIRenderer.h"
+#include "FrameClock.h"
 #include "UiFont.h"
 #include "RatingStore.h"
 #include "StringUtils.h"
@@ -553,6 +554,8 @@ std::wstring UIRenderer::MakeEndEllipsis(float maxWidth, std::wstring_view text,
 }
 
 void UIRenderer::SetOSD(const std::wstring& text, float opacity, D2D1_COLOR_F color, OSDPosition pos, float progress) {
+    if (!m_isCompareOSD && m_osdText == text && m_osdOpacity == opacity &&
+        m_osdPos == pos && m_osdProgress == progress && !memcmp(&m_osdColor, &color, sizeof(color))) return;
     m_osdText = text;
     m_osdOpacity = opacity;
     m_osdColor = color;
@@ -566,6 +569,8 @@ void UIRenderer::SetOSD(const std::wstring& text, float opacity, D2D1_COLOR_F co
 }
 
 void UIRenderer::SetCompareOSD(const std::wstring& left, const std::wstring& right, float opacity, D2D1_COLOR_F color) {
+    if (m_isCompareOSD && m_osdTextLeft == left && m_osdTextRight == right &&
+        m_osdOpacity == opacity && !memcmp(&m_osdColor, &color, sizeof(color))) return;
     m_osdTextLeft = left;
     m_osdTextRight = right;
     m_osdOpacity = opacity;
@@ -723,17 +728,20 @@ void UIRenderer::OnResize(UINT width, UINT height) {
 // Main Render Entry Point
 // ============================================================================
 
-bool UIRenderer::RenderAll(HWND hwnd, float deltaTime) {
+bool UIRenderer::RenderAll(HWND hwnd) {
     if (!m_compEngine || !m_compEngine->IsInitialized()) return false;
     
     bool rendered = false;
     
     EnsureTextFormats();
     
-    // [v6.0.8.2] Animation Updates (Must run even if layers aren't dirty yet to drive animation flags)
-    // Crop can start via keyboard while a gallery dwell is pending.
-    if (g_cropState.IsActive) g_gallery.SetHoveringHotspot(false);
-    g_gallery.Update(deltaTime, hwnd);
+    // Input, thumbnail and resize paints must not advance animation time.
+    const bool fade = g_gallery.CanCompositeFade();
+    const bool composited = m_compEngine->SetGalleryOpacity(fade ? g_gallery.GetOpacity() : 1.0f,
+                                                            fade ? &g_gallery.Fade() : nullptr);
+    g_gallery.SetCompositedFade(composited, m_compEngine->HasGalleryAnimation());
+    if ((g_gallery.IsVisible() && (m_isGalleryDirty || g_gallery.NeedsNavSync())) || g_gallery.IsHoveringHotspot())
+        g_gallery.Wake();
 
     // Note: Dirty flags are now managed by RequestRepaint() system.
     // DO NOT add auto-dirty checks here - they can block initial rendering.
@@ -804,14 +812,8 @@ bool UIRenderer::RenderAll(HWND hwnd, float deltaTime) {
     const bool wantMarquee =
         (m_marqueeStaticActive && (g_settingsOverlay.IsVisible() || QuickView::ExportPanel::GetInstance().IsVisible())) ||
         (m_marqueeDynamicActive && AppContext::GetInstance().Dialog.IsVisible);
-    if (wantMarquee && !m_marqueeTimerActive) {
-        ::SetTimer(hwnd, 3003, 33, nullptr);
-        m_marqueeTimerActive = true;
-    } else if (!wantMarquee && m_marqueeTimerActive) {
-        ::KillTimer(hwnd, 3003);
-        m_marqueeTimerActive = false;
-    }
-    
+    QuickView::frameClock.Set(QuickView::MotionTrack::Marquee, wantMarquee);
+
     return rendered;
 }
 
@@ -1457,11 +1459,25 @@ void UIRenderer::RenderGalleryLayer(ID2D1DeviceContext* dc) {
 
 void UIRenderer::DrawOSD(ID2D1DeviceContext* dc, HWND hwnd) {
     if (m_osdOpacity <= 0.01f) return;
+    // Fade the glass, shadow, text and progress as a group. Fading just the
+    // glyphs leaves a fully opaque pill until the last frame.
+    if (m_osdOpacity < 1.0f) {
+        D2D1_LAYER_PARAMETERS1 layer = D2D1::LayerParameters1();
+        layer.opacity = m_osdOpacity;
+        dc->PushLayer(layer, nullptr);
+        DrawOSDContent(dc, hwnd);
+        dc->PopLayer();
+    } else {
+        DrawOSDContent(dc, hwnd);
+    }
+}
+
+void UIRenderer::DrawOSDContent(ID2D1DeviceContext* dc, HWND hwnd) {
     const float s = m_uiScale;
     // Background brushes
     ComPtr<ID2D1SolidColorBrush> bgBrush, textBrush;
     // Directly map GlassOsdOpacity (0-100%) to OSD background alpha in traditional mode.
-    float osdAlpha = (g_config.GlassOsdOpacity / 100.0f) * m_osdOpacity;
+    float osdAlpha = (g_config.GlassOsdOpacity / 100.0f);
     D2D1_COLOR_F bgColor = IsLightThemeActive() ? D2D1::ColorF(0.95f, 0.95f, 0.97f, osdAlpha) : D2D1::ColorF(0.08f, 0.08f, 0.10f, osdAlpha);
     dc->CreateSolidColorBrush(bgColor, &bgBrush);
     
@@ -1475,7 +1491,6 @@ void UIRenderer::DrawOSD(ID2D1DeviceContext* dc, HWND hwnd) {
     }
     
     D2D1_COLOR_F textColor = finalOsdColor;
-    textColor.a *= m_osdOpacity;
     dc->CreateSolidColorBrush(textColor, &textBrush);
 
     if (m_isCompareOSD) {
@@ -1493,7 +1508,7 @@ void UIRenderer::DrawOSD(ID2D1DeviceContext* dc, HWND hwnd) {
             if (text.find(L'\u2605') != std::wstring::npos) {
                 ComPtr<ID2D1SolidColorBrush> starAccentBrush;
                 const auto& tp = QuickView::UI::Theme::GetThemePalette();
-                D2D1_COLOR_F accentClr = D2D1::ColorF(tp.accentText.r, tp.accentText.g, tp.accentText.b, m_osdOpacity);
+                D2D1_COLOR_F accentClr = D2D1::ColorF(tp.accentText.r, tp.accentText.g, tp.accentText.b, 1.0f);
                 dc->CreateSolidColorBrush(accentClr, &starAccentBrush);
                 ApplyStarAccent(layout.Get(), text, starAccentBrush.Get());
             }
@@ -1580,7 +1595,7 @@ void UIRenderer::DrawOSD(ID2D1DeviceContext* dc, HWND hwnd) {
     if (textLayout && m_osdText.find(L'\u2605') != std::wstring::npos) {
         ComPtr<ID2D1SolidColorBrush> starAccentBrush;
         const auto& tp = QuickView::UI::Theme::GetThemePalette();
-        D2D1_COLOR_F accentClr = D2D1::ColorF(tp.accentText.r, tp.accentText.g, tp.accentText.b, m_osdOpacity);
+        D2D1_COLOR_F accentClr = D2D1::ColorF(tp.accentText.r, tp.accentText.g, tp.accentText.b, 1.0f);
         dc->CreateSolidColorBrush(accentClr, &starAccentBrush);
         ApplyStarAccent(textLayout.Get(), m_osdText, starAccentBrush.Get());
     }
@@ -1681,7 +1696,7 @@ void UIRenderer::DrawOSD(ID2D1DeviceContext* dc, HWND hwnd) {
             // Track rail (Subtle dark background)
             D2D1_RECT_F railRect = D2D1::RectF(trackLeft, barY, trackRight, barY + barH);
             ComPtr<ID2D1SolidColorBrush> railBrush;
-            dc->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.25f * m_osdOpacity), &railBrush);
+            dc->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.25f), &railBrush);
             dc->FillRoundedRectangle(D2D1::RoundedRect(railRect, barH * 0.5f, barH * 0.5f), railBrush.Get());
 
             // Active progress fill with theme-accent luminous glow
@@ -1692,8 +1707,8 @@ void UIRenderer::DrawOSD(ID2D1DeviceContext* dc, HWND hwnd) {
 
                 const auto& tp = QuickView::UI::Theme::GetThemePalette();
                 ComPtr<ID2D1SolidColorBrush> workBrush;
-                D2D1_COLOR_F glowColor = D2D1::ColorF(tp.accentGlow.r, tp.accentGlow.g, tp.accentGlow.b, 0.40f * m_osdOpacity);
-                D2D1_COLOR_F barColor  = D2D1::ColorF(tp.accentFill.r, tp.accentFill.g, tp.accentFill.b, 0.95f * m_osdOpacity);
+                D2D1_COLOR_F glowColor = D2D1::ColorF(tp.accentGlow.r, tp.accentGlow.g, tp.accentGlow.b, 0.40f);
+                D2D1_COLOR_F barColor  = D2D1::ColorF(tp.accentFill.r, tp.accentFill.g, tp.accentFill.b, 0.95f);
 
                 dc->CreateSolidColorBrush(glowColor, &workBrush);
                 if (workBrush) {
@@ -1734,7 +1749,7 @@ void UIRenderer::DrawDecodingStatus(ID2D1DeviceContext* dc, HWND hwnd) {
     }
 
 
-    const DWORD now = GetTickCount();
+    const double now = QuickView::Motion::Now() * 1000.0;
     if (m_decodeWasActive && !decodingActive) {
         m_decodeFinishTime = now;
         m_decodeDisplayedProgress = 1.0f;
@@ -1759,7 +1774,7 @@ void UIRenderer::DrawDecodingStatus(ID2D1DeviceContext* dc, HWND hwnd) {
             m_decodeDisplayedProgress = 0.0f;
         }
     } else if (m_decodeFinishTime != 0) {
-        const DWORD elapsed = now - m_decodeFinishTime;
+        const double elapsed = now - m_decodeFinishTime;
         if (elapsed >= 500) {
             m_decodeFinishTime = 0;
             m_decodeDisplayedProgress = 0.0f;
@@ -1816,11 +1831,11 @@ void UIRenderer::DrawDecodingStatus(ID2D1DeviceContext* dc, HWND hwnd) {
 
     if (alpha > 0.0f && scanningMode && workBrush) {
         // Electric-arc flow: wall-clock progression independent of paint cadence.
-        const uint64_t nowMs = ::GetTickCount64();
+        const double nowMs = now;
         if (m_decodeLastScanTickMs == 0 || nowMs <= m_decodeLastScanTickMs) {
             m_decodeLastScanTickMs = nowMs;
         } else {
-            const uint64_t dtMs = (std::min<uint64_t>)(nowMs - m_decodeLastScanTickMs, 100ull);
+            const double dtMs = (std::min)(nowMs - m_decodeLastScanTickMs, 100.0);
             m_decodeLastScanTickMs = nowMs;
             m_decodeScanPhase += static_cast<float>(dtMs) * 0.00055f;
             if (m_decodeScanPhase >= 1.0f) m_decodeScanPhase -= std::floor(m_decodeScanPhase);
@@ -1857,7 +1872,7 @@ void UIRenderer::DrawDecodingStatus(ID2D1DeviceContext* dc, HWND hwnd) {
         DrawArcSegment(xHead + packetW * 0.02f, xHead + packetW * 0.44f, 0.96f, 0.30f);
 
         // Spark fragment near head for "arc" feel.
-        float sparkOffset = sinf((float)now * 0.006f) * packetW * 0.08f;
+        float sparkOffset = static_cast<float>(std::sin(now * 0.006)) * packetW * 0.08f;
         DrawArcSegment(xHead + packetW * 0.46f + sparkOffset, xHead + packetW * 0.56f + sparkOffset, 0.98f, 0.34f);
     } else if (alpha > 0.0f && workBrush) {
         float fillW = progress * drawW;
@@ -1870,7 +1885,7 @@ void UIRenderer::DrawDecodingStatus(ID2D1DeviceContext* dc, HWND hwnd) {
 
         float flashBoost = 0.0f;
         if (finishingMode) {
-            DWORD elapsed = now - m_decodeFinishTime;
+            double elapsed = now - m_decodeFinishTime;
             if (elapsed < 120) {
                 float t = (float)elapsed / 120.0f;
                 flashBoost = (1.0f - t) * 0.30f;
@@ -2226,6 +2241,13 @@ void UIRenderer::DrawWindowControls(ID2D1DeviceContext* dc, HWND hwnd) {
     if (useLayer) dc->PopLayer();
 }
 
+UINT UIRenderer::GlowDelayMs() noexcept {
+    (void)ComputeBorderGlowAlpha();
+    if (!m_borderGlowActive) return 0;
+    const double remaining = m_borderGlowLastTriggerMs + GlowHoldMs - QuickView::Motion::Now() * 1000.0;
+    return remaining > 0.0 ? static_cast<UINT>(std::ceil(remaining)) : 0;
+}
+
 float UIRenderer::ComputeBorderGlowAlpha() noexcept {
     if (!m_borderGlowActive) return 0.0f;
     if (g_config.ShowBorderIndicator == 0) {
@@ -2233,7 +2255,7 @@ float UIRenderer::ComputeBorderGlowAlpha() noexcept {
         return 0.0f;
     }
 
-    const uint64_t now = ::GetTickCount64();
+    const double now = QuickView::Motion::Now() * 1000.0;
     const auto& app = AppContext::GetInstance();
     const bool keepLit =
         app.SmoothZoom.Active ||
@@ -2246,13 +2268,13 @@ float UIRenderer::ComputeBorderGlowAlpha() noexcept {
         return 1.0f;
     }
 
-    const uint64_t elapsed = (now >= m_borderGlowLastTriggerMs) ? (now - m_borderGlowLastTriggerMs) : 0;
-    constexpr uint64_t kHoldMs = 450;
+    const double elapsed = now - m_borderGlowLastTriggerMs;
+    constexpr UINT kHoldMs = GlowHoldMs;
     constexpr uint64_t kFadeMs = 350;
     if (elapsed <= kHoldMs) {
         return 1.0f;
     }
-    if (elapsed < kHoldMs + kFadeMs) {
+    if (g_config.GlassUIAnimations && elapsed < kHoldMs + kFadeMs) {
         const float t = static_cast<float>(elapsed - kHoldMs) / static_cast<float>(kFadeMs);
         const float inv = 1.0f - t;
         return inv * inv; // Quadratic ease-out
@@ -2262,7 +2284,45 @@ float UIRenderer::ComputeBorderGlowAlpha() noexcept {
     return 0.0f;
 }
 
+namespace {
+bool ShouldShowNavigator(const MinimapState& minimap, const NavigatorPaneMetrics& metrics) {
+    if (!metrics.isOverflow || minimap.overrideState == MinimapOverride::Hide) return false;
+    return minimap.overrideState == MinimapOverride::Show || g_config.ShowNavigator == 1 ||
+           (g_config.ShowNavigator == 0 && metrics.shouldShowByDefault);
+}
+
+uint8_t OverflowEdges(const NavigatorPaneMetrics& metrics, float width, float height) {
+    const float excessX = (metrics.scaledW - width) * 0.5f;
+    const float excessY = (metrics.scaledH - height) * 0.5f;
+    constexpr float threshold = 1.0f;
+    return (excessX - metrics.panX > threshold ? 1u : 0u) |
+           (excessX + metrics.panX > threshold ? 2u : 0u) |
+           (excessY - metrics.panY > threshold ? 4u : 0u) |
+           (excessY + metrics.panY > threshold ? 8u : 0u);
+}
+} // namespace
+
+void UIRenderer::MarkViewportOverlaysDirty() {
+    NavigatorPaneMetrics metrics{};
+    if (!ComputeNavigatorPaneMetrics(PaneSlot::Primary, static_cast<float>(m_width),
+                                     static_cast<float>(m_height), 1, true, metrics) || !metrics.valid) {
+        MarkStaticDirty();
+        MarkDynamicDirty();
+        return;
+    }
+    const auto& app = AppContext::GetInstance();
+    const auto& map = app.Minimaps[0];
+    // Redraw once more when the minimap disappears, clearing its old pixels.
+    if (map.layoutRect.right > map.layoutRect.left || ShouldShowNavigator(map, metrics) ||
+        g_toolbar.IsVisible() || g_runtime.ShowInfoPanel || g_cropState.IsActive) MarkStaticDirty();
+    const auto insets = g_gallery.GetPinnedViewportInsets(static_cast<float>(m_height));
+    if ((m_borderGlowActive && m_visibleGlowEdges != OverflowEdges(metrics, static_cast<float>(m_width),
+            static_cast<float>(m_height) - insets.top - insets.bottom)) ||
+        app.Loupe.active || m_animState.ShowDirtyRect || m_showDebugHUD) MarkDynamicDirty();
+}
+
 void UIRenderer::DrawBorderIndicators(ID2D1DeviceContext* dc, HWND hwnd) {
+    m_visibleGlowEdges = 0;
     if (g_config.ShowBorderIndicator == 0) {
         m_borderGlowActive = false;
         return;
@@ -2294,22 +2354,13 @@ void UIRenderer::DrawBorderIndicators(ID2D1DeviceContext* dc, HWND hwnd) {
     const float vpBottom = winH - insets.bottom;
     if (vpBottom <= vpTop + 1.0f) return;
 
-    const float centerX = (vpLeft + vpRight) * 0.5f;
-    const float centerY = (vpTop + vpBottom) * 0.5f;
-    const float imgLeft = centerX - (metrics.scaledW * 0.5f) + metrics.panX;
-    const float imgRight = centerX + (metrics.scaledW * 0.5f) + metrics.panX;
-    const float imgTop = centerY - (metrics.scaledH * 0.5f) + metrics.panY;
-    const float imgBottom = centerY + (metrics.scaledH * 0.5f) + metrics.panY;
-
-    // Buffer to avoid flickering at exact edge bounds
-    constexpr float edgeBuffer = 1.0f;
-
-    const bool drawLeft = (imgLeft < vpLeft - edgeBuffer);
-    const bool drawRight = (imgRight > vpRight + edgeBuffer);
-    const bool drawTop = (imgTop < vpTop - edgeBuffer);
-    const bool drawBottom = (imgBottom > vpBottom + edgeBuffer);
-
-    if (!drawLeft && !drawRight && !drawTop && !drawBottom) return;
+    const uint8_t edgeMask = OverflowEdges(metrics, vpRight - vpLeft, vpBottom - vpTop);
+    if (!edgeMask) return;
+    m_visibleGlowEdges = edgeMask;
+    const bool drawLeft = (edgeMask & 1) != 0;
+    const bool drawRight = (edgeMask & 2) != 0;
+    const bool drawTop = (edgeMask & 4) != 0;
+    const bool drawBottom = (edgeMask & 8) != 0;
 
     D2D1_COLOR_F indicatorClr;
     if (g_config.ShowBorderIndicator == 2) {
@@ -2368,12 +2419,6 @@ void UIRenderer::DrawBorderIndicators(ID2D1DeviceContext* dc, HWND hwnd) {
     }
 
     m_borderGlowBrush->SetOpacity(glowAlpha);
-
-    const uint8_t edgeMask =
-        (drawLeft ? 1u : 0u) |
-        (drawRight ? 2u : 0u) |
-        (drawTop ? 4u : 0u) |
-        (drawBottom ? 8u : 0u);
 
     const bool geoDirty =
         (m_borderGlowCachedMask != edgeMask) ||
@@ -2628,10 +2673,11 @@ void UIRenderer::DrawDebugHUD(ID2D1DeviceContext* dc) {
 
     // 3. Text Data (Vitals)
     swprintf_s(buffer, 
-        L"FPS: %.1f\n"
+        L"UI %.1f fps   %.1f Hz %s   max %.1f ms\n"
         L"%s%s\n"
         L"Titan: %d/%d", 
-        s.fps,
+        s.fps, QuickView::frameClock.ModeHz(), QuickView::frameClock.UsingVBlank() ? L"VBlank" : L"Timer",
+        QuickView::frameClock.HudStats().MaxMs(),
         s.loaderName[0] == 0 ? L"-" : s.loaderName,
         s.isScaled ? L"  [Scaled]" : L"",
         s.tilesReady, s.tileCount);
@@ -6699,20 +6745,7 @@ void UIRenderer::DrawNavigator(ID2D1DeviceContext* dc) {
             continue;
         }
 
-        bool shouldShow = false;
-        if (metrics.isOverflow) {
-            if (minimap.overrideState == MinimapOverride::Show) {
-                shouldShow = true;
-            } else if (minimap.overrideState == MinimapOverride::Hide) {
-                shouldShow = false;
-            } else if (g_config.ShowNavigator == 0) {
-                shouldShow = metrics.shouldShowByDefault;
-            } else if (g_config.ShowNavigator == 1) {
-                shouldShow = true;
-            }
-        }
-
-        if (!shouldShow) continue;
+        if (!ShouldShowNavigator(minimap, metrics)) continue;
 
         const D2D1_RECT_F vpRect = metrics.vpRect;
         const D2D1_SIZE_F orientedSize = metrics.orientedSize;

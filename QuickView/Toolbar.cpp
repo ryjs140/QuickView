@@ -1300,81 +1300,26 @@ bool Toolbar::IsPointInTriggerZone(float x, float y, float winW, float winH, boo
 
 void Toolbar::SetVisible(bool visible, bool immediate) {
   if (!visible) m_photoHover = -1;
-  if (m_cropMode) {
-    m_targetVisible = true;
-    m_opacity = 1.0f;
-    m_lastAnimQpc = 0;
-    return;
+  if (m_cropMode) visible = true;
+  const float goal = visible ? 1.0f : 0.0f;
+  if (m_cropMode || immediate || !g_config.GlassUIAnimations || m_opacity == goal) {
+    m_fade.Stop();
+    m_opacity = goal;
+  } else if (!m_fade.Active() || m_targetVisible != visible) {
+    m_fade.Start(m_opacity, goal, QuickView::Motion::Now(), visible ? 0.105 : 0.125);
   }
   m_targetVisible = visible;
-  if (!g_config.GlassUIAnimations || immediate) {
-    m_opacity = visible ? 1.0f : 0.0f;
-    m_lastAnimQpc = 0;
-    return;
-  }
-  if (visible) {
-    if (m_opacity <= 0.0f) {
-      // Seed initial opacity so the first rendered frame is immediately perceptible.
-      m_opacity = 0.25f;
-    }
-    if (m_lastAnimQpc == 0) {
-      LARGE_INTEGER now{};
-      QueryPerformanceCounter(&now);
-      m_lastAnimQpc = now.QuadPart;
-    }
-  } else {
-    if (m_opacity > 0.0f && m_lastAnimQpc == 0) {
-      LARGE_INTEGER now{};
-      QueryPerformanceCounter(&now);
-      m_lastAnimQpc = now.QuadPart;
-    }
-  }
 }
 
 bool Toolbar::UpdateAnimation() {
-  const float target = m_targetVisible ? 1.0f : 0.0f;
-  const float prevOpacity = m_opacity;
+  const float previous = m_opacity;
   if (!g_config.GlassUIAnimations) {
-    m_opacity = target;
-    m_lastAnimQpc = 0;
-    return fabsf(m_opacity - prevOpacity) > 0.0001f;
+    m_fade.Stop();
+    m_opacity = m_targetVisible ? 1.0f : 0.0f;
+  } else if (m_fade.Active()) {
+    m_opacity = m_fade.Advance(QuickView::Motion::Now());
   }
-  if (fabsf(m_opacity - target) <= 0.001f) {
-    m_opacity = target;
-    m_lastAnimQpc = 0;
-    return fabsf(m_opacity - prevOpacity) > 0.0001f;
-  }
-
-  static int64_t s_qpcFreq = 0;
-  if (s_qpcFreq == 0) {
-    LARGE_INTEGER freq{};
-    QueryPerformanceFrequency(&freq);
-    s_qpcFreq = freq.QuadPart > 0 ? freq.QuadPart : 10000000LL;
-  }
-  LARGE_INTEGER now{};
-  QueryPerformanceCounter(&now);
-  float dt = 0.016f;
-  if (m_lastAnimQpc > 0 && now.QuadPart > m_lastAnimQpc) {
-    dt = static_cast<float>(now.QuadPart - m_lastAnimQpc) / static_cast<float>(s_qpcFreq);
-    dt = (std::max)(0.001f, (std::min)(dt, 0.05f));
-  }
-  m_lastAnimQpc = now.QuadPart;
-
-  constexpr float kFadeInDurationSec = 0.085f;
-  constexpr float kFadeOutDurationSec = 0.110f;
-  const float step = dt / (m_targetVisible ? kFadeInDurationSec : kFadeOutDurationSec);
-
-  if (m_targetVisible) {
-    m_opacity = (std::min)(1.0f, m_opacity + step);
-  } else {
-    m_opacity = (std::max)(0.0f, m_opacity - step);
-  }
-
-  if (fabsf(m_opacity - target) <= 0.001f) {
-    m_opacity = target;
-    m_lastAnimQpc = 0;
-  }
-  return fabsf(m_opacity - prevOpacity) > 0.0001f;
+  return previous != m_opacity;
 }
 
 void Toolbar::SetLockState(bool locked) {
@@ -1504,6 +1449,7 @@ void Toolbar::SetAnimationMode(bool enabled, bool playing, bool dirtyRect, bool 
 void Toolbar::SetCropMode(bool enabled) {
   m_cropMode = enabled;
   if (enabled) {
+    m_fade.Stop();
     m_targetVisible = true;
     m_opacity = 1.0f;
   }

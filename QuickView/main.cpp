@@ -23,6 +23,7 @@ static constexpr const char* CURRENT_MODULE = "Main";
 #include "DialogController.h"
 #include "StringUtils.h"
 #include "ZoomAnimation.h"
+#include "FrameClock.h"
 #include "ColorMath.h"
 #include "ExportPanel.h"
 #include "ImageExporter.h"
@@ -175,7 +176,7 @@ constexpr UINT_PTR TIMER_ID_STARTUP_SHOW = 992;
 constexpr UINT_PTR TIMER_ID_RESTORE_DWM_TRANSITIONS = 993;
 constexpr UINT_PTR TIMER_ID_SR_DEBOUNCE = 3001;
 constexpr UINT_PTR TIMER_ID_UPDATE_CHECK = 3002;
-constexpr UINT_PTR TIMER_ID_MARQUEE = 3003;
+constexpr UINT_PTR TIMER_TOOLBAR_HIDE = 997;
 
 bool g_isBootingWithImage = false;
 bool g_waitingBootFrame = false;
@@ -381,7 +382,7 @@ static const UINT_PTR TIMER_ID_SETTINGS_CARET = 991;
 static const UINT_PTR TIMER_ID_REGISTRY_CHECK = 993;
 
 static ULONGLONG g_toolbarHideDeadlineMs = 0; // 0 = no pending hide; >0 = target tick to start hide
-static bool g_toolbarTimerActive = false;
+static ULONGLONG g_toolbarTimerDeadline = 0;
 AppConfig g_config;
 CropState g_cropState;
 std::array<HotkeyBinding, static_cast<size_t>(HotkeyAction::Count)> g_hotkeys = {
@@ -782,8 +783,6 @@ static bool g_isImageScaled = false;         // True if current image was decode
 static constexpr UINT_PTR IDT_SVG_RERENDER = 44; // [SVG Lossless] Timer for lazy high-res re-render
 static constexpr UINT_PTR IDT_INTERACTION = 1001; // Interaction debounce for HQ redraw/surface upgrade
 
-static constexpr UINT_PTR IDT_SMOOTH_ZOOM = 1003; // Drive transform-only smooth zoom animation
-static constexpr UINT WM_VIEWPAN_TICK = WM_APP + 66; // Hardware VSync tick for View Pan mode
 static constexpr UINT_PTR BORDER_GLOW_TIMER_ID = 3005; // Pan/zoom edge vignette glow fade timer
 
 
@@ -877,7 +876,6 @@ static D2D1_SIZE_F g_lastSurfaceSize = {0, 0}; // Track DComp Surface size for U
 DebugMetrics g_debugMetrics; // Global Metrics Instance
 static bool g_showDebugHUD = false;  // Toggle with F12
 static bool g_showTileGrid = false;  // Toggle with Ctrl+4
-static float g_fps = 0.0f;
 
 // Indicates a programmatic resize initiated by zoom/overlay logic.
 // When true, WM_SIZE should not reset GetPaneContext(PaneSlot::Primary).view.Zoom which would cancel
@@ -3566,6 +3564,8 @@ static bool ExecuteWindowControlButton(HWND hwnd, int buttonIndex) {
 
 // Unified Repaint Request System
 
+using QuickView::MotionTrack;
+using QuickView::frameClock;
 using QuickView::PaintLayer;
 using QuickView::HasLayer;
 
@@ -3606,24 +3606,17 @@ void RequestRepaint(PaintLayer layer) {
 
 void SyncDecodeProgressTimer(HWND hwnd) {
   if (!hwnd) return;
-  static bool s_decodeProgressTimerRunning = false;
-  const bool menuOpen = QuickView::UI::Menu::GeekContextMenu::IsMenuOpen();
-  const bool wantTimer = !menuOpen &&
-      (g_isLoading || g_isLeftPaneDecoding || (g_uiRenderer && g_uiRenderer->NeedsDecodeProgressTimer()));
-  if (wantTimer && !s_decodeProgressTimerRunning) {
-      SetTimer(hwnd, 995, 33, nullptr);
-      s_decodeProgressTimerRunning = true;
-  } else if (!wantTimer && s_decodeProgressTimerRunning) {
-      KillTimer(hwnd, 995);
-      s_decodeProgressTimerRunning = false;
-  }
+    const bool menuOpen = QuickView::UI::Menu::GeekContextMenu::IsMenuOpen();
+    frameClock.Set(MotionTrack::Decode, !menuOpen && g_imageEngine && g_uiRenderer &&
+                   (g_isLoading || g_isLeftPaneDecoding || g_uiRenderer->NeedsDecodeProgressTimer()));
 }
 
 static inline void NotifyBorderGlowInteraction(HWND hwnd) {
     if (g_config.ShowBorderIndicator == 0 || !g_uiRenderer || !hwnd) return;
     if (IsCompareModeActive() || g_cropState.IsActive) return;
     g_uiRenderer->TriggerBorderGlow();
-    SetTimer(hwnd, BORDER_GLOW_TIMER_ID, 16, nullptr);
+    frameClock.Set(MotionTrack::Glow, false);
+    SetTimer(hwnd, BORDER_GLOW_TIMER_ID, UIRenderer::GlowHoldMs, nullptr);
 }
 
 static void RefreshDisplayColorPipeline(HWND hwnd, bool requestFullRepaint) {
@@ -3886,7 +3879,6 @@ static void ShowGallery(HWND hwnd) {
     nav.EnsureMaterialized();
     g_gallery.Open(std::max(nav.Index(), 0), GalleryMode::FullGrid);
     RequestRepaint(PaintLayer::All);
-    SetTimer(hwnd, 998, 16, nullptr);
 }
 
 static void ShowFilmstrip(HWND hwnd) {
@@ -3901,7 +3893,6 @@ static void ShowFilmstrip(HWND hwnd) {
     nav.EnsureMaterialized();
     g_gallery.Open(std::max(nav.Index(), 0), GalleryMode::Filmstrip, true);
     RequestRepaint(PaintLayer::All);
-    SetTimer(hwnd, 998, 16, nullptr);
 }
 
 static bool BeginFolderGallery(HWND hwnd, const std::wstring& folder, bool clearThumbCache) {
@@ -4029,12 +4020,16 @@ void ApplyCompareZoomWithMultiplier(HWND hwnd,
                                            ComparePane pane,
                                            float multiplier,
                                            const POINT* anchorPt,
-                                           bool syncZoom) {
+                                           bool syncZoom,
+                                           bool animate = true) {
     if (!IsCompareModeActive()) return;
 
     const ComparePane other = (pane == ComparePane::Left) ? ComparePane::Right : ComparePane::Left;
 
+    const double now = QuickView::Motion::Now();
+    auto& controller = *AppContext::GetInstance().CompareCtrl;
     auto applyToPane = [&](ComparePane p, const POINT* paneAnchorPt) {
+        const auto from = controller.DisplayedView(p);
         D2D1_RECT_F fitVp = AppContext::GetInstance().CompareCtrl->GetViewport(hwnd, p);
         D2D1_RECT_F centerVp = GetCompareInteractionViewport(hwnd, p);
         POINT effectiveAnchor = GetViewportCenterPoint(centerVp);
@@ -4051,6 +4046,7 @@ void ApplyCompareZoomWithMultiplier(HWND hwnd,
             ZoomCompareView(right, GetPaneContext(PaneSlot::Primary).resource, fitVp, centerVp, multiplier, effectiveAnchor);
             SetRightCompareView(right);
         }
+        controller.AnimateView(p, from, animate, now);
     };
 
     applyToPane(pane, anchorPt);
@@ -4293,7 +4289,10 @@ static float GetCurrentRealScale(HWND hwnd) {
     float galleryH = (g_gallery.IsPinned() && g_gallery.IsVisible()) ? g_gallery.GetVisualHeight(winH) : 0.0f;
     float effWinH = std::max(1.0f, winH - galleryH);
     float fitScale = ComputeBaseFitScaleForVisual(vs, winW, effWinH);
-    float totalScale = fitScale * GetPaneContext(PaneSlot::Primary).view.Zoom;
+    const auto& zoom = AppContext::GetInstance().SmoothZoom;
+    const float totalScale = zoom.Active && zoom.AnimateWindow &&
+                             zoom.ImageId == g_currentImageId.load(std::memory_order_acquire) ? zoom.TargetZoom :
+                             fitScale * GetPaneContext(PaneSlot::Primary).view.Zoom;
     return totalScale * (visualSize.width / originalW); // Real pixel scale
 }
 
@@ -4514,6 +4513,9 @@ static float ComputeFitScaleForCurrentVisual(HWND hwnd, D2D1_SIZE_F visualSize) 
 }
 
 static float GetCurrentTotalScale(HWND hwnd) {
+    const auto& zoom = AppContext::GetInstance().SmoothZoom;
+    if (zoom.Active && zoom.AnimateWindow && zoom.ImageId == g_currentImageId.load(std::memory_order_acquire))
+        return zoom.TargetZoom;
     if (!GetPaneContext(PaneSlot::Primary).resource) return GetPaneContext(PaneSlot::Primary).view.Zoom;
 
     D2D1_SIZE_F visualSize = GetVisualImageSize();
@@ -6768,7 +6770,13 @@ bool ComputeNavigatorPaneMetrics(PaneSlot slot, float winW, float winH, int numP
     out.panX = pane.view.PanX;
     out.panY = pane.view.PanY;
 
-    if (useSmoothZoom && !isCompare) {
+    if (useSmoothZoom && isCompare) {
+        const auto view = AppContext::GetInstance().CompareCtrl->DisplayedView(
+            slot == PaneSlot::Left ? ComparePane::Left : ComparePane::Right);
+        out.totalScale = out.fitScale * (std::max)(0.02f, view.Zoom);
+        out.panX = view.PanX;
+        out.panY = view.PanY;
+    } else if (useSmoothZoom) {
         const auto& smooth = AppContext::GetInstance().SmoothZoom;
         const ImageID currentImageId = g_currentImageId.load(std::memory_order_acquire);
         if (smooth.Active && smooth.ImageId == currentImageId) {
@@ -8151,21 +8159,21 @@ static void RefreshToolbarSafeLayout(HWND hwnd) {
 
 static void SyncToolbarTimer(HWND hwnd) {
     if (!hwnd) return;
-    const bool needTimer =
-        g_toolbar.IsAnimating() ||
-        (g_toolbarHideDeadlineMs != 0 && g_toolbar.GetTargetVisible() && !g_toolbar.IsPinned());
-    if (needTimer && !g_toolbarTimerActive) {
-        SetTimer(hwnd, 997, 16, nullptr);
-        g_toolbarTimerActive = true;
-    } else if (!needTimer && g_toolbarTimerActive) {
-        KillTimer(hwnd, 997);
-        g_toolbarTimerActive = false;
+    frameClock.Set(MotionTrack::Toolbar, g_toolbar.IsAnimating());
+    const ULONGLONG deadline = g_toolbar.GetTargetVisible() && !g_toolbar.IsPinned() ? g_toolbarHideDeadlineMs : 0;
+    if (deadline == g_toolbarTimerDeadline) return;
+    g_toolbarTimerDeadline = deadline;
+    if (deadline) {
+        const ULONGLONG now = GetTickCount64();
+        SetTimer(hwnd, TIMER_TOOLBAR_HIDE, deadline > now ? static_cast<UINT>(deadline - now) : 1, nullptr);
+    } else {
+        KillTimer(hwnd, TIMER_TOOLBAR_HIDE);
     }
 }
 
 static void RequestToolbarShow(HWND hwnd) {
     g_toolbarHideDeadlineMs = 0;
-    if (!g_toolbar.GetTargetVisible() || !g_toolbar.IsVisible()) {
+    if (!g_toolbar.GetTargetVisible()) {
         g_toolbar.SetVisible(true);
         RequestRepaint(PaintLayer::Static);
     }
@@ -9491,7 +9499,7 @@ static bool TryPresentBootPreloadedFrame(HWND hwnd, const std::wstring& initialI
     SyncAnimationPlaybackTimer(hwnd, primaryPane.resource);
     if (g_uiRenderer) {
         g_toolbar.UpdateLayout((float)rcClient.right, (float)rcClient.bottom);
-        g_uiRenderer->Render(hwnd, 0.016f);
+        g_uiRenderer->Render(hwnd);
     }
     g_compEngine->Commit();
 
@@ -10016,6 +10024,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
     
     // Set global hwnd for RequestRepaint system
     g_mainHwnd = hwnd;
+    frameClock.Attach(hwnd);
     QuickView::WebViewThumbService::Instance().SetUiHwnd(hwnd);
     
     // Note: LoadConfig was already called early for SingleInstance check
@@ -10116,7 +10125,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
     g_toolbar.SetLockState(g_runtime.LockWindowSize);
     g_toolbar.SetExifState(g_runtime.ShowInfoPanel);
     g_toolbar.SetPinned(g_config.LockBottomToolbar); // Lock toolbar from config
-    if (g_config.LockBottomToolbar) g_toolbar.SetVisible(true);
+    if (g_config.LockBottomToolbar) g_toolbar.SetVisible(true, true);
     
     if (g_isBootingWithImage) {
         SetTimer(hwnd, TIMER_ID_STARTUP_SHOW, 1500, nullptr); // Safe 1500ms failsafe timeout for huge/RAW images
@@ -11953,40 +11962,64 @@ static uint8_t GetCurrentMouseModifiers(uint16_t excludeVk = 0) {
     return mods;
 }
 
-static void PerformWheelPan(HWND hwnd, float delta, bool isHorizontal) {
-    const float panStep = g_config.PanStepNormal;
-    const float offset = delta * panStep;
-    const float dx = isHorizontal ? offset : 0.0f;
-    const float dy = isHorizontal ? 0.0f : offset;
-
+// A discrete wheel or keyboard pan is interruptible. Direct pointer drags
+// continue to update the view immediately on their own input path.
+static void PerformPanStep(HWND hwnd, float dx, float dy) {
+    auto& app = AppContext::GetInstance();
     if (IsCompareModeActive()) {
-        if (AppContext::GetInstance().Compare.activePane == ComparePane::Left) {
-            GetPaneContext(PaneSlot::Left).view.PanX += dx;
-            GetPaneContext(PaneSlot::Left).view.PanY += dy;
-            if (AppContext::GetInstance().Compare.syncPan) {
-                GetPaneContext(PaneSlot::Primary).view.PanX += dx;
-                GetPaneContext(PaneSlot::Primary).view.PanY += dy;
-            }
-        } else {
-            GetPaneContext(PaneSlot::Primary).view.PanX += dx;
-            GetPaneContext(PaneSlot::Primary).view.PanY += dy;
-            if (AppContext::GetInstance().Compare.syncPan) {
-                GetPaneContext(PaneSlot::Left).view.PanX += dx;
-                GetPaneContext(PaneSlot::Left).view.PanY += dy;
-            }
+        const double now = QuickView::Motion::Now();
+        for (auto p : {ComparePane::Left, ComparePane::Right}) {
+            if (p != app.Compare.activePane && !app.Compare.syncPan) continue;
+            const auto from = app.CompareCtrl->DisplayedView(p);
+            auto& view = GetPaneContext(p == ComparePane::Left ? PaneSlot::Left : PaneSlot::Primary).view;
+            view.PanX += dx;
+            view.PanY += dy;
+            app.CompareCtrl->AnimateView(p, from, true, now);
         }
-        MarkCompareDirty();
-        RequestRepaint(PaintLayer::Image | PaintLayer::Static);
-    } else if (GetPaneContext(PaneSlot::Primary).resource) {
-        GetPaneContext(PaneSlot::Primary).view.PanX += dx;
-        GetPaneContext(PaneSlot::Primary).view.PanY += dy;
-        RECT rc;
-        GetClientRect(hwnd, &rc);
-        SyncDCompState(hwnd, static_cast<float>(rc.right), static_cast<float>(rc.bottom));
-        NotifyBorderGlowInteraction(hwnd);
-        RequestRepaint(PaintLayer::Dynamic | PaintLayer::Static);
-        RefreshSvgSurfaceAfterZoom(hwnd);
+        if (!frameClock.Has(MotionTrack::CompareView)) {
+            MarkCompareDirty();
+            RequestRepaint(PaintLayer::Image | PaintLayer::Static);
+        }
+        return;
     }
+
+    auto& pane = GetPaneContext(PaneSlot::Primary);
+    if (!pane.resource) return;
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    auto& view = pane.view;
+    const auto& motion = app.SmoothZoom;
+    const bool moving = motion.Active && motion.ImageId == g_currentImageId.load(std::memory_order_acquire);
+    const float fromX = moving ? motion.CurrentPanX : view.PanX;
+    const float fromY = moving ? motion.CurrentPanY : view.PanY;
+    view.PanX += dx;
+    view.PanY += dy;
+    NotifyBorderGlowInteraction(hwnd);
+    if (g_config.GlassUIAnimations && g_compEngine && g_compEngine->IsInitialized() &&
+        !g_cropState.IsActive && !view.IsDragging && !UseSvgViewportRendering(pane.resource)) {
+        const bool resize = moving && motion.AnimateWindow;
+        const RECT target = resize ? motion.TargetWindowRect : rc;
+        const float w = static_cast<float>(target.right - target.left);
+        const float h = static_cast<float>(target.bottom - target.top);
+        const float top = g_gallery.IsPinned() && g_gallery.IsVisible() ? g_gallery.GetVisualHeight(h) : 0;
+        const auto vs = GetVisualState();
+        const float zoom = moving ? motion.TargetZoom : ComputeEffectiveBaseFitScale(vs, w, h) * view.Zoom;
+        ClampPanForViewport(vs, w, (std::max)(1.0f, h - top), zoom);
+        if (moving || view.PanX != fromX || view.PanY != fromY) {
+            app.ZoomAnimCtrl->Configure(hwnd, moving ? motion.CurrentZoom : zoom, fromX, fromY,
+                                        zoom, view.PanX, view.PanY, nullptr, resize,
+                                        resize ? &target : nullptr, true);
+            frameClock.Set(MotionTrack::Zoom);
+            return;
+        }
+    }
+    RequestRepaint(PaintLayer::Static | PaintLayer::Dynamic);
+    RefreshSvgSurfaceAfterZoom(hwnd);
+}
+
+static void PerformWheelPan(HWND hwnd, float delta, bool isHorizontal) {
+    const float offset = delta * g_config.PanStepNormal;
+    PerformPanStep(hwnd, isHorizontal ? offset : 0.0f, isHorizontal ? 0.0f : offset);
 }
 
 static void ExecuteToggleWheelSwapMode(HWND hwnd) {
@@ -12245,7 +12278,7 @@ static void ApplyViewportLoupeZoom(HWND hwnd, POINT cursorClient, float targetLo
     auto& pane = GetPaneContext(PaneSlot::Primary);
     if (!pane.resource) return;
 
-    KillTimer(hwnd, IDT_SMOOTH_ZOOM);
+    frameClock.Set(MotionTrack::Zoom, false);
 
     if (IsCompareModeActive() && app.CompareCtrl) {
         if (isInitialActivation) {
@@ -12658,121 +12691,7 @@ static WindowMinimizeGuard s_windowMinimizeGuard;
 // ============================================================================
 // View Pan - Hardware VSync driven RTS-style continuous joystick panning
 // ============================================================================
-namespace {
-
-class ViewPanVSyncClock {
-public:
-    void Start(HWND hwnd, UINT tickMsg) noexcept {
-        m_hwnd = hwnd;
-        m_tickMsg = tickMsg;
-        m_tickPending.store(false, std::memory_order_relaxed);
-        EnsureThreadCreated();
-        if (m_wakeEvent) {
-            m_active.store(true, std::memory_order_release);
-            SetEvent(m_wakeEvent);
-        }
-    }
-
-    void Stop() noexcept {
-        m_active.store(false, std::memory_order_release);
-        if (m_wakeEvent) {
-            ResetEvent(m_wakeEvent);
-        }
-        m_tickPending.store(false, std::memory_order_release);
-    }
-
-    void AcknowledgeTick() noexcept {
-        m_tickPending.store(false, std::memory_order_release);
-    }
-
-    void Shutdown() noexcept {
-        Stop();
-        if (m_stopEvent) {
-            SetEvent(m_stopEvent);
-        }
-        if (m_thread) {
-            WaitForSingleObject(m_thread, 1000);
-            CloseHandle(m_thread);
-            m_thread = nullptr;
-        }
-        if (m_wakeEvent) {
-            CloseHandle(m_wakeEvent);
-            m_wakeEvent = nullptr;
-        }
-        if (m_stopEvent) {
-            CloseHandle(m_stopEvent);
-            m_stopEvent = nullptr;
-        }
-    }
-
-private:
-    void EnsureThreadCreated() noexcept {
-        if (m_thread) return;
-        m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        m_wakeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (m_stopEvent && m_wakeEvent) {
-            m_thread = CreateThread(nullptr, 0, &ViewPanVSyncClock::ThreadEntry, this, 0, nullptr);
-            if (m_thread) {
-                SetThreadPriority(m_thread, THREAD_PRIORITY_ABOVE_NORMAL);
-            }
-        }
-    }
-
-    static DWORD WINAPI ThreadEntry(LPVOID param) noexcept {
-        auto* self = static_cast<ViewPanVSyncClock*>(param);
-        self->Run();
-        return 0;
-    }
-
-    void Run() noexcept {
-        LARGE_INTEGER freq{};
-        QueryPerformanceFrequency(&freq);
-        const double invFreq = (freq.QuadPart > 0) ? (1.0 / static_cast<double>(freq.QuadPart)) : 0.0;
-        HANDLE waitHandles[2] = { m_stopEvent, m_wakeEvent };
-
-        for (;;) {
-            const DWORD res = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
-            if (res == WAIT_OBJECT_0 || res == WAIT_FAILED) {
-                break;
-            }
-            if (!m_active.load(std::memory_order_acquire)) {
-                continue;
-            }
-
-            LARGE_INTEGER t0{};
-            LARGE_INTEGER t1{};
-            QueryPerformanceCounter(&t0);
-            const HRESULT hr = DwmFlush();
-            QueryPerformanceCounter(&t1);
-            const double elapsed = (invFreq > 0.0) ? (static_cast<double>(t1.QuadPart - t0.QuadPart) * invFreq) : 0.0;
-            if (FAILED(hr) || elapsed < 0.002) {
-                Sleep(4);
-            }
-
-            if (!m_active.load(std::memory_order_acquire) || !m_hwnd) {
-                continue;
-            }
-            if (!m_tickPending.exchange(true, std::memory_order_acq_rel)) {
-                if (!PostMessageW(m_hwnd, m_tickMsg, 0, 0)) {
-                    m_tickPending.store(false, std::memory_order_release);
-                }
-            }
-        }
-    }
-
-    HWND m_hwnd = nullptr;
-    UINT m_tickMsg = 0;
-    HANDLE m_stopEvent = nullptr;
-    HANDLE m_wakeEvent = nullptr;
-    HANDLE m_thread = nullptr;
-    std::atomic<bool> m_active{ false };
-    std::atomic<bool> m_tickPending{ false };
-};
-
-} // namespace
-
 static QuickView::ViewPanController g_viewPan;
-static ViewPanVSyncClock g_viewPanClock;
 static ComparePane g_viewPanComparePane = ComparePane::Right;
 static UINT g_viewPanSwallowUpMsg = 0;
 
@@ -12815,14 +12734,14 @@ static void ViewPan_Begin(HWND hwnd, POINT anchorPt, POINT cursorPt, QuickView::
 
     g_currentCursor = LoadCursor(nullptr, IDC_SIZEALL);
     SetCursor(g_currentCursor);
-    g_viewPanClock.Start(hwnd, WM_VIEWPAN_TICK);
+    frameClock.Set(MotionTrack::Pan);
     RequestRepaint(PaintLayer::Dynamic);
 }
 
 static void ViewPan_Stop(HWND hwnd, bool requestFinalHqRepaint) {
     if (!g_viewPan.IsActive()) return;
     g_viewPan.Stop();
-    g_viewPanClock.Stop();
+    frameClock.Set(MotionTrack::Pan, false);
 
     auto& app = AppContext::GetInstance();
     app.AutoPan.active = false;
@@ -12861,7 +12780,6 @@ static bool IsAutoPanBlockedByOverlay() {
 }
 
 static void ViewPan_OnTick(HWND hwnd) {
-    g_viewPanClock.AcknowledgeTick();
     if (!g_viewPan.IsActive() || !hwnd) return;
 
     auto& app = AppContext::GetInstance();
@@ -12982,9 +12900,89 @@ static void ViewPan_OnTick(HWND hwnd) {
     } else {
         RequestRepaint(PaintLayer::Dynamic | PaintLayer::Static);
     }
-    if (g_compEngine) {
-        g_compEngine->Commit();
+}
+
+// Advance each animation at most once. InvalidateRect coalesces dirty layers,
+// then UpdateWindow submits them together before the next posted frame.
+static void OnAnimationFrame(HWND hwnd) {
+    auto& app = AppContext::GetInstance();
+    if (frameClock.Has(MotionTrack::Menu)) {
+        frameClock.Set(MotionTrack::Menu, QuickView::UI::Menu::GeekContextMenu::TickAnimations());
     }
+    if (frameClock.Has(MotionTrack::Pan)) ViewPan_OnTick(hwnd);
+    if (frameClock.Has(MotionTrack::Zoom)) {
+        const bool moving = app.ZoomAnimCtrl->Tick(hwnd);
+        if (std::exchange(app.SmoothZoom.ShowZoomOsd, false)) ShowZoomOsd(hwnd, app.SmoothZoom.TargetZoom);
+        frameClock.Set(MotionTrack::Zoom, moving);
+        if (!moving) {
+            if (!GetPaneContext(PaneSlot::Primary).view.IsInteracting) {
+                MaybeSyncWebContentRaster(hwnd);
+                TryUpgradeBitmapSurface(hwnd);
+            }
+            ScheduleDebouncedSuperResolution(hwnd);
+            if (g_uiRenderer && g_uiRenderer->IsBorderGlowActive()) NotifyBorderGlowInteraction(hwnd);
+        }
+        if (moving && g_uiRenderer) {
+            g_uiRenderer->MarkViewportOverlaysDirty();
+            RequestRepaint(PaintLayer::None); // Commit transforms, retaining unchanged UI surfaces.
+        } else {
+            RequestRepaint(PaintLayer::Static | PaintLayer::Dynamic);
+        }
+    }
+    if (frameClock.Has(MotionTrack::CompareView)) app.CompareCtrl->TickView();
+    if (frameClock.Has(MotionTrack::Divider)) app.CompareCtrl->TickDivider();
+    if (frameClock.Has(MotionTrack::Toolbar)) {
+        if (g_toolbar.UpdateAnimation()) RequestRepaint(PaintLayer::Static);
+        SyncToolbarTimer(hwnd);
+    }
+    if (frameClock.Has(MotionTrack::Gallery)) {
+        if (g_cropState.IsActive) g_gallery.SetHoveringHotspot(false);
+        g_gallery.Update(hwnd);
+    }
+    if (frameClock.Has(MotionTrack::Scroll)) {
+        const bool settings = g_settingsOverlay.AdvanceScroll();
+        const bool help = g_helpOverlay.AdvanceScroll();
+        frameClock.Set(MotionTrack::Scroll, settings || help);
+        RequestRepaint(PaintLayer::Static);
+    }
+    if (frameClock.Has(MotionTrack::Glow)) {
+        const UINT delay = g_uiRenderer ? g_uiRenderer->GlowDelayMs() : 0;
+        if (delay > 0) {
+            frameClock.Set(MotionTrack::Glow, false);
+            SetTimer(hwnd, BORDER_GLOW_TIMER_ID, delay, nullptr);
+        } else {
+            frameClock.Set(MotionTrack::Glow, g_uiRenderer && g_uiRenderer->TickBorderGlow());
+            RequestRepaint(PaintLayer::Dynamic);
+        }
+    }
+    if (frameClock.Has(MotionTrack::Osd)) {
+        frameClock.Set(MotionTrack::Osd, g_osd.IsTransientActive() && g_osd.IsFading());
+        RequestRepaint(PaintLayer::Dynamic);
+    }
+    if (frameClock.Has(MotionTrack::Hud)) {
+        if (!g_config.EnableDebugFeatures) {
+            g_showDebugHUD = false;
+            frameClock.Set(MotionTrack::Hud, false);
+        } else frameClock.SampleHud();
+        RequestRepaint(PaintLayer::Dynamic);
+    }
+    if (frameClock.Has(MotionTrack::Marquee)) {
+        if (g_settingsOverlay.IsVisible() || QuickView::ExportPanel::GetInstance().IsVisible())
+            RequestRepaint(PaintLayer::Static);
+        else if (app.Dialog.IsVisible)
+            RequestRepaint(PaintLayer::Dynamic);
+        else
+            frameClock.Set(MotionTrack::Marquee, false);
+    }
+    if (frameClock.Has(MotionTrack::Decode)) {
+        SyncDecodeProgressTimer(hwnd);
+        if (frameClock.Has(MotionTrack::Decode) && !GetUpdateRect(hwnd, nullptr, FALSE)) {
+            if (!g_uiRenderer->RenderDecodeProgressOnly(hwnd, g_imageEngine->GetTelemetry(false)))
+                RequestRepaint(PaintLayer::Dynamic);
+            SyncDecodeProgressTimer(hwnd);
+        }
+    }
+    UpdateWindow(hwnd);
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -13104,8 +13102,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
     case SettingsOverlay::WM_SETTINGS_UI_EVENT:
         SettingsOverlay::HandleUiEventMessage(wParam, lParam);
         return 0;
-    case WM_VIEWPAN_TICK:
-        ViewPan_OnTick(hwnd);
+    case QuickView::FrameClock::Message:
+        if (frameClock.Consume(wParam)) OnAnimationFrame(hwnd);
         return 0;
     case WM_ACTIVATE:
         SyncWindowDwmFrameAttributes(hwnd, (LOWORD(wParam) != WA_INACTIVE) ? 1 : 0);
@@ -13242,6 +13240,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
     }
     case WM_WINDOWPOSCHANGED: {
         // [CMS] Monitor-Aware tracking: Detect if window moved to a different monitor
+        frameClock.WindowChanged();
         static HMONITOR s_lastCmsMonitor = NULL;
         HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         if (hMon != s_lastCmsMonitor) {
@@ -13259,7 +13258,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         }
         break; // Still allow DefWindowProc for default handling
     }
+    case WM_POWERBROADCAST:
+        if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND)
+            frameClock.WindowChanged(true);
+        break;
+
     case WM_DISPLAYCHANGE: {
+        frameClock.WindowChanged(true);
         // [CMS] System/Monitor profile changed
         QuickView::DisplayColorInfo::InvalidateHardwareCache();
         if (g_renderEngine) {
@@ -14108,7 +14113,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 }
                 if (g_uiRenderer) {
                     g_toolbar.UpdateLayout((float)rc.right, (float)rc.bottom);
-                    g_uiRenderer->Render(hwnd, 0.016f);
+                    g_uiRenderer->Render(hwnd);
                 }
                 if (g_compEngine) {
                     g_compEngine->Commit();
@@ -14184,19 +14189,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
 
-        if (wParam == TIMER_ID_MARQUEE) {
-            if (g_settingsOverlay.IsVisible() || QuickView::ExportPanel::GetInstance().IsVisible()) {
-                RequestRepaint(PaintLayer::Static);
-            } else if (AppContext::GetInstance().Dialog.IsVisible) {
-                RequestRepaint(PaintLayer::Dynamic);
-            } else {
-                KillTimer(hwnd, TIMER_ID_MARQUEE);
-            }
+        if (wParam == QuickView::FrameClock::EmergencyTimer) {
+            if (frameClock.EmergencyTick()) OnAnimationFrame(hwnd);
             return 0;
         }
 
-        static const UINT_PTR OSD_TIMER_ID = 994;
-        
         if (wParam == IDT_ANIMATION) {
             auto& primaryPane = GetPaneContext(PaneSlot::Primary);
             if (!g_animPlaying || !primaryPane.resource.animator) {
@@ -14314,7 +14311,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
          // Interaction Timer (1001)
         if (wParam == IDT_INTERACTION) {
             KillTimer(hwnd, IDT_INTERACTION);
-            GetPaneContext(PaneSlot::Primary).view.IsInteracting = false;  // End interaction mode
+            GetPaneContext(PaneSlot::Primary).view.IsInteracting = false;
+            // A long frame or minimization can postpone the final zoom tick.
+            // It will restore high quality on completion without a polling timer.
+            if (AppContext::GetInstance().SmoothZoom.Active) return 0;
             TryUpgradeBitmapSurface(hwnd);
             MaybeSyncWebContentRaster(hwnd); // density ↔ displayZoom
             {
@@ -14325,26 +14325,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             }
             RequestRepaint(PaintLayer::Image);  // [v4.1] Trigger HQ interpolation redraw
         }
-
-        if (wParam == IDT_SMOOTH_ZOOM) {
-            if (!AppContext::GetInstance().ZoomAnimCtrl->Tick(hwnd)) {
-                KillTimer(hwnd, IDT_SMOOTH_ZOOM);
-                MaybeSyncWebContentRaster(hwnd);
-                RECT rcIdle = {};
-                if (GetClientRect(hwnd, &rcIdle)) {
-                    SyncDCompState(hwnd, (float)rcIdle.right, (float)rcIdle.bottom, false);
-                }
-                ScheduleDebouncedSuperResolution(hwnd);
-                TryUpgradeBitmapSurface(hwnd);
-            }
-            // Keep minimap + edge overflow indicators in sync while DComp zoom animates.
-            if (g_uiRenderer && g_uiRenderer->IsBorderGlowActive()) {
-                g_uiRenderer->TriggerBorderGlow();
-            }
-            RequestRepaint(PaintLayer::Static | PaintLayer::Dynamic);
-            return 0;
-        }
-
 
         if (wParam == QuickView::WebContentHost::kDensitySettleTimerId) {
             // Density R/invScale settled; restore surface opacity after mask.
@@ -14380,80 +14360,40 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
 
-        // Debug HUD Refresh Timer (996) - intentionally high frequency for FPS display
-        if (wParam == 996) {
-            if (g_showDebugHUD) {
-                MarkDynamicLayerDirty();
-            } else {
-                KillTimer(hwnd, 996);
+        if (wParam == OSDState::TimerId) {
+            KillTimer(hwnd, OSDState::TimerId);
+            const double hold = g_osd.RemainingMs() - g_osd.FadeMs();
+            if (g_osd.IsTransientActive() && hold > 0.0) {
+                SetTimer(hwnd, OSDState::TimerId, static_cast<UINT>(std::ceil(hold)), nullptr);
+                return 0;
             }
+            frameClock.Set(MotionTrack::Osd, g_osd.IsTransientActive());
+            RequestRepaint(PaintLayer::Dynamic);
             return 0;
         }
-        
-        // OSD Timer (994) - Heartbeat/Expiration check
-        if (wParam == OSD_TIMER_ID) {
-             RequestRepaint(PaintLayer::Dynamic);  // Heartbeat for smooth fade
-             if (!g_osd.IsVisible()) {
-                 KillTimer(hwnd, OSD_TIMER_ID);
-             }
-        }
 
-        // Edge Overflow Glow Fade Timer (3005)
         if (wParam == BORDER_GLOW_TIMER_ID) {
-             if (g_uiRenderer && g_uiRenderer->TickBorderGlow()) {
-                 RequestRepaint(PaintLayer::Dynamic);
-             } else {
-                 KillTimer(hwnd, BORDER_GLOW_TIMER_ID);
-             }
-             return 0;
+            KillTimer(hwnd, BORDER_GLOW_TIMER_ID);
+            if (g_uiRenderer && g_uiRenderer->IsBorderGlowActive()) frameClock.Set(MotionTrack::Glow);
+            return 0;
         }
 
-        // Gallery Fade Timer (998)
-        if (wParam == 998) {
-            if (g_gallery.IsVisible()) {
-                // Only repaint while opacity is changing (animation)
-                float opacity = g_gallery.GetOpacity();
-                if (opacity < 1.0f) {
-                    RequestRepaint(PaintLayer::Gallery);  // Still animating
-                } else {
-                    KillTimer(hwnd, 998);  // Animation complete
-                }
-            } else {
-                KillTimer(hwnd, 998);
-            }
+        if (wParam == GalleryOverlay::RecenterTimer || wParam == GalleryOverlay::SettleTimer) {
+            g_gallery.OnDelay(hwnd, wParam);
+            return 0;
         }
-        
-        // Toolbar Animation Timer (997)
-        if (wParam == 997) {
+
+        if (wParam == TIMER_TOOLBAR_HIDE) {
+            KillTimer(hwnd, TIMER_TOOLBAR_HIDE);
+            g_toolbarTimerDeadline = 0;
             if (g_toolbarHideDeadlineMs > 0 && GetTickCount64() >= g_toolbarHideDeadlineMs) {
                 g_toolbarHideDeadlineMs = 0;
                 if (!g_toolbar.IsPinned() && !g_cropState.IsActive && !g_toolbar.IsSeekingPhoto() && !g_isDraggingAnimSeek) {
                     g_toolbar.SetVisible(false);
-                    MarkStaticLayerDirty();
+                    RequestRepaint(PaintLayer::Static);
                 }
             }
-
-            if (g_toolbar.UpdateAnimation()) {
-                MarkStaticLayerDirty();
-            }
-
             SyncToolbarTimer(hwnd);
-        }
-        
-        // Decode Status Bar Animation Timer (995)
-        if (wParam == 995) {
-            if (QuickView::UI::Menu::GeekContextMenu::IsMenuOpen()) {
-                SyncDecodeProgressTimer(hwnd);
-                return 0;
-            }
-            if (g_uiRenderer && g_imageEngine) {
-                const auto s = g_imageEngine->GetTelemetry(false);
-                if (!g_uiRenderer->RenderDecodeProgressOnly(hwnd, s)) {
-                    RequestRepaint(PaintLayer::Dynamic);
-                }
-            }
-            SyncDecodeProgressTimer(hwnd);
-            return 0;
         }
         return 0;
     }
@@ -14620,6 +14560,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
     }
 
     case WM_SIZE: {
+        frameClock.WindowChanged();
         UpdateCropStateEdgeReached(hwnd);
         static bool s_wasMinimized = false;
         if (wParam == SIZE_MAXIMIZED || wParam == SIZE_RESTORED) {
@@ -14833,7 +14774,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
     }
 case WM_DESTROY: {
             ViewPan_Stop(hwnd, false);
-            g_viewPanClock.Shutdown();
+            frameClock.Shutdown();
             ResetWindowDwmFrameCache(hwnd);
             DestroyWindowIcons(hwnd);
             if (g_compEngine) {
@@ -15254,7 +15195,6 @@ case WM_DESTROY: {
                           auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
                           nav.EnsureMaterialized();
                           g_gallery.Open((std::max)(nav.Index(), 0), GalleryMode::Filmstrip);
-                          SetTimer(hwnd, 998, 16, nullptr);
                       }
                   } else if (g_config.GalleryTriggerMode == 1) {
                       if (inGalleryTriggerZone) {
@@ -15578,7 +15518,7 @@ SKIP_EDGE_NAV:;
                      GetPaneContext(PaneSlot::Left).view = g_rightDragZoomStartLeftView;
                      SetRightCompareView(g_rightDragZoomStartRightView);
                  }
-                 ApplyCompareZoomWithMultiplier(hwnd, AppContext::GetInstance().Compare.activePane, multiplier, &GetPaneContext(PaneSlot::Primary).view.DragStartPos, AppContext::GetInstance().Compare.syncZoom);
+                 ApplyCompareZoomWithMultiplier(hwnd, AppContext::GetInstance().Compare.activePane, multiplier, &GetPaneContext(PaneSlot::Primary).view.DragStartPos, AppContext::GetInstance().Compare.syncZoom, false);
              } else if (GetPaneContext(PaneSlot::Primary).resource) {
                  constexpr float kPixelsPerStep = 48.0f;
                  POINT cursorPos{};
@@ -15862,7 +15802,7 @@ SKIP_EDGE_NAV:;
         }
         if (AppContext::GetInstance().Compare.showDividerHandle) {
             AppContext::GetInstance().Compare.showDividerHandle = false;
-            SetTimer(hwnd, 999, 16, nullptr);
+            AppContext::GetInstance().CompareCtrl->AnimateDivider();
         }
 
         g_gallery.SetMouseInGallery(false);
@@ -16286,9 +16226,7 @@ SKIP_EDGE_NAV:;
         if (g_toolbar.PhotoPreviewIndex() >= 0 &&
             g_navigator.GetImageID(g_toolbar.PhotoPreviewIndex()) == static_cast<size_t>(wParam))
             RequestRepaint(PaintLayer::Static);
-        if (g_gallery.IsVisible()) {
-            RequestRepaint(PaintLayer::Gallery);
-        }
+        if (g_gallery.IsVisible()) g_gallery.QueuePaint();
         return 0;
 
     case WM_RATING_READY:
@@ -16449,7 +16387,6 @@ SKIP_EDGE_NAV:;
                     auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
                     nav.EnsureMaterialized();
                     g_gallery.Open((std::max)(nav.Index(), 0), GalleryMode::Filmstrip);
-                    SetTimer(hwnd, 998, 16, nullptr);
                     RequestRepaint(PaintLayer::All);
                     return 0;
                 }
@@ -17586,7 +17523,8 @@ SKIP_EDGE_NAV:;
              if (g_gallery.HitTestArea(ptClient.x, ptClient.y, winW, winH)) {
                   int delta = GET_WHEEL_DELTA_WPARAM(wParam);
                   if (g_gallery.OnMouseWheel(delta)) {
-                      RequestRepaint(PaintLayer::Gallery); // Optimization: Only repaint Gallery
+                      if (g_config.GlassUIAnimations) g_gallery.QueuePaint();
+                      else RequestRepaint(PaintLayer::Gallery);
                   }
                   return 0;
              }
@@ -19051,7 +18989,7 @@ void ProcessEngineEvents(HWND hwnd) {
                     if (g_uiRenderer) {
                         RECT rcUi = GetEffectiveClientRect(hwnd);
                         g_toolbar.UpdateLayout((float)rcUi.right, (float)rcUi.bottom);
-                        g_uiRenderer->Render(hwnd, 0.016f);
+                        g_uiRenderer->Render(hwnd);
                     }
                     if (g_compEngine) {
                         g_compEngine->Commit();
@@ -20426,17 +20364,6 @@ void Navigate(HWND hwnd, int direction) {
 }
 
 void OnPaint(HWND hwnd) {
-    static LARGE_INTEGER lastTick = {};
-    static LARGE_INTEGER freq = {};
-    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
-    LARGE_INTEGER now; QueryPerformanceCounter(&now);
-    float dt = 0.016f; // Default
-    if (lastTick.QuadPart > 0) {
-        dt = (float)((double)(now.QuadPart - lastTick.QuadPart) / freq.QuadPart);
-        if (dt > 0.2f) dt = 0.016f; // Cap spike (e.g. after long pause)
-    }
-    lastTick = now;
-
     ValidateRect(hwnd, nullptr); // Validate early so deferred Repaint requests survive
     if (!g_renderEngine) return;
     
@@ -20623,48 +20550,8 @@ void OnPaint(HWND hwnd) {
     
     // Render UI to independent DComp Surface
     if (g_uiRenderer) {
-        // === FPS Calculation (Instantaneous) ===
-        // ZERO OVERHEAD OPTIMIZATION:
-        // Run ONLY if Master Switch is ON **AND** HUD is Visible (or F12 pressed).
-        // This ensures strictly zero metric overhead when just browsing (even if feature enabled).
-        bool allowHud = g_config.EnableDebugFeatures;
-        bool shouldCompute = allowHud && g_showDebugHUD;
-
-        if (shouldCompute) {
-            static LARGE_INTEGER lastTick = {};
-            static LARGE_INTEGER freq = {};
-            if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
-            LARGE_INTEGER now; QueryPerformanceCounter(&now);
-            
-            if (lastTick.QuadPart > 0) {
-                double dt = (double)(now.QuadPart - lastTick.QuadPart) / freq.QuadPart;
-                if (dt > 0.0) {
-                    float instantaneousFps = (float)(1.0 / dt);
-                    
-                    // Exponential Moving Average for smoothing
-                    if (dt < 0.2) { // active
-                         // If resuming from idle (g_fps near 0), jump immediately to current FPS
-                         if (g_fps < 1.0f) {
-                             g_fps = instantaneousFps;
-                         } else {
-                             // Lower alpha for stability (0.1) - easier to read
-                             g_fps = g_fps * 0.9f + instantaneousFps * 0.1f;
-                         }
-                    } else {
-                         // Idle for > 200ms: Show 0 to indicate static state
-                         g_fps = 0.0f;
-                    }
-                }
-            }
-            lastTick = now;
-        } else {
-            // Ensure metrics are reset if disabled
-            g_fps = 0.0f;
-        }
-        
-        // === Sync all state from main.cpp ===
-        // Only show/update HUD if Master Switch is ON
-        g_uiRenderer->SetDebugHUDVisible(allowHud && g_showDebugHUD);
+        const bool shouldCompute = g_config.EnableDebugFeatures && g_showDebugHUD;
+        g_uiRenderer->SetDebugHUDVisible(shouldCompute);
 
         if (g_imageEngine) {
             if (shouldCompute) {
@@ -20676,7 +20563,7 @@ void OnPaint(HWND hwnd) {
 
             // Telemetry is always needed for the decode status UI; full topology only when Debug HUD is active.
             auto s = g_imageEngine->GetTelemetry(shouldCompute);
-            s.fps = shouldCompute ? g_fps : 0.0f;
+            s.fps = shouldCompute ? frameClock.HudStats().Rate() : 0.0f;
             s.renderHash = ComputePathHash(GetPaneContext(PaneSlot::Primary).path);
             s.syncStatus = (s.targetHash == s.renderHash);
             s.isScaled = g_isImageScaled; // Pass scaled state to HUD
@@ -20700,7 +20587,7 @@ void OnPaint(HWND hwnd) {
         // Sync pin state
         g_uiRenderer->SetPinActive(g_config.AlwaysOnTop);
         
-        // Sync OSD state (Instant cut, zero fade animation, seamless persistent task fallback)
+        // A transient OSD fades only at the end. Persistent progress stays legible.
         if (g_osd.IsVisible()) {
             std::wstring activeMsg;
             float activeProg = -1.0f;
@@ -20711,9 +20598,9 @@ void OnPaint(HWND hwnd) {
             g_osd.GetActiveState(activeMsg, activeProg, activeColor, activePos, isCompare);
 
             if (isCompare) {
-                g_uiRenderer->SetCompareOSD(g_osd.MessageLeft, g_osd.MessageRight, 1.0f, activeColor);
+                g_uiRenderer->SetCompareOSD(g_osd.MessageLeft, g_osd.MessageRight, g_osd.Opacity(), activeColor);
             } else {
-                g_uiRenderer->SetOSD(activeMsg, 1.0f, activeColor, activePos, activeProg);
+                g_uiRenderer->SetOSD(activeMsg, g_osd.Opacity(), activeColor, activePos, activeProg);
             }
         } else {
             g_uiRenderer->SetOSD(L"", 0);
@@ -20785,7 +20672,8 @@ void OnPaint(HWND hwnd) {
             g_toolbar.UpdateLayout((float)rc.right, (float)rc.bottom);
         }
         
-        g_uiRenderer->Render(hwnd, dt);
+        g_uiRenderer->Render(hwnd);
+        SyncToolbarTimer(hwnd);
         SyncDecodeProgressTimer(hwnd);
     }
     
@@ -20823,7 +20711,9 @@ void PerformSmartZoom(HWND hwnd, float newTotalScale, const POINT* centerPt, boo
     const float sourceDisplayZoom = AppContext::GetInstance().SmoothZoom.Active ? AppContext::GetInstance().SmoothZoom.CurrentZoom : (currentBaseFit * GetPaneContext(PaneSlot::Primary).view.Zoom);
     const float sourceDisplayPanX = AppContext::GetInstance().SmoothZoom.Active ? AppContext::GetInstance().SmoothZoom.CurrentPanX : GetPaneContext(PaneSlot::Primary).view.PanX;
     const float sourceDisplayPanY = AppContext::GetInstance().SmoothZoom.Active ? AppContext::GetInstance().SmoothZoom.CurrentPanY : GetPaneContext(PaneSlot::Primary).view.PanY;
-    const bool useSmoothZoomAnimation = animateDisplay && !UseSvgViewportRendering(GetPaneContext(PaneSlot::Primary).resource);
+    const bool useSmoothZoomAnimation = animateDisplay && g_config.GlassUIAnimations &&
+        g_compEngine && g_compEngine->IsInitialized() && !g_cropState.IsActive &&
+        !UseSvgViewportRendering(GetPaneContext(PaneSlot::Primary).resource);
 
     // [Fix] Do not trigger auto-lock resize if we're just looking at the skeleton
     if (g_isLoading && imgW <= 16 && imgH <= 16) {
@@ -20867,7 +20757,10 @@ void PerformSmartZoom(HWND hwnd, float newTotalScale, const POINT* centerPt, boo
 
          // 2. Compute target window outer rect
          const POINT* windowAnchor = (g_config.MouseAnchoredWindowZoom ? centerPt : nullptr);
-         RECT targetRect = ExpandWindowRectToTargetWithinBounds(rcWin, targetW, targetH, bounds, windowAnchor);
+         const RECT origin = useSmoothZoomAnimation
+             ? AppContext::GetInstance().ZoomAnimCtrl->WindowZoomOrigin(rcWin, windowAnchor)
+             : rcWin;
+         RECT targetRect = ExpandWindowRectToTargetWithinBounds(origin, targetW, targetH, bounds, windowAnchor);
 
          // [Zero-Flicker Geometry Guarantee]
          // Re-align targetW/targetH with actual targetRect physical dimensions after boundary containment,
@@ -20938,7 +20831,7 @@ void PerformSmartZoom(HWND hwnd, float newTotalScale, const POINT* centerPt, boo
              }
          }
 
-         // Direct Mode - Snap to target immediately with atomic DComp barrier
+         // Store the logical destination immediately so consecutive wheel steps accumulate.
          GetPaneContext(PaneSlot::Primary).view.Zoom = targetZoomState;
          GetPaneContext(PaneSlot::Primary).view.PanX = targetPanX;
          GetPaneContext(PaneSlot::Primary).view.PanY = targetPanY;
@@ -20947,18 +20840,23 @@ void PerformSmartZoom(HWND hwnd, float newTotalScale, const POINT* centerPt, boo
                                          targetRect.top != rcWin.top || 
                                          targetRect.right != rcWin.right || 
                                          targetRect.bottom != rcWin.bottom);
+         if (useSmoothZoomAnimation) {
+             AppContext::GetInstance().ZoomAnimCtrl->Configure(hwnd,
+                 sourceDisplayZoom, sourceDisplayPanX, sourceDisplayPanY,
+                 newTotalScale, targetPanX, targetPanY, windowAnchor, true, &targetRect);
+             frameClock.Set(MotionTrack::Zoom);
+             if (maxPanX > 0.5f || maxPanY > 0.5f || (g_uiRenderer && g_uiRenderer->IsBorderGlowActive()))
+                 NotifyBorderGlowInteraction(hwnd);
+             return;
+         }
          if (windowRectChanged) {
-             // [VSync Pre-Alignment Barrier] Align to the start of a fresh DWM VSync cycle
-             // before moving the window, guaranteeing SetWindowPos, SyncDCompState, and OnPaint
-             // all execute cleanly within the SAME VBlank frame window.
-             DwmFlush();
              ProgrammaticResizeScope resizeScope;
              SetWindowPos(hwnd, nullptr, targetRect.left, targetRect.top, 
                           targetRect.right - targetRect.left, targetRect.bottom - targetRect.top, 
                           SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW);
          }
 
-         KillTimer(hwnd, IDT_SMOOTH_ZOOM);
+         frameClock.Set(MotionTrack::Zoom, false);
          if (AppContext::GetInstance().ZoomAnimCtrl) {
              AppContext::GetInstance().ZoomAnimCtrl->SyncToLogical(static_cast<float>(targetW), effFinalWinH, false);
          }
@@ -20971,8 +20869,6 @@ void PerformSmartZoom(HWND hwnd, float newTotalScale, const POINT* centerPt, boo
              NotifyBorderGlowInteraction(hwnd);
          }
          OnPaint(hwnd);
-
-         if (g_compEngine) g_compEngine->Commit();
     } else {
          // --- Standard Zoom Path (Locked Window) ---
          float winW = currentWinW;
@@ -21045,20 +20941,13 @@ void PerformSmartZoom(HWND hwnd, float newTotalScale, const POINT* centerPt, boo
                                       viewportAnchor,
                                       false,
                                       nullptr);
-                  if (AppContext::GetInstance().ZoomAnimCtrl->Tick(hwnd)) {
-                      SetTimer(hwnd, IDT_SMOOTH_ZOOM, 16, nullptr);
-                  } else {
-                      KillTimer(hwnd, IDT_SMOOTH_ZOOM);
-                  }
-                  ShowZoomOsd(hwnd, newTotalScale);
-                  RequestRepaint(PaintLayer::Dynamic | PaintLayer::Image | PaintLayer::Static);
+                  frameClock.Set(MotionTrack::Zoom);
               } else {
-                  KillTimer(hwnd, IDT_SMOOTH_ZOOM);
+                  frameClock.Set(MotionTrack::Zoom, false);
                   AppContext::GetInstance().ZoomAnimCtrl->SyncToLogical(winW, effWinH, false);
                   SyncDCompState(hwnd, winW, winH, false);
                   ShowZoomOsd(hwnd, newTotalScale);
                   OnPaint(hwnd);
-                  if (g_compEngine) g_compEngine->Commit();
               }
          } else {
              ShowZoomOsd(hwnd, newTotalScale);
@@ -21813,7 +21702,7 @@ bool HandleHotkeyAction(HWND hwnd, HotkeyAction action) {
         }
         if (GetPaneContext(PaneSlot::Primary).resource) {
             float newTotalScale = CalculateTargetZoom(hwnd, 1.0f, false);
-            PerformSmartZoom(hwnd, newTotalScale, nullptr, false, false);
+            PerformSmartZoom(hwnd, newTotalScale, nullptr, false, true);
             GetPaneContext(PaneSlot::Primary).view.IsInteracting = true;
             SetTimer(hwnd, IDT_INTERACTION, 150, nullptr);
         }
@@ -21826,7 +21715,7 @@ bool HandleHotkeyAction(HWND hwnd, HotkeyAction action) {
         }
         if (GetPaneContext(PaneSlot::Primary).resource) {
             float newTotalScale = CalculateTargetZoom(hwnd, 1.0f, true);
-            PerformSmartZoom(hwnd, newTotalScale, nullptr, false, false);
+            PerformSmartZoom(hwnd, newTotalScale, nullptr, false, true);
             GetPaneContext(PaneSlot::Primary).view.IsInteracting = true;
             SetTimer(hwnd, IDT_INTERACTION, 150, nullptr);
         }
@@ -21839,7 +21728,7 @@ bool HandleHotkeyAction(HWND hwnd, HotkeyAction action) {
         }
         if (GetPaneContext(PaneSlot::Primary).resource) {
             float newTotalScale = CalculateTargetZoom(hwnd, -1.0f, false);
-            PerformSmartZoom(hwnd, newTotalScale, nullptr, false, false);
+            PerformSmartZoom(hwnd, newTotalScale, nullptr, false, true);
             GetPaneContext(PaneSlot::Primary).view.IsInteracting = true;
             SetTimer(hwnd, IDT_INTERACTION, 150, nullptr);
         }
@@ -21852,7 +21741,7 @@ bool HandleHotkeyAction(HWND hwnd, HotkeyAction action) {
         }
         if (GetPaneContext(PaneSlot::Primary).resource) {
             float newTotalScale = CalculateTargetZoom(hwnd, -1.0f, true);
-            PerformSmartZoom(hwnd, newTotalScale, nullptr, false, false);
+            PerformSmartZoom(hwnd, newTotalScale, nullptr, false, true);
             GetPaneContext(PaneSlot::Primary).view.IsInteracting = true;
             SetTimer(hwnd, IDT_INTERACTION, 150, nullptr);
         }
@@ -22226,14 +22115,12 @@ bool HandleHotkeyAction(HWND hwnd, HotkeyAction action) {
         return true;
 
     case HotkeyAction::ToggleDebugHud:
-        g_showDebugHUD = !g_showDebugHUD;
+        g_showDebugHUD = g_config.EnableDebugFeatures && !g_showDebugHUD;
         if (g_uiRenderer) g_uiRenderer->SetDebugHUDVisible(g_showDebugHUD);
         if (g_showDebugHUD) {
             if (g_imageEngine) g_imageEngine->ResetDebugCounters();
-            SetTimer(hwnd, 996, 16, nullptr);
-        } else {
-            KillTimer(hwnd, 996);
         }
+        frameClock.Set(MotionTrack::Hud, g_showDebugHUD);
         RequestRepaint(PaintLayer::Dynamic);
         return true;
 
@@ -22622,37 +22509,7 @@ bool HandleHotkeyAction(HWND hwnd, HotkeyAction action) {
             dx = -step;
         }
 
-        if (IsCompareModeActive()) {
-            if (AppContext::GetInstance().Compare.activePane == ComparePane::Left) {
-                GetPaneContext(PaneSlot::Left).view.PanX += dx;
-                GetPaneContext(PaneSlot::Left).view.PanY += dy;
-                if (AppContext::GetInstance().Compare.syncPan) {
-                    GetPaneContext(PaneSlot::Primary).view.PanX += dx;
-                    GetPaneContext(PaneSlot::Primary).view.PanY += dy;
-                }
-            } else {
-                GetPaneContext(PaneSlot::Primary).view.PanX += dx;
-                GetPaneContext(PaneSlot::Primary).view.PanY += dy;
-                if (AppContext::GetInstance().Compare.syncPan) {
-                    GetPaneContext(PaneSlot::Left).view.PanX += dx;
-                    GetPaneContext(PaneSlot::Left).view.PanY += dy;
-                }
-            }
-            MarkCompareDirty();
-            RequestRepaint(PaintLayer::Image | PaintLayer::Static);
-        } else {
-            GetPaneContext(PaneSlot::Primary).view.PanX += dx;
-            GetPaneContext(PaneSlot::Primary).view.PanY += dy;
-
-            RECT rc; GetClientRect(hwnd, &rc);
-            SyncDCompState(hwnd, (float)rc.right, (float)rc.bottom);
-            NotifyBorderGlowInteraction(hwnd);
-            if (UseSvgViewportRendering(GetPaneContext(PaneSlot::Primary).resource)) {
-                RequestRepaint(PaintLayer::Image | PaintLayer::Dynamic | PaintLayer::Static);
-            } else {
-                RequestRepaint(PaintLayer::Dynamic | PaintLayer::Static);
-            }
-        }
+        PerformPanStep(hwnd, dx, dy);
         return true;
     }
 

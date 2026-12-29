@@ -1,4 +1,5 @@
 #pragma once
+#include "Motion.h"
 #include "pch.h"
 #include <vector>
 #include <string>
@@ -93,15 +94,12 @@ public:
     
     bool IsVisible() const { return m_opacity > 0.0f; }
     bool GetTargetVisible() const { return m_targetVisible; }
-    bool IsAnimating() const {
-        const float target = m_targetVisible ? 1.0f : 0.0f;
-        return fabsf(m_opacity - target) > 0.001f;
-    }
+    bool IsAnimating() const { return m_fade.Active(); }
     bool IsInteractable() const {
         return !m_windowTooNarrow && (m_targetVisible || m_opacity >= 0.15f);
     }
     void SetVisible(bool visible, bool immediate = false);
-    void HideImmediately() { m_opacity = 0.0f; m_targetVisible = false; m_lastAnimQpc = 0; }
+    void HideImmediately() { m_opacity = 0.0f; m_targetVisible = false; m_fade.Stop(); }
     bool IsPinned() const { return m_isPinned; }
     void TogglePin() { m_isPinned = !m_isPinned; }
     void SetPinned(bool pinned) { m_isPinned = pinned; }
@@ -179,7 +177,7 @@ private:
     float m_uiScale = 1.0f;
     float m_uiFontScale = 0.0f;
     float m_safeBottomInset = 0.0f;
-    int64_t m_lastAnimQpc = 0;
+    QuickView::Motion::Tween m_fade;
 
     bool m_targetVisible = false;
     bool m_isPinned = false;

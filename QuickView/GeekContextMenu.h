@@ -168,6 +168,7 @@ public:
                                  std::vector<GeekMenuItem> items,
                                  GeekContextMenu* parentMenu);
     static void DismissAll(UINT cmdId = 0);
+    static bool TickAnimations();
     static bool IsMenuOpen() { return s_root != nullptr; }
     static void EnsureClassRegistered();
 
@@ -220,7 +221,6 @@ private:
     void ArmDismissGrace();
 
     // Animation
-    void StartAnimation();
     void TickAnimation();
     void ApplyAnimation();
 
@@ -312,7 +312,6 @@ private:
     static constexpr float TEXT_LEFT    = 44.0f;
     static constexpr float TEXT_RIGHT   = 16.0f;
 
-    static constexpr UINT_PTR TIMER_ANIM  = 1;
     static constexpr UINT_PTR TIMER_HOVER = 2;
     static constexpr UINT_PTR TIMER_FOCUS = 3;
     static constexpr float ANIM_MS = 120.0f;

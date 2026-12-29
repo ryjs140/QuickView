@@ -12,27 +12,6 @@ extern CompositionEngine* g_compEngine;
 extern PaneContext g_panes[2];
 extern GalleryOverlay g_gallery;
 
-static bool StepRectTowardTarget(RECT& current, const RECT& target, float alpha) {
-    auto stepEdge = [alpha](LONG currentValue, LONG targetValue) -> LONG {
-        const LONG diff = targetValue - currentValue;
-        if (diff == 0) return currentValue;
-        if (std::abs(diff) <= 1) return targetValue;
-        const LONG step = static_cast<LONG>(std::round(static_cast<double>(diff) * static_cast<double>(alpha)));
-        if (step == 0) {
-            return currentValue + (diff > 0 ? 1 : -1);
-        }
-        return currentValue + step;
-    };
-
-    const RECT start = current;
-    current.left = stepEdge(start.left, target.left);
-    current.top = stepEdge(start.top, target.top);
-    current.right = stepEdge(start.right, target.right);
-    current.bottom = stepEdge(start.bottom, target.bottom);
-
-    return memcmp(&start, &current, sizeof(RECT)) != 0;
-}
-
 static POINT GetResolvedAnchorScreenPoint(HWND hwnd, const POINT* anchorScreenPt) {
     if (anchorScreenPt) {
         return *anchorScreenPt;
@@ -54,7 +33,22 @@ bool SmoothZoomController::IsActive() const {
 }
 
 void SmoothZoomController::Reset() {
+    m_zoom.Stop();
     m_context.SmoothZoom.Reset();
+}
+
+RECT SmoothZoomController::WindowZoomOrigin(RECT current, const POINT* anchorScreenPt) {
+    const auto& state = m_context.SmoothZoom;
+    const bool sameAnchor = anchorScreenPt
+        ? state.HasAnchor && state.AnchorScreenPt.x == anchorScreenPt->x && state.AnchorScreenPt.y == anchorScreenPt->y
+        : !state.HasAnchor;
+    // Retargeting from the last rounded HWND edges accumulates a half-pixel
+    // bias at every notch. Keep the gesture origin until the pivot changes.
+    if (!state.Active || !state.AnimateWindow || !sameAnchor ||
+        state.ImageId != g_currentImageId.load(std::memory_order_acquire)) {
+        m_windowOrigin = current;
+    }
+    return m_windowOrigin;
 }
 
 void SmoothZoomController::ResolvePan(HWND hwnd, float zoom, float& outPanX, float& outPanY) const {
@@ -105,7 +99,8 @@ void SmoothZoomController::Configure(HWND hwnd,
                                      float targetPanY,
                                      const POINT* anchorScreenPt,
                                      bool animateWindow,
-                                     const RECT* targetWindowRect) {
+                                     const RECT* targetWindowRect,
+                                     bool interpolatePan) {
     RECT clientRc{};
     GetClientRect(hwnd, &clientRc);
     RECT windowRc{};
@@ -128,7 +123,11 @@ void SmoothZoomController::Configure(HWND hwnd,
     m_context.SmoothZoom.Active = true;
     m_context.SmoothZoom.ImageId = g_currentImageId.load(std::memory_order_acquire);
     m_context.SmoothZoom.AnimateWindow = animateWindow;
-    m_context.SmoothZoom.HasAnchor = true;
+    m_interpolatePan = interpolatePan;
+    m_fromX = sourcePanX;
+    m_fromY = sourcePanY;
+    m_context.SmoothZoom.ShowZoomOsd = !interpolatePan;
+    m_context.SmoothZoom.HasAnchor = anchorScreenPt != nullptr;
     m_context.SmoothZoom.AnchorScreenPt = resolvedAnchorScreenPt;
     m_context.SmoothZoom.SourceWindowRect = windowRc;
     m_context.SmoothZoom.TargetWindowRect = targetWindowRect ? *targetWindowRect : windowRc;
@@ -143,7 +142,7 @@ void SmoothZoomController::Configure(HWND hwnd,
     m_context.SmoothZoom.AnchorImageY = (dy - sourcePanY) / safeSourceZoom;
     m_context.SmoothZoom.LastWinW = winW;
     m_context.SmoothZoom.LastWinH = effWinH;
-    m_context.SmoothZoom.LastTick = GetTickCount64();
+    m_zoom.Start(sourceZoom, targetZoom, QuickView::Motion::Now(), 0.125);
 }
 
 void SmoothZoomController::SyncToLogical(float winW, float winH, bool activate) {
@@ -166,8 +165,9 @@ void SmoothZoomController::SyncToLogical(float winW, float winH, bool activate) 
     m_context.SmoothZoom.TargetPanY = GetPaneContext(PaneSlot::Primary).view.PanY;
     m_context.SmoothZoom.LastWinW = winW;
     m_context.SmoothZoom.LastWinH = winH;
-    m_context.SmoothZoom.LastTick = GetTickCount64();
+    m_zoom.Stop();
     m_context.SmoothZoom.Active = activate;
+    m_context.SmoothZoom.ShowZoomOsd = false;
 }
 
 bool SmoothZoomController::Tick(HWND hwnd) {
@@ -197,87 +197,57 @@ bool SmoothZoomController::Tick(HWND hwnd) {
     if (!GetPaneContext(PaneSlot::Primary).resource || IsCompareModeActive() || GetPaneContext(PaneSlot::Primary).view.IsDragging || g_isInSizeMove ||
         m_context.SmoothZoom.ImageId != currentImageId || sizeChangedUnexpectedly) {
         SyncToLogical(winW, effWinH, false);
-        extern void SyncDCompState(HWND hwnd, float winW, float winH, bool animate = false);
-        SyncDCompState(hwnd, winW, winH);
-        g_compEngine->Commit();
         return false;
     }
 
-    const ULONGLONG now = GetTickCount64();
-    float dt = (m_context.SmoothZoom.LastTick > 0) ? (float)(now - m_context.SmoothZoom.LastTick) / 1000.0f : (1.0f / 60.0f);
-    if (dt < (1.0f / 240.0f)) dt = (1.0f / 240.0f);
-    if (dt > 0.05f) dt = 0.05f;
-    m_context.SmoothZoom.LastTick = now;
+    auto& state = m_context.SmoothZoom;
+    state.CurrentZoom = m_zoom.Advance(QuickView::Motion::Now());
 
-    const float zoomAlpha = 1.0f - expf(-72.0f * dt);
-    const float windowAlpha = 1.0f - expf(-50.0f * dt);
-    m_context.SmoothZoom.CurrentZoom += (m_context.SmoothZoom.TargetZoom - m_context.SmoothZoom.CurrentZoom) * zoomAlpha;
-
-    bool windowDone = true;
-    if (m_context.SmoothZoom.AnimateWindow) {
-        RECT currentWindowRect{};
-        GetWindowRect(hwnd, &currentWindowRect);
-        RECT nextWindowRect = currentWindowRect;
-        const bool moved = StepRectTowardTarget(nextWindowRect, m_context.SmoothZoom.TargetWindowRect, windowAlpha);
-        windowDone = !moved && memcmp(&currentWindowRect, &m_context.SmoothZoom.TargetWindowRect, sizeof(RECT)) == 0;
-
-        if (moved) {
+    if (state.AnimateWindow) {
+        // Interpolate absolute edges from the same progress as the image. Never
+        // accumulate rounded pixel steps or wait for a constrained HWND to reach
+        // a rectangle outside its tracking limits.
+        auto edge = [t = m_zoom.Progress()](LONG from, LONG to) {
+            return std::lround(std::lerp(static_cast<double>(from), static_cast<double>(to), t));
+        };
+        const RECT& from = state.SourceWindowRect;
+        const RECT& to = state.TargetWindowRect;
+        const RECT next{edge(from.left, to.left), edge(from.top, to.top),
+                        edge(from.right, to.right), edge(from.bottom, to.bottom)};
+        RECT current{};
+        GetWindowRect(hwnd, &current);
+        if (!EqualRect(&current, &next)) {
             ProgrammaticResizeScope resizeScope;
-            SetWindowPos(hwnd, nullptr,
-                         nextWindowRect.left, nextWindowRect.top,
-                         nextWindowRect.right - nextWindowRect.left,
-                         nextWindowRect.bottom - nextWindowRect.top,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
+            SetWindowPos(hwnd, nullptr, next.left, next.top, next.right - next.left, next.bottom - next.top,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW);
         }
-
+        if (!state.Active || state.ImageId != g_currentImageId.load(std::memory_order_acquire)) return false;
         GetClientRect(hwnd, &rc);
-        winW = (float)rc.right;
-        winH = (float)rc.bottom;
+        winW = static_cast<float>(rc.right);
+        winH = static_cast<float>(rc.bottom);
         galleryH = (g_gallery.IsPinned() && g_gallery.IsVisible()) ? g_gallery.GetVisualHeight(winH) : 0.0f;
-        effWinH = winH - galleryH;
-        if (effWinH < 1.0f) effWinH = 1.0f;
+        effWinH = (std::max)(1.0f, winH - galleryH);
     }
 
-    ResolvePan(hwnd, m_context.SmoothZoom.CurrentZoom, m_context.SmoothZoom.CurrentPanX, m_context.SmoothZoom.CurrentPanY);
-    m_context.SmoothZoom.LastWinW = winW;
-    m_context.SmoothZoom.LastWinH = effWinH;
-
-    bool done = fabsf(m_context.SmoothZoom.TargetZoom - m_context.SmoothZoom.CurrentZoom) < 0.0003f;
-    if (m_context.SmoothZoom.AnimateWindow) {
-        RECT currentWindowRect{};
-        GetWindowRect(hwnd, &currentWindowRect);
-        done = done && memcmp(&currentWindowRect, &m_context.SmoothZoom.TargetWindowRect, sizeof(RECT)) == 0 && windowDone;
+    if (m_interpolatePan) {
+        state.CurrentPanX = std::lerp(m_fromX, state.TargetPanX, m_zoom.Progress());
+        state.CurrentPanY = std::lerp(m_fromY, state.TargetPanY, m_zoom.Progress());
+    } else {
+        ResolvePan(hwnd, state.CurrentZoom, state.CurrentPanX, state.CurrentPanY);
     }
-
-    if (done) {
-        if (m_context.SmoothZoom.AnimateWindow) {
-        {
-            ProgrammaticResizeScope resizeScope;
-            SetWindowPos(hwnd, nullptr,
-                         m_context.SmoothZoom.TargetWindowRect.left, m_context.SmoothZoom.TargetWindowRect.top,
-                         m_context.SmoothZoom.TargetWindowRect.right - m_context.SmoothZoom.TargetWindowRect.left,
-                         m_context.SmoothZoom.TargetWindowRect.bottom - m_context.SmoothZoom.TargetWindowRect.top,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
+    state.LastWinW = winW;
+    state.LastWinH = effWinH;
+    if (!m_zoom.Active()) {
+        auto& view = GetPaneContext(PaneSlot::Primary).view;
+        if (state.AnimateWindow) {
+            extern VisualState GetVisualState();
+            const float fit = ComputeBaseFitScaleForVisual(GetVisualState(), winW, effWinH);
+            if (fit > 0.0001f) view.Zoom = state.TargetZoom / fit;
         }
-            GetClientRect(hwnd, &rc);
-            winW = (float)rc.right;
-            winH = (float)rc.bottom;
-            galleryH = (g_gallery.IsPinned() && g_gallery.IsVisible()) ? g_gallery.GetVisualHeight(winH) : 0.0f;
-            effWinH = winH - galleryH;
-            if (effWinH < 1.0f) effWinH = 1.0f;
-        }
-
-        m_context.SmoothZoom.CurrentZoom = m_context.SmoothZoom.TargetZoom;
-        ResolvePan(hwnd, m_context.SmoothZoom.CurrentZoom, m_context.SmoothZoom.CurrentPanX, m_context.SmoothZoom.CurrentPanY);
-        m_context.SmoothZoom.LastWinW = winW;
-        m_context.SmoothZoom.LastWinH = effWinH;
-        GetPaneContext(PaneSlot::Primary).view.PanX = m_context.SmoothZoom.CurrentPanX;
-        GetPaneContext(PaneSlot::Primary).view.PanY = m_context.SmoothZoom.CurrentPanY;
-        m_context.SmoothZoom.Active = false;
+        view.PanX = state.CurrentPanX;
+        view.PanY = state.CurrentPanY;
+        state.Active = false;
     }
-
-    extern void SyncDCompState(HWND hwnd, float winW, float winH, bool animate = false);
-    SyncDCompState(hwnd, winW, winH);
-    g_compEngine->Commit();
-    return m_context.SmoothZoom.Active;
+    // OnPaint synchronizes the image, minimap and UI in one DComp transaction.
+    return state.Active;
 }

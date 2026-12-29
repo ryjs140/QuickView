@@ -3,6 +3,7 @@
 #include "StringUtils.h"
 #include "AsyncJob.h"
 #include "SettingsOverlay.h"
+#include "FrameClock.h"
 #include "SettingsSliderMath.h"
 #include "PhotoSeek.h"
 #include "ThemeSystem.h"
@@ -3064,7 +3065,7 @@ void SettingsOverlay::BuildVisualsTab(SettingsTab& tabVisuals) {
             g_toolbar.UpdateLayout((float)rc.right, (float)rc.bottom);
         }
 
-        if (g_config.LockBottomToolbar) g_toolbar.SetVisible(true);
+        if (g_config.LockBottomToolbar) g_toolbar.SetVisible(true, true);
     };
     tabVisuals.items.push_back(std::move(itemToolbar));
 
@@ -5845,6 +5846,7 @@ void SettingsOverlay::SwitchTab(int delta) {
     int newTab = (m_activeTab + delta) % (int)m_tabs.size();
     if (newTab < 0) newTab += (int)m_tabs.size();
     m_activeTab = newTab;
+    m_wheel.Stop();
     m_scrollOffset = 0.0f;
     if (m_activeTab == m_fileAssocTabIdx && !m_assocProbeValid) {
         RefreshFileAssocProbe();
@@ -5927,6 +5929,7 @@ void SettingsOverlay::SetVisible(bool visible) {
         if (m_pFocusedSlider) CommitInput();
         ResetHotkeyCapture(false);
     }
+    m_wheel.Stop();
     m_visible = visible;
     m_pActiveCombo = nullptr;
     m_comboHoverIdx = -1;
@@ -7860,6 +7863,7 @@ D2D1_RECT_F SettingsOverlay::GetScrollbarThumbRect() const {
 }
 
 void SettingsOverlay::ClampScroll() {
+    m_wheel.Stop(); // Direct drag, tab changes and keyboard navigation take precedence.
     if (m_scrollOffset > 0.0f) m_scrollOffset = 0.0f;
     const float s = m_uiScale;
     const float visibleH = HUD_HEIGHT * s - 60.0f * s;
@@ -7869,6 +7873,12 @@ void SettingsOverlay::ClampScroll() {
     } else {
         m_scrollOffset = 0.0f;
     }
+}
+
+bool SettingsOverlay::AdvanceScroll() {
+    if (!m_wheel.Active()) return false;
+    m_scrollOffset = m_wheel.Advance(QuickView::Motion::Now());
+    return m_wheel.Active();
 }
 
 bool SettingsOverlay::OnMouseWheel(float delta) {
@@ -7927,9 +7937,11 @@ bool SettingsOverlay::OnMouseWheel(float delta) {
         m_comboScrollOffset = 0;
     }
 
-    // Scroll Settings Content (delta > 0 -> Scroll Up, delta < 0 -> Scroll Down)
-    m_scrollOffset += delta * 60.0f * m_uiScale;
-    ClampScroll();
+    const float visibleH = (HUD_HEIGHT - 60.0f) * m_uiScale;
+    const float overflow = (std::max)(0.0f, m_settingsContentHeight - visibleH);
+    QuickView::Motion::ScrollBy(m_wheel, m_scrollOffset, delta * 60.0f * m_uiScale, -overflow, 0.0f,
+                                g_config.GlassUIAnimations, QuickView::Motion::Now());
+    if (m_wheel.Active()) QuickView::frameClock.Set(QuickView::MotionTrack::Scroll);
     return true;
 }
 
@@ -8537,6 +8549,7 @@ bool SettingsOverlay::OnKeyDown(WPARAM key) {
         return true;
     }
     if (key == VK_HOME) {
+        m_wheel.Stop();
         m_scrollOffset = 0.0f;
         m_focusedItemIdx = GetFirstInteractiveItemIndex(m_activeTab);
         m_isKeyboardNavActive = true;
@@ -8641,6 +8654,7 @@ void SettingsOverlay::OnVScroll(WPARAM wParam, [[maybe_unused]] LPARAM lParam) {
             m_scrollOffset -= pageStep;
             break;
         case SB_TOP:
+            m_wheel.Stop();
             m_scrollOffset = 0.0f;
             break;
         case SB_BOTTOM:
@@ -9335,6 +9349,7 @@ SettingsAction SettingsOverlay::OnLButtonDown(float x, float y) {
                 if (m_pFocusedSlider) CommitInput();
                 if (m_activeTab != i) {
                     m_activeTab = i;
+                    m_wheel.Stop();
                     m_scrollOffset = 0.0f;
                     if (m_activeTab == m_fileAssocTabIdx && !m_assocProbeValid) {
                         RefreshFileAssocProbe();
@@ -9901,6 +9916,7 @@ void SettingsOverlay::OpenTab(int index) {
         m_pHoverItem = nullptr;
         m_pHoverTooltipItem = nullptr;
         m_activeTab = index;
+        m_wheel.Stop();
         m_scrollOffset = 0.0f;
         m_focusedItemIdx = GetFirstInteractiveItemIndex(m_activeTab);
         m_focusedTagIdx = 0;
