@@ -976,7 +976,7 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
       if (btn.id == ToolbarButtonID::CropCancel && m_brushRed)
         pBrush = m_brushRed.Get();
 
-      float targetSize = (btn.id == ToolbarButtonID::CompareExit) ? 17.5f * m_uiScale : 20.0f * m_uiScale;
+      float targetSize = (btn.id == ToolbarButtonID::CompareExit) ? 21.0f * m_uiScale : 24.0f * m_uiScale;
       float padX = ((btn.rect.right - btn.rect.left) - targetSize) * 0.5f;
       float padY = ((btn.rect.bottom - btn.rect.top) - targetSize) * 0.5f;
       D2D1_RECT_F iconRect = D2D1::RectF(
@@ -1004,7 +1004,7 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
     const auto drawChevron = [&](const D2D1_RECT_F &rect, const GeekIcons::VectorIcon &icon) {
       const float cx = (rect.left + rect.right) * 0.5f;
       const float cy = (rect.top + rect.bottom) * 0.5f;
-      const float half = 7.5f * m_uiScale;
+      const float half = 9.0f * m_uiScale;
       GeekIconRenderer::DrawVectorIcon(pRT, icon,
           D2D1::RectF(cx - half, cy - half, cx + half, cy + half), m_brushIcon.Get());
     };
