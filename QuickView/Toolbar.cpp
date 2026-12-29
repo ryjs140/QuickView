@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "Toolbar.h"
+#include "PhotoSeek.h"
 #include <algorithm>
 #include <cmath>
 #include "AppStrings.h"
@@ -448,11 +449,22 @@ void Toolbar::UpdateLayout(float winW, float winH) {
 
   float startX = (winW - totalW) / 2.0f;
   const float effectiveBottom = winH - (std::max)(0.0f, m_safeBottomInset);
-  float startY = (std::max)(4.0f * m_uiScale, effectiveBottom - bottomMargin - buttonSize - padY * 2);
+  m_layoutWidth = winW;
+  m_layoutHeight = winH;
+  m_multiplePhotos = g_navigator.Count() > 1;
+  const bool showSeek = m_multiplePhotos && !m_compareMode && !m_overlayMode &&
+      !m_cropMode && !m_slideshowMode && totalW >= 220 * m_uiScale && effectiveBottom >= 130 * m_uiScale;
+  const float row = showSeek ? 24 * m_uiScale : 0;
+  float startY = (std::max)(4.0f * m_uiScale, effectiveBottom - bottomMargin - buttonSize - padY * 2 - row);
+  m_photoTrack = {};
+  if (showSeek) {
+      const float y = startY + buttonSize + padY * 2;
+      m_photoTrack = D2D1::RectF(startX + 20 * m_uiScale, y, startX + totalW - 118 * m_uiScale, y + row);
+  }
 
   m_bgRect =
       D2D1::RoundedRect(D2D1::RectF(startX, startY, startX + totalW,
-                                    startY + buttonSize + padY * 2),
+                                    startY + buttonSize + padY * 2 + row),
                         20.0f * m_uiScale, 20.0f * m_uiScale // Capsule radius
       );
 
@@ -638,7 +650,38 @@ const wchar_t *GetTooltipText(const ToolbarButton &btn) {
   }
 }
 
+bool Toolbar::BeginPhotoSeek(float x, float y) {
+  const auto& r = m_photoTrack;
+  if (r.right <= r.left || y < r.top || y > r.bottom ||
+      x < r.left - 9 * m_uiScale || x > r.right + 9 * m_uiScale || g_navigator.Count() < 2) return false;
+  m_seekCount = static_cast<int>(g_navigator.Count());
+  m_seekStartX = x;
+  UpdatePhotoSeek(x);
+  return true;
+}
+
+bool Toolbar::UpdatePhotoSeek(float x) {
+  // Multiple files share a pixel in large folders. A stationary thumb click must not jump.
+  const auto& r = m_photoTrack;
+  const int current = g_navigator.Index();
+  const float thumb = PhotoSeek::Position(current, r.left, r.right, m_seekCount);
+  const int index = x == m_seekStartX && r.right > r.left && std::abs(x - thumb) <= 5 * m_uiScale
+      ? current : PhotoSeek::IndexAt(x, r.left, r.right, m_seekCount);
+  if (index == m_seekIndex) return false;
+  m_seekIndex = index;
+  return true;
+}
+
+int Toolbar::EndPhotoSeek() {
+  const int target = m_seekCount == static_cast<int>(g_navigator.Count()) ? m_seekIndex : -1;
+  m_seekCount = 0;
+  m_seekIndex = -1;
+  return target;
+}
+
 void Toolbar::Render(ID2D1RenderTarget *pRT) {
+  // Directory enumeration may finish after the initial window layout.
+  if (m_multiplePhotos != (g_navigator.Count() > 1)) UpdateLayout(m_layoutWidth, m_layoutHeight);
   if (m_opacity <= 0.0f)
     return;
 
@@ -729,6 +772,26 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
         pRT->FillRoundedRectangle(m_bgRect, m_brushBg.Get());
     }
     
+    const auto& track = m_photoTrack;
+    if (track.right > track.left) {
+      const float s = m_uiScale;
+      const int count = static_cast<int>(g_navigator.Count());
+      const int index = IsSeekingPhoto() && m_seekCount == count ? m_seekIndex : g_navigator.Index();
+      const float x = PhotoSeek::Position(index, track.left, track.right, count);
+      const float y = (track.top + track.bottom) / 2 - 2 * s;
+      const float radius = (IsSeekingPhoto() ? 7.0f : 5.0f) * s;
+      const auto thumb = D2D1::Point2F(x, y);
+      pRT->DrawLine(D2D1::Point2F(track.left, y), D2D1::Point2F(track.right, y), m_brushIconDisabled.Get(), 3 * s);
+      pRT->DrawLine(D2D1::Point2F(track.left, y), thumb, m_brushIconActive.Get(), 3 * s);
+      pRT->FillEllipse(D2D1::Ellipse(thumb, radius, radius), m_brushIconActive.Get());
+      if (m_textFormatUI && index >= 0) {
+        wchar_t label[32];
+        swprintf_s(label, L"%d / %d", index + 1, count);
+        const auto box = D2D1::RectF(track.right + 8 * s, y - 11 * s, m_bgRect.rect.right - 8 * s, y + 11 * s);
+        pRT->DrawText(label, static_cast<UINT32>(wcslen(label)), m_textFormatUI.Get(), box, m_brushIcon.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+      }
+    }
+
     // [v10.5] Animation Progress Bar - dynamic placement and thickness
     if (m_animMode && m_animProgress >= 0.0f) {
       float barLeft = m_bgRect.rect.left + 20.0f * m_uiScale;

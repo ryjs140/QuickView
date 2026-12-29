@@ -73,6 +73,11 @@ public:
     ~Toolbar();
 
     void Init(ID2D1RenderTarget* pRT);
+    bool BeginPhotoSeek(float x, float y);
+    bool UpdatePhotoSeek(float x);
+    int EndPhotoSeek();
+    bool IsSeekingPhoto() const { return m_seekCount > 0; }
+
     void UpdateLayout(float winW, float winH);
     void Render(ID2D1RenderTarget* pRT);
     void SetUIScale(float scale);
@@ -214,6 +219,13 @@ private:
     bool m_animSpeedUpHover = false;
     bool m_animSpeedDownHover = false;
     
+    D2D1_RECT_F m_photoTrack = {};
+    int m_seekCount = 0;
+    int m_seekIndex = -1;
+    float m_seekStartX = 0;
+    bool m_multiplePhotos = false;
+    float m_layoutWidth = 0, m_layoutHeight = 0;
+
     // Progress bar interaction
     D2D1_RECT_F m_animProgressRect = {};
     bool m_animProgressHover = false;

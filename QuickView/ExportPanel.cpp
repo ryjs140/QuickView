@@ -32,6 +32,7 @@ extern std::unique_ptr<UIRenderer> g_uiRenderer;
 extern CompositionEngine* g_compEngine;
 extern void TryExitCropMode(HWND hwnd, bool forceQuit = false);
 extern void Navigate(HWND hwnd, int direction);
+extern void CommitPhotoSeek(HWND hwnd);
 extern void RequestRepaint(QuickView::PaintLayer layer);
 extern void DiscardChanges();
 extern void ReloadCurrentImage(HWND hwnd);
@@ -1778,7 +1779,9 @@ void ExportPanel::ExecutePendingAction() {
     PendingAction act = m_pendingAction;
     m_pendingAction = PendingAction::None;
     
-    if (act == PendingAction::NavigateNext) {
+    if (act == PendingAction::SeekPhoto) {
+        ::CommitPhotoSeek(m_hwnd);
+    } else if (act == PendingAction::NavigateNext) {
         ::Navigate(m_hwnd, 1);
     } else if (act == PendingAction::NavigatePrev) {
         ::Navigate(m_hwnd, -1);

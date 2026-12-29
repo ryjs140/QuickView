@@ -6543,6 +6543,32 @@ bool CheckUnsavedChanges(HWND hwnd, QuickView::PendingAction pending = QuickView
     return false;
 }
 
+// The export panel can defer a jump. Verify the file again before committing it.
+static int s_photoTarget = -1;
+static std::wstring s_photoPath;
+
+void CommitPhotoSeek(HWND hwnd) {
+    auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
+    const int target = s_photoTarget;
+    s_photoTarget = -1;
+    const std::wstring path = std::move(s_photoPath);
+    if (target < 0 || target == nav.Index() || path.empty() || g_cropState.IsActive ||
+        IsCompareModeActive() || nav.GetFile(target) != path) return;
+    const auto direction = target > nav.Index() ? QuickView::BrowseDirection::FORWARD
+                                                : QuickView::BrowseDirection::BACKWARD;
+    nav.SetIndex(target);
+    LoadImageAsync(hwnd, path, true, direction);
+}
+
+static void SeekPhoto(HWND hwnd, int target) {
+    auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
+    if (target < 0 || target == nav.Index() || target >= static_cast<int>(nav.Count())) return;
+    s_photoPath = nav.GetFile(target);
+    if (s_photoPath.empty()) return;
+    s_photoTarget = target;
+    if (CheckUnsavedChanges(hwnd, QuickView::PendingAction::SeekPhoto)) CommitPhotoSeek(hwnd);
+}
+
 // [Refactor] Single Truth for Visual State (Physical + Rotation)
 VisualState GetVisualState() {
     VisualState vs = {};
@@ -8181,7 +8207,7 @@ static void UpdateToolbarInteractionAtClientPt(HWND hwnd, POINT pt, float winW, 
         g_toolbar.IsPointInTriggerZone(static_cast<float>(pt.x), static_cast<float>(pt.y), winW, winH, currentlyExpanded) ||
         g_toolbar.HitTest(static_cast<float>(pt.x), static_cast<float>(pt.y));
 
-    if (inZone || g_toolbar.IsPinned() || g_isDraggingAnimSeek || g_cropState.IsActive) {
+    if (inZone || g_toolbar.IsPinned() || g_toolbar.IsSeekingPhoto() || g_isDraggingAnimSeek || g_cropState.IsActive) {
         RequestToolbarShow(hwnd);
     } else {
         RequestToolbarHide(hwnd, false, 150);
@@ -13307,7 +13333,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 RequestRepaint(PaintLayer::Image | PaintLayer::Dynamic | PaintLayer::Static);
                 
                 // Only overwrite progress if user isn't currently dragging
-                if (!g_isDraggingAnimSeek) {
+                if (!g_toolbar.IsSeekingPhoto() && !g_isDraggingAnimSeek) {
                     g_toolbar.SetAnimProgress(prog);
                 }
             }
@@ -14365,7 +14391,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         if (wParam == 997) {
             if (g_toolbarHideDeadlineMs > 0 && GetTickCount64() >= g_toolbarHideDeadlineMs) {
                 g_toolbarHideDeadlineMs = 0;
-                if (!g_toolbar.IsPinned() && !g_cropState.IsActive && !g_isDraggingAnimSeek) {
+                if (!g_toolbar.IsPinned() && !g_cropState.IsActive && !g_toolbar.IsSeekingPhoto() && !g_isDraggingAnimSeek) {
                     g_toolbar.SetVisible(false);
                     MarkStaticLayerDirty();
                 }
@@ -14791,6 +14817,11 @@ case WM_DESTROY: {
     
      // Mouse Interaction
      case WM_MOUSEMOVE: {
+          if (g_toolbar.IsSeekingPhoto()) {
+              if (g_toolbar.UpdatePhotoSeek((short)LOWORD(lParam))) RequestRepaint(PaintLayer::Static);
+              SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
+              return 0;
+          }
           POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
           if (g_viewPan.IsActive()) {
               g_currentCursor = LoadCursor(nullptr, IDC_SIZEALL);
@@ -15777,7 +15808,7 @@ SKIP_EDGE_NAV:;
         if (g_toolbar.OnMouseMove(-9999.0f, -9999.0f)) {
             MarkStaticLayerDirty();
         }
-        if (!g_isDraggingAnimSeek) {
+        if (!g_toolbar.IsSeekingPhoto() && !g_isDraggingAnimSeek) {
             RequestToolbarHide(hwnd, true);
         }
         if (GetPaneContext(PaneSlot::Primary).view.EdgeHoverState != 0) {
@@ -16538,6 +16569,11 @@ SKIP_EDGE_NAV:;
 
         // Toolbar Interaction - Prevent Window Drag if clicking toolbar
         if (g_toolbar.IsVisible() && g_toolbar.HitTest((float)pt.x, (float)pt.y)) {
+            if (g_toolbar.BeginPhotoSeek((float)pt.x, (float)pt.y)) {
+                SetCapture(hwnd);
+                RequestRepaint(PaintLayer::Static);
+                return 0;
+            }
             ToolbarButtonID tbId = ToolbarButtonID::None;
             if (g_toolbar.OnClick((float)pt.x, (float)pt.y, tbId)) {
                 if (tbId == ToolbarButtonID::AnimSeek) {
@@ -16818,6 +16854,14 @@ SKIP_EDGE_NAV:;
         return 0;
     }
     case WM_LBUTTONUP: {
+        if (g_toolbar.IsSeekingPhoto()) {
+            g_toolbar.UpdatePhotoSeek((short)LOWORD(lParam));
+            const int target = g_toolbar.EndPhotoSeek();
+            ReleaseCapture();
+            SeekPhoto(hwnd, target);
+            RequestRepaint(PaintLayer::Static);
+            return 0;
+        }
         POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
 
         if (g_customMouseDrag.triggerBtn == VK_LBUTTON) {
@@ -17664,6 +17708,10 @@ SKIP_EDGE_NAV:;
         return 0;
     }
     case WM_CAPTURECHANGED:
+        if (g_toolbar.IsSeekingPhoto()) {
+            g_toolbar.EndPhotoSeek();
+            RequestRepaint(PaintLayer::Static);
+        }
         extern bool g_isDraggingFilmstrip;
         g_isDraggingFilmstrip = false;
         g_customMouseDrag = {};
