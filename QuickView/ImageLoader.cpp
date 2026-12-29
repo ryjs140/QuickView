@@ -11,6 +11,7 @@
 
 
 #include "ImageLoader.h"
+#include "ThumbnailSchedule.h"
 #include "ColorMath.h"
 #include "QuickViewETW.h"
 #include "AsyncJob.h"
@@ -4148,10 +4149,9 @@ HRESULT CImageLoader::LoadThumbJPEGFromMemory(const uint8_t *pBuf, size_t size,
     }
   }
 
-  // If no factor gives >= targetSize, use smallest (1/8) to minimize decode
-  // time
-  if (bestSize == 0) {
-    chosenFactor = {1, 8};
+  // A small embedded preview should stay at native resolution.
+  if (bestSize == 0 || std::max(width, height) <= targetSize) {
+    chosenFactor = {1, 1};
   }
 
   if (tj3SetScalingFactor(tj, chosenFactor) < 0) {
@@ -4970,10 +4970,9 @@ HRESULT CImageLoader::LoadThumbnail(LPCWSTR filePath, int targetSize,
   // 0. Highest Priority: Windows Shell Thumbnail Cache (Insanely fast for
   // pre-cached heavy RAWs)
   if (SUCCEEDED(LoadShellThumbnail(filePath, targetSize, pData))) {
+    DownscaleThumbDataIfNeeded(pData, targetSize);
     return S_OK;
   }
-  const ImageHeaderInfo headerInfo = PeekHeader(filePath);
-  const uint64_t fallbackFileSize = static_cast<uint64_t>(headerInfo.fileSize);
 
   std::vector<uint8_t> extractedData;
   const uint8_t *mappedData = nullptr;
@@ -5021,6 +5020,22 @@ HRESULT CImageLoader::LoadThumbnail(LPCWSTR filePath, int targetSize,
     }
   }
 
+  // Probe the existing mapping once. PeekHeader also classifies the main
+  // viewer's loading strategy and re-extracts RAW/TIFF previews unnecessarily.
+  ImageHeaderInfo headerInfo{};
+  if (mappedData && mappedSize) {
+    headerInfo.fileSize = mappedSize;
+    headerInfo.format = DetectFormatFromHeaderBytes(filePath, mappedData, mappedSize);
+    ImageInfo info{};
+    if (SUCCEEDED(GetImageInfoFastFromMemory(mappedData,
+            std::min<size_t>(mappedSize, 64 * 1024), &info, nullptr))) {
+      headerInfo.width = info.width;
+      headerInfo.height = info.height;
+    }
+  } else {
+    headerInfo = PeekHeader(filePath);
+  }
+  const uint64_t fallbackFileSize = headerInfo.fileSize;
   std::wstring format = headerInfo.format;
   if (format.empty()) {
     if (mappedData)
@@ -5047,6 +5062,7 @@ HRESULT CImageLoader::LoadThumbnail(LPCWSTR filePath, int targetSize,
         !pData->isValid) {
       return false;
     }
+    DownscaleThumbDataIfNeeded(pData, targetSize);
     pData->loaderName = loaderName;
     pData->isBlurry = false;
     PopulateThumbOriginalInfo(headerInfo, static_cast<uint64_t>(mappedSize),
@@ -5070,6 +5086,13 @@ HRESULT CImageLoader::LoadThumbnail(LPCWSTR filePath, int targetSize,
   if ((format == L"PSD" || pathLower.ends_with(L".psb")) &&
       tryEmbeddedPreview(L"PSD Preview", PreviewExtractor::ExtractFromPSD)) {
     return S_OK;
+  }
+
+  // Fast workers may use Shell or embedded previews for any format. Bound
+  // their remaining work before expensive codec dispatch or WIC fallback.
+  if (!allowSlow && !QuickView::Gallery::CanDecodeFast(
+          mappedSize, headerInfo.GetPixelCount(), format)) {
+    return E_ABORT;
   }
 
   if ((format == L"AVIF" || format == L"HEIC" ||

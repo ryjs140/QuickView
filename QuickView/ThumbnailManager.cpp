@@ -1,9 +1,5 @@
 #include "pch.h"
 #include "ThumbnailManager.h"
-#include <algorithm>
-#include <cwctype>
-#include "FileNavigator.h"
-extern FileNavigator& g_navigator;
 
 ThumbnailManager::ThumbnailManager() {}
 
@@ -15,23 +11,31 @@ void ThumbnailManager::Initialize(HWND hwnd, CImageLoader* pLoader) {
     m_hwnd = hwnd;
     m_pLoader = pLoader;
     m_running = true;
-    m_workerThreadFast = std::thread(&ThumbnailManager::WorkerLoopFast, this);
-    m_workerThreadSlow = std::thread(&ThumbnailManager::WorkerLoopSlow, this);
+    for (unsigned i = 0; i < QuickView::Gallery::FastWorkers(std::thread::hardware_concurrency()); ++i)
+        m_workers.emplace_back(&ThumbnailManager::WorkerLoop, this, false);
+    m_workers.emplace_back(&ThumbnailManager::WorkerLoop, this, true);
 }
 
 void ThumbnailManager::Shutdown() {
-    m_running = false;
-    m_cvFast.notify_all();
-    m_cvSlow.notify_all();
-    if (m_workerThreadFast.joinable()) m_workerThreadFast.join();
-    if (m_workerThreadSlow.joinable()) m_workerThreadSlow.join();
+    {
+        std::lock_guard lock(m_queueMutex);
+        m_running = false;
+        ++m_generation;
+    }
+    m_ready.notify_all();
+    for (auto& worker : m_workers) worker.join();
+    m_workers.clear();
     ClearCache();
 }
 
 void ThumbnailManager::InjectThumbnail(size_t imageId, CImageLoader::ThumbData data) {
     if (!data.isValid || data.pixels.empty() || data.isFailed) return;
     std::lock_guard<std::mutex> lock(m_cacheMutex);
-    // Drop prior GPU promotion so L1 inject is used.
+    StoreLocked(imageId, std::move(data));
+}
+
+void ThumbnailManager::StoreLocked(size_t imageId, CImageLoader::ThumbData data) {
+    // A sharper replacement invalidates the previous GPU bitmap.
     m_l2Cache.erase(imageId);
     auto itLru = m_lruMap.find(imageId);
     if (itLru != m_lruMap.end()) {
@@ -49,7 +53,6 @@ void ThumbnailManager::InjectThumbnail(size_t imageId, CImageLoader::ThumbData d
     const size_t size = data.pixels.size();
     m_l1Cache[imageId] = std::move(data);
     AddToLRU(imageId, size);
-    EvictLRU();
 }
 
 void ThumbnailManager::ClearCache() {
@@ -60,14 +63,7 @@ void ThumbnailManager::ClearCache() {
     m_lruMap.clear();
     m_currentCacheSize = 0;
     
-    // Also clear queue?
-    std::lock_guard<std::mutex> queueLock(m_queueMutex);
-    m_currentGeneration++; // Invalidate pending work
-    m_pendingTasks.clear();
-    m_fastQueue = std::priority_queue<Task, std::vector<Task>, std::greater<Task>>();
-    m_slowQueue = std::priority_queue<Task, std::vector<Task>, std::greater<Task>>();
-
-    m_slowQueue = std::priority_queue<Task, std::vector<Task>, std::greater<Task>>();
+    ClearQueue();
 }
 
 void ThumbnailManager::Evict(size_t imageId) {
@@ -89,8 +85,14 @@ void ThumbnailManager::Evict(size_t imageId) {
     }
 }
 
-ComPtr<ID2D1Bitmap> ThumbnailManager::GetThumbnail(size_t imageId, LPCWSTR /*filePath*/, ID2D1RenderTarget* pRT) {
+ComPtr<ID2D1Bitmap> ThumbnailManager::GetThumbnail(size_t imageId, ID2D1RenderTarget* pRT,
+                                                        int target, bool& needsRequest) {
     std::lock_guard<std::mutex> lock(m_cacheMutex);
+
+    auto itL1 = m_l1Cache.find(imageId);
+    needsRequest = itL1 == m_l1Cache.end() ||
+        (!itL1->second.isFailed && itL1->second.requestedPixels > 0 &&
+         itL1->second.requestedPixels < target);
 
     // 1. Check L2 Cache (GPU Bitmap)
     auto itL2 = m_l2Cache.find(imageId);
@@ -100,7 +102,6 @@ ComPtr<ID2D1Bitmap> ThumbnailManager::GetThumbnail(size_t imageId, LPCWSTR /*fil
     }
 
     // 2. Check L1 Cache (Raw Data) - Promote to L2
-    auto itL1 = m_l1Cache.find(imageId);
     if (itL1 != m_l1Cache.end()) {
         TouchLRU(imageId);
         if (itL1->second.isFailed) return nullptr;
@@ -123,29 +124,8 @@ ComPtr<ID2D1Bitmap> ThumbnailManager::GetThumbnail(size_t imageId, LPCWSTR /*fil
         return bmp;
     }
 
-    // 3. Not in Cache - Queue it (if not already)
-    // We don't queue here directly to avoid spamming lock.
-    // Usually Overlay calls UpdateOptimizedPriority to manage queue.
-    // But if we just need one specific file (e.g. current center), we could force queue it?
-    // Let's rely on UpdateOptimizedPriority for batch queuing.
-    // Return null for now.
     return nullptr;
 }
-
-void ThumbnailManager::UpdateOptimizedPriority(int startIdx, int endIdx, int priorityCenter) {
-    (void)startIdx;
-    (void)endIdx;
-    (void)priorityCenter;
-    // Queue requests are driven per-item by GalleryOverlay::Render.
-    // Clearing pending work here causes large images to be re-queued every frame
-    // while they are still decoding, which manifests as persistent flicker.
-}
-
-// Helper (Internal or Public?) - Let's make it Public for Overlay to use iteratively
-// Actually, let's change UpdateOptimizedPriority to accept a list of needed thumbs?
-// Or just let Overlay loop and call "QueueIfNotCached".
-// Let's add `QueueRequest(int index, LPCWSTR path, int priority)` to public API.
-// And `ClearQueue()` for the "Fast Scroll" cancellation.
 
 void ThumbnailManager::EvictLRU() {
     // Must be called with m_cacheMutex locked
@@ -190,191 +170,72 @@ void ThumbnailManager::TouchLRU(size_t imageId) {
     }
 }
 
-void ThumbnailManager::WorkerLoopFast() {
-    // Thumbnail extraction (especially via WIC/Shell) relies on COM components
-    HRESULT coInitHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    
-    while (m_running) {
-        Task task;
-        {
-            std::unique_lock<std::mutex> lock(m_queueMutex);
-            m_cvFast.wait(lock, [this] { return !m_fastQueue.empty() || !m_running; });
-            
-            if (!m_running) break;
-            
-            // Double check empty in case of spurious wake or stolen task (unlikely with one consumer per queue, but safe)
-            if (m_fastQueue.empty()) continue;
-
-            task = m_fastQueue.top();
-            m_fastQueue.pop();
-            
-        }
-        
-        // [Fix] Check if task is still valid for current view state
-        if (task.generation != m_currentGeneration) {
-            std::lock_guard<std::mutex> lock(m_queueMutex);
-            m_pendingTasks.erase(task.imageId);
-            continue;
-        }
-
-        int targetSize = 300; 
-        CImageLoader::ThumbData data;
-        HRESULT hr = m_pLoader->LoadThumbnail(task.path.c_str(), targetSize, &data);
-        if (FAILED(hr) || !data.isValid) {
-            data.isValid = true; 
-            data.isFailed = true;
-            data.width = 1; data.height = 1; data.stride = 4;
-            data.pixels = { 0x80, 0x80, 0x80, 0xFF }; 
-            data.loaderName = L"Failure Placeholder";
-        }
-        if (data.isValid) {
-            // Re-check generation after potentially long extraction
-            if (task.generation == m_currentGeneration) {
-                {
-                    std::lock_guard<std::mutex> lock(m_cacheMutex);
-                    size_t size = data.pixels.size();
-                    m_l1Cache[task.imageId] = std::move(data);
-                    AddToLRU(task.imageId, size);
-                }
-                PostMessage(m_hwnd, WM_THUMB_KEY_READY, (WPARAM)task.imageId, 0);
-            }
-        }
-        {
-            std::lock_guard<std::mutex> lock(m_queueMutex);
-            m_pendingTasks.erase(task.imageId);
-        }
-    }
-    
-    if (SUCCEEDED(coInitHr)) {
-        CoUninitialize();
-    }
-}
-
-void ThumbnailManager::WorkerLoopSlow() {
-    // Thumbnail extraction (especially via WIC/Shell) relies on COM components
-    HRESULT coInitHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    
-    while (m_running) {
-        Task task;
-        {
-            std::unique_lock<std::mutex> lock(m_queueMutex);
-            m_cvSlow.wait(lock, [this] { return !m_slowQueue.empty() || !m_running; });
-            
-            if (!m_running) break;
-            
-            if (m_slowQueue.empty()) continue;
-
-            task = m_slowQueue.top();
-            m_slowQueue.pop();
-            
-        }
-        
-        // [Fix] Check if task is still valid for current view state
-        if (task.generation != m_currentGeneration) {
-            std::lock_guard<std::mutex> lock(m_queueMutex);
-            m_pendingTasks.erase(task.imageId);
-            continue;
-        }
-
-        int targetSize = 300; 
-        CImageLoader::ThumbData data;
-        HRESULT hr = m_pLoader->LoadThumbnail(task.path.c_str(), targetSize, &data, true);
-        if (FAILED(hr) || !data.isValid) {
-            data.isValid = true; 
-            data.isFailed = true;
-            data.width = 1; data.height = 1; data.stride = 4;
-            data.pixels = { 0x80, 0x80, 0x80, 0xFF }; 
-            data.loaderName = L"Failure Placeholder (Archive)";
-        }
-        if (data.isValid) {
-            // Re-check generation after potentially long extraction
-            if (task.generation == m_currentGeneration) {
-                {
-                    std::lock_guard<std::mutex> lock(m_cacheMutex);
-                    size_t size = data.pixels.size();
-                    m_l1Cache[task.imageId] = std::move(data);
-                    AddToLRU(task.imageId, size);
-                }
-                PostMessage(m_hwnd, WM_THUMB_KEY_READY, (WPARAM)task.imageId, 0);
-            }
-        }
-        {
-            std::lock_guard<std::mutex> lock(m_queueMutex);
-            m_pendingTasks.erase(task.imageId);
-        }
-    }
-    
-    if (SUCCEEDED(coInitHr)) {
-        CoUninitialize();
-    }
-}
-
-// Added to match planned API changes
-#include "FileNavigator.h"
-
-void ThumbnailManager::QueueRequest(size_t imageId, LPCWSTR path, int priority) {
+void ThumbnailManager::SubmitVisible(std::vector<QuickView::Gallery::Request>& requests) {
     {
-        std::lock_guard<std::mutex> cacheLock(m_cacheMutex);
-        if (m_l1Cache.count(imageId) || m_l2Cache.count(imageId)) {
-            return;
+        std::scoped_lock lock(m_cacheMutex, m_queueMutex);
+        m_schedule.Begin();
+        for (auto& r : requests) {
+            // A decode may have completed since the UI looked up this cell.
+            auto it = m_l1Cache.find(r.id);
+            if (it != m_l1Cache.end() && (it->second.isFailed ||
+                !it->second.requestedPixels || it->second.requestedPixels >= r.pixels)) continue;
+            m_schedule.Want(std::move(r));
         }
+        m_schedule.End();
     }
+    if (!requests.empty()) m_ready.notify_all();
+}
 
-    std::lock_guard<std::mutex> lock(m_queueMutex);
-    
-    if (m_pendingTasks.count(imageId)) return; // Already queued
-    
-    Task t;
-    t.imageId = imageId;
-    t.path = path;
-    t.priorityDistance = priority;
-    t.generation = m_currentGeneration;
+void ThumbnailManager::WorkerLoop(bool slow) {
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    for (;;) {
+        QuickView::Gallery::Request task{};
+        uint64_t generation;
+        {
+            std::unique_lock lock(m_queueMutex);
+            m_ready.wait(lock, [&] { return !m_running || m_schedule.Take(slow, task); });
+            if (!m_running) break;
+            generation = m_generation;
+        }
 
-    // Detect if this is a virtual archive path
-    std::wstring archivePath;
-    size_t archiveIndex = 0;
-    if (FileNavigator::ParseVirtualPath(path, archivePath, archiveIndex)) {
-        t.isArchive = true;
-        t.archiveIndex = (int)archiveIndex;
-        t.archivePathHash = ComputePathHash(archivePath);
+        CImageLoader::ThumbData data{};
+        const HRESULT hr = m_pLoader->LoadThumbnail(task.path.c_str(), task.pixels, &data, slow);
+        const bool failed = FAILED(hr) || !data.isValid || data.pixels.empty();
+        {
+            std::scoped_lock lock(m_cacheMutex, m_queueMutex);
+            if (generation != m_generation) continue;
+            if (m_schedule.Finish(task.id, failed && !slow)) {
+                m_ready.notify_all();
+                continue;
+            }
+            if (failed && !slow) continue; // No longer visible.
+            auto it = m_l1Cache.find(task.id);
+            if (it != m_l1Cache.end()) {
+                auto& previous = it->second;
+                if (!previous.requestedPixels || previous.requestedPixels >= task.pixels) continue;
+                if (failed) {
+                    // Keep a working preview and avoid retrying every frame.
+                    previous.requestedPixels = task.pixels;
+                    continue;
+                }
+            }
+            if (failed) {
+                data = {};
+                data.isFailed = true;
+            }
+            data.requestedPixels = task.pixels;
+            StoreLocked(task.id, std::move(data));
+        }
+        PostMessage(m_hwnd, WM_THUMB_KEY_READY, static_cast<WPARAM>(task.id), 0);
     }
-
-    // Detect format for Lane Selection
-    // Fast Lane: JPEG (Optimized) + RAW/HEIC/PSD (Embedded Preview) + WebP (Scaled)
-    const std::wstring_view e = QuickView::ExtensionOf(path);
-    const bool isFast =
-        QuickView::ExtEqualsIgnoreCase(e, L".jpg") || QuickView::ExtEqualsIgnoreCase(e, L".jpeg") ||
-        QuickView::ExtEqualsIgnoreCase(e, L".jpe") || QuickView::ExtEqualsIgnoreCase(e, L".jfif") ||
-        QuickView::IsRawExtension(e) || QuickView::IsHeifExtension(e) ||
-        QuickView::ExtEqualsIgnoreCase(e, L".avif") ||
-        QuickView::ExtEqualsIgnoreCase(e, L".psd") || QuickView::ExtEqualsIgnoreCase(e, L".psb") ||
-        QuickView::ExtEqualsIgnoreCase(e, L".webp");
-    t.isFastLane = isFast;
-
-    if (isFast) {
-        m_fastQueue.push(t);
-        m_cvFast.notify_one();
-    } else {
-        m_slowQueue.push(t);
-        m_cvSlow.notify_one();
-    }
-    
-    m_pendingTasks[imageId] = true;
+    if (SUCCEEDED(com)) CoUninitialize();
 }
 
 void ThumbnailManager::ClearQueue() {
-    std::lock_guard<std::mutex> lock(m_queueMutex);
-    m_currentGeneration++; // [Fix] Increment generation to invalidate pending background extractions
-    m_fastQueue = std::priority_queue<Task, std::vector<Task>, std::greater<Task>>();
-    m_slowQueue = std::priority_queue<Task, std::vector<Task>, std::greater<Task>>();
-    m_pendingTasks.clear();
-
-    m_slowQueue = std::priority_queue<Task, std::vector<Task>, std::greater<Task>>();
-    m_pendingTasks.clear();
+    std::lock_guard lock(m_queueMutex);
+    ++m_generation;
+    m_schedule.Clear();
 }
-
-
-
 
 ThumbnailManager::ImageInfo ThumbnailManager::GetImageInfo(size_t imageId) {
     std::lock_guard<std::mutex> lock(m_cacheMutex);

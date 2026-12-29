@@ -182,6 +182,8 @@ private:
   float m_expandHoverTimer = 0.0f;
 
   // Grid zoom state (LOD / Smooth transition)
+  float m_lastThumbLeft = 0, m_lastThumbTop = 0;
+  ULONGLONG m_previewUntil = 0;
   bool m_isZooming = false;
   float m_zoomDebounceTimer = 0.0f;
 
