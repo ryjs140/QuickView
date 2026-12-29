@@ -3,6 +3,7 @@
 #include "StringUtils.h"
 #include "AsyncJob.h"
 #include "SettingsOverlay.h"
+#include "FrameClock.h"
 #include "SettingsSliderMath.h"
 #include "PhotoSeek.h"
 #include "ThemeSystem.h"
@@ -100,18 +101,19 @@ inline QuickView::UI::WidgetPalette ToWidgetPalette(const SettingsThemePalette& 
 
 SettingsThemePalette GetSettingsThemePalette() {
     const auto& tp = QuickView::UI::Theme::GetThemePalette();
+    const auto surface = QuickView::UI::GeekGlass::GetSurfaceColor(QuickView::UI::GeekGlass::Surface::Modal);
     return {
         .dimmer = tp.dimmer,
         .text = tp.text,
-        .textDim = tp.textDim,
+        .textDim = QuickView::UI::GeekGlass::ReadableInk(tp, surface, tp.textDim),
         .accent = tp.accentFill,
-        .accentText = tp.accentText,
+        .accentText = QuickView::UI::GeekGlass::ReadableInk(tp, surface, tp.accentText),
         .onAccentText = tp.onAccentText,
         .controlBg = tp.controlBg,
         .border = tp.border,
         .success = tp.success,
         .error = tp.error,
-        .panelBg = D2D1::ColorF(tp.panelBg.r, tp.panelBg.g, tp.panelBg.b, g_config.GlassModalsOpacity / 100.0f),
+        .panelBg = tp.panelBg,
         .hoverTint = tp.hoverTint,
         .disabledFill = tp.disabledFill,
         .subtleTint = tp.subtleTint,
@@ -2469,6 +2471,91 @@ void SettingsOverlay::BuildGeneralTab(SettingsTab& tabGeneral) {
     }
 }
 
+void SettingsOverlay::PickAccent(int option) {
+    using namespace QuickView::UI::Theme;
+    constexpr int count = static_cast<int>(std::size(AccentPresets));
+    if (option < 0 || option > count) return;
+    D2D1_COLOR_F chosen{};
+    if (option < count) {
+        chosen = D2D1::ColorF(AccentPresets[option]);
+    } else {
+        // Do not leave System mode until the native dialog is confirmed.
+        const auto rgb = AccentRgb(GetThemePalette().accentFill);
+        static COLORREF custom[16]{};
+        CHOOSECOLORW cc{};
+        cc.lStructSize = sizeof(cc);
+        cc.hwndOwner = m_hwnd;
+        cc.lpCustColors = custom;
+        cc.rgbResult = RGB(rgb >> 16, (rgb >> 8) & 255, rgb & 255);
+        cc.Flags = CC_FULLOPEN | CC_RGBINIT;
+        if (!ChooseColorW(&cc)) return;
+        chosen = ColorFromAbgrDword(cc.rgbResult);
+    }
+    g_config.AccentMode = 1;
+    g_config.ThemeCustomAccentR = chosen.r;
+    g_config.ThemeCustomAccentG = chosen.g;
+    g_config.ThemeCustomAccentB = chosen.b;
+    RefreshThemePalette(g_config);
+    SaveConfig();
+    if (m_hwnd) {
+        SyncWindowDwmFrameAttributes(m_hwnd);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
+void SettingsOverlay::DrawAccentPicker(ID2D1DeviceContext* rt, SettingsItem& item,
+                                       const D2D1_RECT_F& rect, bool focused) {
+    using namespace QuickView::UI::Theme;
+    constexpr int count = static_cast<int>(std::size(AccentPresets));
+    const float s = m_uiScale;
+    const auto& theme = GetThemePalette();
+    const auto rgb = AccentRgb(theme.accentFill);
+    const float right = rect.right - 8*s;
+    const float step = (right - rect.left - 86*s) / count;
+    const float cy = (rect.top + rect.bottom) * .5f;
+    item.interactRect = D2D1::RectF(rect.left, rect.top, right, rect.bottom);
+    item.optionRects.resize(count + 1);
+    const auto highlighted = [&](int i) {
+        return (focused && m_focusedPartIdx == i) ||
+               (&item == m_pHoverItem && (m_hoverSubRectHash >> 2) == i + 1);
+    };
+    // One reusable brush for the row. The selected swatch has a check even
+    // when the user cannot distinguish two neighboring hues.
+    auto* brush = m_brushAccent.Get();
+    const auto saved = brush->GetColor();
+    for (int i = 0; i < count; ++i) {
+        const float left = rect.left + i * step;
+        item.optionRects[i] = D2D1::RectF(left, rect.top, left + step, rect.bottom);
+        const float cx = left + step * .5f;
+        const float r = (std::min)(9.f*s, .38f*step);
+        const auto center = D2D1::Point2F(cx, cy);
+        brush->SetColor(D2D1::ColorF(AccentPresets[i]));
+        rt->FillEllipse(D2D1::Ellipse(center, r, r), brush);
+        if (g_config.AccentMode == 1 && rgb == AccentPresets[i]) {
+            brush->SetColor(theme.onAccentText);
+            const auto mid = D2D1::Point2F(cx - 1.2f*s, cy + 2.6f*s);
+            rt->DrawLine(D2D1::Point2F(cx - 4*s, cy - .1f*s), mid, brush, 1.7f*s);
+            rt->DrawLine(mid, D2D1::Point2F(cx + 4*s, cy - 3*s), brush, 1.7f*s);
+        }
+        if (highlighted(i)) rt->DrawEllipse(D2D1::Ellipse(center, r+2*s, r+2*s), m_brushText.Get(), 1.3f*s);
+    }
+    brush->SetColor(saved);
+    const auto button = D2D1::RectF(rect.left + step*count + 4*s, rect.top + s, right, rect.bottom - s);
+    item.optionRects[count] = button;
+    const auto pill = D2D1::RoundedRect(button, 7*s, 7*s);
+    rt->FillRoundedRectangle(pill, brush);
+    if (highlighted(count)) rt->DrawRoundedRectangle(pill, m_brushText.Get(), 1.4f*s);
+    wchar_t hex[10];
+    swprintf_s(hex, L"#%06X", rgb);
+    const auto align = m_textFormatItem->GetTextAlignment();
+    const auto wrap = m_textFormatItem->GetWordWrapping();
+    m_textFormatItem->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    m_textFormatItem->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    rt->DrawText(hex, 7, m_textFormatItem.Get(), button, m_brushOnAccent.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    m_textFormatItem->SetWordWrapping(wrap);
+    m_textFormatItem->SetTextAlignment(align);
+}
+
 void SettingsOverlay::BuildThemeTab(SettingsTab& tabTheme) {
     tabTheme.name = AppStrings::g.Settings_Tab_Theme;
     tabTheme.icon = Icons::Color;
@@ -2515,38 +2602,11 @@ void SettingsOverlay::BuildThemeTab(SettingsTab& tabTheme) {
             SyncWindowDwmFrameAttributes(overlay->m_hwnd);
             InvalidateRect(overlay->m_hwnd, nullptr, FALSE);
         }
-        if (overlay) overlay->m_pendingRebuild = true;
     };
     itemAccentMode.isNewOption = true;
     tabTheme.items.push_back(std::move(itemAccentMode));
 
-    if (g_config.AccentMode == 1) {
-        SettingsItem itemAccentColor = { AppStrings::g.Settings_Label_GlassCustomColor, OptionType::CustomColorRow, nullptr, {} };
-        itemAccentColor.pFloatVal = &g_config.ThemeCustomAccentR;
-        itemAccentColor.onChange = []([[maybe_unused]] SettingsOverlay* overlay, [[maybe_unused]] SettingsItem* item) {
-            HWND hwnd = GetActiveWindow();
-            static COLORREF acrCustClr[16];
-            CHOOSECOLOR cc{}; cc.lStructSize = sizeof(cc);
-            cc.hwndOwner = hwnd;
-            cc.lpCustColors = acrCustClr;
-            cc.rgbResult = RGB((int)(g_config.ThemeCustomAccentR * 255.0f), (int)(g_config.ThemeCustomAccentG * 255.0f), (int)(g_config.ThemeCustomAccentB * 255.0f));
-            cc.Flags = CC_FULLOPEN | CC_RGBINIT;
-
-            if (ChooseColor(&cc)) {
-                g_config.ThemeCustomAccentR = GetRValue(cc.rgbResult) / 255.0f;
-                g_config.ThemeCustomAccentG = GetGValue(cc.rgbResult) / 255.0f;
-                g_config.ThemeCustomAccentB = GetBValue(cc.rgbResult) / 255.0f;
-                QuickView::UI::Theme::RefreshThemePalette(g_config);
-                SaveConfig();
-                HWND targetHwnd = (overlay && overlay->m_hwnd) ? overlay->m_hwnd : hwnd;
-                if (targetHwnd) {
-                    SyncWindowDwmFrameAttributes(targetHwnd);
-                    InvalidateRect(targetHwnd, nullptr, FALSE);
-                }
-            }
-        };
-        tabTheme.items.push_back(std::move(itemAccentColor));
-    }
+    tabTheme.items.push_back({AppStrings::g.Settings_Label_AccentPicker, OptionType::AccentPicker});
 
     SettingsItem itemBorderAccent = {
         AppStrings::g.Settings_Label_WindowBorderAccent,
@@ -2557,7 +2617,7 @@ void SettingsOverlay::BuildThemeTab(SettingsTab& tabTheme) {
         nullptr,
         0,
         0,
-        { AppStrings::g.Settings_Option_BorderFollowSystem, AppStrings::g.Settings_Option_On, AppStrings::g.Settings_Option_Off }
+        { AppStrings::g.Settings_Option_BorderFollowSystem, AppStrings::g.Settings_Option_BorderAccent, AppStrings::g.Settings_Option_Off }
     };
     itemBorderAccent.isNewOption = true;
     itemBorderAccent.onChange = []([[maybe_unused]] SettingsOverlay* overlay, [[maybe_unused]] SettingsItem* item) {
@@ -2846,11 +2906,12 @@ void SettingsOverlay::BuildVisualsTab(SettingsTab& tabVisuals) {
     tabVisuals.items.push_back(std::move(itemColor));
     
     if (g_config.CanvasColor == 4) {
-        // Effects mode: Show sub-segment for selecting effect (Mica, Mica Alt, Acrylic)
-        SettingsItem itemCanvasEffectStyle = { AppStrings::g.Settings_Label_CanvasEffectStyle, OptionType::Segment, nullptr, nullptr, BindEnum(&g_config.CanvasEffectStyle), nullptr, 0, 0, {L"Mica", L"Mica Alt", L"Acrylic"} };
-        itemCanvasEffectStyle.tooltipText = AppStrings::g.Settings_Tooltip_BackdropEffectsTip;
+        SettingsItem itemCanvasEffectStyle = { AppStrings::g.Settings_Label_CanvasEffectStyle, OptionType::Segment, nullptr, nullptr, BindEnum(&g_config.CanvasEffectStyle), nullptr, 0, 0, {L"Mica", L"Mica Alt", L"Acrylic", AppStrings::GetMirrorBlurLabel()} };
+        itemCanvasEffectStyle.tooltipText = g_config.IsMirrorCanvas()
+            ? AppStrings::GetMirrorBlurTip() : AppStrings::g.Settings_Tooltip_BackdropEffectsTip;
         itemCanvasEffectStyle.onChange = []([[maybe_unused]] SettingsOverlay* overlay, [[maybe_unused]] SettingsItem* item) {
             ApplyWindowTheme(overlay->m_hwnd);
+            overlay->m_pendingRebuild = true;
         };
         tabVisuals.items.push_back(std::move(itemCanvasEffectStyle));
         // ShowGrid toggle for overlaying grid on backdrop effects
@@ -3069,7 +3130,7 @@ void SettingsOverlay::BuildVisualsTab(SettingsTab& tabVisuals) {
             g_toolbar.UpdateLayout((float)rc.right, (float)rc.bottom);
         }
 
-        if (g_config.LockBottomToolbar) g_toolbar.SetVisible(true);
+        if (g_config.LockBottomToolbar) g_toolbar.SetVisible(true, true);
     };
     tabVisuals.items.push_back(std::move(itemToolbar));
 
@@ -3077,7 +3138,7 @@ void SettingsOverlay::BuildVisualsTab(SettingsTab& tabVisuals) {
                                  nullptr, &g_config.PhotoPreviewPercent };
     previewSize.minVal = PhotoSeek::PreviewMinPercent;
     previewSize.maxVal = PhotoSeek::PreviewMaxPercent;
-    previewSize.step = 5.0f;
+    previewSize.step = PhotoSeek::PreviewStepPercent;
     previewSize.displayFormat = L"%.0f%%";
     previewSize.onReset = [](SettingsOverlay*, SettingsItem*) {
         g_config.PhotoPreviewPercent = PhotoSeek::PreviewDefaultPercent;
@@ -5813,6 +5874,7 @@ bool SettingsOverlay::IsItemInteractive(const SettingsItem& item) const {
         case OptionType::ComboBox:
         case OptionType::ActionButton:
         case OptionType::DualActionButton:
+        case OptionType::AccentPicker:
         case OptionType::CustomColorRow:
         case OptionType::Input:
         case OptionType::HotkeyBindRow:
@@ -5864,6 +5926,7 @@ void SettingsOverlay::SwitchTab(int delta) {
     int newTab = (m_activeTab + delta) % (int)m_tabs.size();
     if (newTab < 0) newTab += (int)m_tabs.size();
     m_activeTab = newTab;
+    m_wheel.Stop();
     m_scrollOffset = 0.0f;
     if (m_activeTab == m_fileAssocTabIdx && !m_assocProbeValid) {
         RefreshFileAssocProbe();
@@ -5946,6 +6009,7 @@ void SettingsOverlay::SetVisible(bool visible) {
         if (m_pFocusedSlider) CommitInput();
         ResetHotkeyCapture(false);
     }
+    m_wheel.Stop();
     m_visible = visible;
     m_pActiveCombo = nullptr;
     m_comboHoverIdx = -1;
@@ -5974,7 +6038,7 @@ void SettingsOverlay::SetVisible(bool visible) {
         m_isKeyboardNavActive = false;
         
         // Hide toolbar and filmstrip gallery when settings pop up
-        g_toolbar.SetVisible(false);
+        g_toolbar.HideImmediately();
         extern GalleryOverlay g_gallery;
         if (g_gallery.IsVisible()) {
             g_gallery.Close(true);
@@ -5989,6 +6053,7 @@ void SettingsOverlay::SetVisible(bool visible) {
             AdjustWindowForOverlay(m_hwnd, false);
         }
     } else {
+        if (g_toolbar.IsPinned()) g_toolbar.SetVisible(true, true);
         m_assocProbeValid = false;
         m_pluginsProbeValid = false;
         m_aiSyncDirty = true;
@@ -6059,40 +6124,12 @@ void SettingsOverlay::Render(ID2D1DeviceContext* pRT, float winW, float winH) {
 
         D2D1_ROUNDED_RECT hudRounded = D2D1::RoundedRect(hudRect, radius, radius);
 
-        // 3. Draw HUD Panel Background (Geek Glass or Fallback)
-        if (m_bgCmdList) {
-            m_geekGlass.InitializeResources(pRT);
-            QuickView::UI::GeekGlass::GeekGlassConfig config = QuickView::UI::GeekGlass::GetGlobalThemeConfig();
-            config.panelBounds = hudRect;
-            config.cornerRadius = radius;
-            
-            // Override with local scale awareness for Settings UI if needed
-            config.blurStandardDeviation *= m_uiScale; 
-
-            config.shadowOpacity = g_config.GlassShadowOpacity;
-            config.pBackgroundCommandList = m_bgCmdList;
-            config.backgroundTransform = m_bgTransform;
-            m_geekGlass.DrawGeekGlassPanel(pRT, config);
-
-            // [Material Booster] Ensure visual parity with Info Panel
-            ComPtr<ID2D1SolidColorBrush> materialBrush;
-            bool isLight = (config.theme == QuickView::UI::GeekGlass::ThemeMode::Light);
-            D2D1_COLOR_F fillerColor = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f);
-            pRT->CreateSolidColorBrush(fillerColor, &materialBrush);
-            
-            if (materialBrush) {
-                materialBrush->SetOpacity(config.opacity); // Use global Modal opacity
-                // [Fix] Scaled Radius to match GeekGlass properly
-                pRT->FillRoundedRectangle(D2D1::RoundedRect(hudRect, config.cornerRadius, config.cornerRadius), materialBrush.Get());
-            }
-        } else {
-            ComPtr<ID2D1SolidColorBrush> brushPanelBg;
-            pRT->CreateSolidColorBrush(palette.panelBg, &brushPanelBg);
-            if (brushPanelBg) {
-                brushPanelBg->SetOpacity(g_config.GlassModalsOpacity / 100.0f);
-                pRT->FillRoundedRectangle(hudRounded, brushPanelBg.Get());
-            }
-        }
+        auto glass = QuickView::UI::GeekGlass::GetGlobalThemeConfig(
+            QuickView::UI::GeekGlass::Surface::Modal, hudRect, radius, m_uiScale);
+        glass.pBackgroundCommandList = m_bgCmdList;
+        glass.backgroundTransform = m_bgTransform;
+        glass.strokeWeight = 0.0f;
+        m_geekGlass.DrawGeekGlassPanel(pRT, glass);
 
         // 4. Draw Border
         if (m_brushBorder) {
@@ -6123,40 +6160,7 @@ void SettingsOverlay::Render(ID2D1DeviceContext* pRT, float winW, float winH) {
             layerPushed = true;
         }
 
-        // [Right Baseline] Material System
-        // Content area follows masterOpacity directly. 
-        // Sidebar is always 15% more opaque than content to maintain depth.
-        D2D1_RECT_F sidebarRect = D2D1::RectF(hudX, hudY, hudX + sidebarW, hudY + hudH);
-        D2D1_RECT_F contentRect = D2D1::RectF(hudX + sidebarW, hudY, hudX + hudW, hudY + hudH);
-
-        float masterOpacity = g_config.GlassModalsOpacity / 100.0f;
-        float sbAlpha = (std::min)(1.0f, masterOpacity + 0.15f);
-        float ctAlpha = masterOpacity;
-
-        D2D1_COLOR_F solidPanelColor = palette.panelBg;
-        solidPanelColor.a = 1.0f; // Use a solid base for the filler brush
-
-        ComPtr<ID2D1SolidColorBrush> brushFiller;
-        pRT->CreateSolidColorBrush(solidPanelColor, &brushFiller);
-
-        // Draw Sidebar (Heavier)
-        brushFiller->SetOpacity(sbAlpha);
-        pRT->FillRectangle(sidebarRect, brushFiller.Get());
-        
-        // Draw Content Area (Baseline)
-        brushFiller->SetOpacity(ctAlpha);
-        pRT->FillRectangle(contentRect, brushFiller.Get());
-
-        // [Glass Souls Restoration]
-        // Draw the highlights and bevel again on top of the fillers 
-        // to keep it looking like glass instead of a flat mask.
-        if (g_config.EnableGeekGlass) {
-            auto config = QuickView::UI::GeekGlass::GetGlobalThemeConfig();
-            config.panelBounds = hudRect;
-            config.cornerRadius = radius;
-            m_geekGlass.DrawGeekGlassToppings(pRT, config);
-        }
-
+        const auto sidebarRect = D2D1::RectF(hudX, hudY, hudX + sidebarW, hudY + hudH);
         // --- Sidebar Post-Processing ---
         
         // [Tech Gray Aesthetic] Sidebar uses a deeper, cool-toned foundation
@@ -6193,7 +6197,8 @@ void SettingsOverlay::Render(ID2D1DeviceContext* pRT, float winW, float winH) {
         m_textFormatItem->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
         D2D1_RECT_F backTextRect = D2D1::RectF(hudX + 55.0f * s, hudY, hudX + sidebarW, hudY + 50.0f * s);
-        pRT->DrawText(L"Back", 4, m_textFormatItem.Get(), backTextRect, m_brushText.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        const auto* back = AppStrings::g.Settings_Back;
+        pRT->DrawText(back, static_cast<UINT32>(wcslen(back)), m_textFormatItem.Get(), backTextRect, m_brushText.Get());
 
         // Sidebar Tabs Loop
         [[maybe_unused]] float totalW = 0.0f;
@@ -7387,6 +7392,9 @@ void SettingsOverlay::Render(ID2D1DeviceContext* pRT, float winW, float winH) {
                      }
                      break;
                  }
+                 case OptionType::AccentPicker:
+                     DrawAccentPicker(pRT, item, controlRect, isFocused);
+                     break;
                  case OptionType::CustomColorRow: {
                      item.interactRect = controlRect;
                      const float s = m_uiScale;
@@ -7851,6 +7859,7 @@ D2D1_RECT_F SettingsOverlay::GetScrollbarThumbRect() const {
 }
 
 void SettingsOverlay::ClampScroll() {
+    m_wheel.Stop(); // Direct drag, tab changes and keyboard navigation take precedence.
     if (m_scrollOffset > 0.0f) m_scrollOffset = 0.0f;
     const float s = m_uiScale;
     const float visibleH = HUD_HEIGHT * s - 60.0f * s;
@@ -7860,6 +7869,12 @@ void SettingsOverlay::ClampScroll() {
     } else {
         m_scrollOffset = 0.0f;
     }
+}
+
+bool SettingsOverlay::AdvanceScroll() {
+    if (!m_wheel.Active()) return false;
+    m_scrollOffset = m_wheel.Advance(QuickView::Motion::Now());
+    return m_wheel.Active();
 }
 
 bool SettingsOverlay::OnMouseWheel(float delta) {
@@ -7918,9 +7933,11 @@ bool SettingsOverlay::OnMouseWheel(float delta) {
         m_comboScrollOffset = 0;
     }
 
-    // Scroll Settings Content (delta > 0 -> Scroll Up, delta < 0 -> Scroll Down)
-    m_scrollOffset += delta * 60.0f * m_uiScale;
-    ClampScroll();
+    const float visibleH = (HUD_HEIGHT - 60.0f) * m_uiScale;
+    const float overflow = (std::max)(0.0f, m_settingsContentHeight - visibleH);
+    QuickView::Motion::ScrollBy(m_wheel, m_scrollOffset, delta * 60.0f * m_uiScale, -overflow, 0.0f,
+                                g_config.GlassUIAnimations, QuickView::Motion::Now());
+    if (m_wheel.Active()) QuickView::frameClock.Set(QuickView::MotionTrack::Scroll);
     return true;
 }
 
@@ -8263,6 +8280,12 @@ void SettingsOverlay::HandleItemKeyboardActivation(SettingsItem& item, WPARAM ke
             }
             break;
         }
+        case OptionType::AccentPicker: {
+            if (key == VK_LEFT) m_focusedPartIdx = (std::max)(0, m_focusedPartIdx - 1);
+            if (key == VK_RIGHT) m_focusedPartIdx = (std::min)(static_cast<int>(std::size(QuickView::UI::Theme::AccentPresets)), m_focusedPartIdx + 1);
+            if (key == VK_SPACE || key == VK_RETURN) PickAccent(m_focusedPartIdx);
+            break;
+        }
         case OptionType::CustomColorRow: {
             bool isCanvasRow = (item.pFloatVal == nullptr);
             if (isCanvasRow) {
@@ -8528,6 +8551,7 @@ bool SettingsOverlay::OnKeyDown(WPARAM key) {
         return true;
     }
     if (key == VK_HOME) {
+        m_wheel.Stop();
         m_scrollOffset = 0.0f;
         m_focusedItemIdx = GetFirstInteractiveItemIndex(m_activeTab);
         m_isKeyboardNavActive = true;
@@ -8632,6 +8656,7 @@ void SettingsOverlay::OnVScroll(WPARAM wParam, [[maybe_unused]] LPARAM lParam) {
             m_scrollOffset -= pageStep;
             break;
         case SB_TOP:
+            m_wheel.Stop();
             m_scrollOffset = 0.0f;
             break;
         case SB_BOTTOM:
@@ -9090,7 +9115,8 @@ SettingsAction SettingsOverlay::OnMouseMove(float x, float y) {
                         }
                     }
                     
-                    if (item.type == OptionType::HotkeyBindRow || item.type == OptionType::MouseGestureRow) {
+                    if (item.type == OptionType::HotkeyBindRow || item.type == OptionType::MouseGestureRow ||
+                        item.type == OptionType::AccentPicker) {
                         for (size_t oi = 0; oi < item.optionRects.size(); ++oi) {
                             const auto& r = item.optionRects[oi];
                             if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
@@ -9326,6 +9352,7 @@ SettingsAction SettingsOverlay::OnLButtonDown(float x, float y) {
                 if (m_pFocusedSlider) CommitInput();
                 if (m_activeTab != i) {
                     m_activeTab = i;
+                    m_wheel.Stop();
                     m_scrollOffset = 0.0f;
                     if (m_activeTab == m_fileAssocTabIdx && !m_assocProbeValid) {
                         RefreshFileAssocProbe();
@@ -9771,6 +9798,16 @@ SettingsAction SettingsOverlay::OnLButtonDown(float x, float y) {
              }
              return SettingsAction::RepaintStatic;
         }
+        if (m_pHoverItem->type == OptionType::AccentPicker) {
+            for (size_t i = 0; i < m_pHoverItem->optionRects.size(); ++i) {
+                const auto& box = m_pHoverItem->optionRects[i];
+                if (x >= box.left && x < box.right && y >= box.top && y <= box.bottom) {
+                    PickAccent(static_cast<int>(i));
+                    return SettingsAction::RepaintAll;
+                }
+            }
+            return SettingsAction::RepaintStatic;
+        }
         // Custom Color Row: Checkbox vs Button
         if (m_pHoverItem->type == OptionType::CustomColorRow) {
              const float sc = m_uiScale;
@@ -9892,6 +9929,7 @@ void SettingsOverlay::OpenTab(int index) {
         m_pHoverItem = nullptr;
         m_pHoverTooltipItem = nullptr;
         m_activeTab = index;
+        m_wheel.Stop();
         m_scrollOffset = 0.0f;
         m_focusedItemIdx = GetFirstInteractiveItemIndex(m_activeTab);
         m_focusedTagIdx = 0;

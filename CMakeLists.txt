@@ -74,6 +74,7 @@ set(QUICKVIEW_SOURCES
     QuickView/CompareController.cpp
     QuickView/DialogController.cpp
     QuickView/ZoomAnimation.cpp
+    QuickView/FrameClock.cpp
     QuickView/ColorMath.cpp
     QuickView/pch.cpp
     QuickView/AppStrings.cpp
@@ -107,6 +108,7 @@ set(QUICKVIEW_SOURCES
     QuickView/PreviewExtractor.cpp
     QuickView/ImageEngine.cpp
     QuickView/CompositionEngine.cpp
+    QuickView/MirrorBackdrop.cpp
     QuickView/GeekWidgets.cpp
     QuickView/UIRenderer.cpp
     QuickView/HeavyLanePool.cpp
@@ -507,6 +509,8 @@ add_executable(QuickViewTests
     tests/SettingsSliderMathTests.cpp
     tests/UiFontTests.cpp
     tests/PhotoSeekTests.cpp
+    tests/MirrorBackdropTests.cpp
+    QuickView/MirrorBackdrop.cpp
     tests/SvgNeedsFallbackTests.cpp
     tests/MetafileCodecTests.cpp
     tests/GeekIconTests.cpp
@@ -521,6 +525,7 @@ add_executable(QuickViewTests
     tests/HdrPipelineTests.cpp
     tests/ColorPipelineTests.cpp
     tests/ViewPanTests.cpp
+    tests/MotionTests.cpp
     QuickView/ViewPanController.cpp
     QuickView/TileManager.cpp
     QuickView/AiActionManager.cpp

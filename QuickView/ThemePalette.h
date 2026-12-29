@@ -7,6 +7,17 @@ struct AppConfig;
 
 namespace QuickView::UI::Theme {
 
+// sRGB swatches. Choosing one uses the same custom color as the system picker
+// and the theme import/export format. No extra preference or preset index.
+inline constexpr uint32_t AccentPresets[] = {0x1865C7, 0x007D72, 0x7952C6, 0xBE416D, 0xB65A10};
+
+inline uint32_t AccentRgb(D2D1_COLOR_F c) noexcept {
+    const auto channel = [](float f) -> uint32_t {
+        return f >= 1.f ? 255u : f > 0.f ? static_cast<uint32_t>(f * 255.f + .5f) : 0u;
+    };
+    return (channel(c.r) << 16) | (channel(c.g) << 8) | channel(c.b);
+}
+
 /// Windows AccentPalette 7-step shade family (Index 0..6 from AccentPalette registry binary).
 struct SystemAccentPalette {
     D2D1_COLOR_F light3{};

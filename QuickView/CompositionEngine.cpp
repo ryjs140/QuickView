@@ -412,6 +412,11 @@ HRESULT CompositionEngine::UpdateVirtualTiles(QuickView::TileManager* tileManage
 // ============================================================================
 HRESULT CompositionEngine::Initialize(HWND hwnd, ID3D11Device* d3dDevice, ID2D1Device* d2dDevice) {
     if (!hwnd || !d3dDevice || !d2dDevice) return E_INVALIDARG;
+    m_mirror = {};
+    m_mirrorVisual.Reset();
+    m_mirrorSurface.Reset();
+    m_mirrorSize = {};
+    m_mirrorVisible = false;
     
     m_hwnd = hwnd;
     m_d2dDevice = d2dDevice;
@@ -455,9 +460,14 @@ HRESULT CompositionEngine::Initialize(HWND hwnd, ID3D11Device* d3dDevice, ID2D1D
     
     hr = m_device->CreateVisual(&m_backgroundLayer.visual);
     if (FAILED(hr)) return hr;
+    m_acrylicReveal = false;
 
     hr = m_device->CreateVisual(&m_galleryLayer.visual);
     if (FAILED(hr)) return hr;
+    m_galleryLayer.visual.As(&m_galleryFadeVisual);
+    m_galleryOpacity = 1.0f;
+    m_galleryAnimationStart = -1;
+    m_galleryAnimationSupported = true;
     
     hr = m_device->CreateVisual(&m_staticLayer.visual);
     if (FAILED(hr)) return hr;
@@ -830,7 +840,7 @@ HRESULT CompositionEngine::EndPendingUpdate() {
     return S_OK;
 }
 
-HRESULT CompositionEngine::SwapLayers() {
+HRESULT CompositionEngine::SwapLayers(ID2D1Bitmap* source, D2D1_RECT_F crop, uint64_t animationId) {
     int pendingIndex = (m_activeLayerIndex + 1) % 2;
     // Image A is ALWAYS Top. Image B is ALWAYS Bottom.
     bool pendingIsTop = (pendingIndex == 0); // ImageA is index 0
@@ -852,10 +862,76 @@ HRESULT CompositionEngine::SwapLayers() {
     
     // Swap active index
     m_activeLayerIndex = pendingIndex;
+    m_mirror.SetSource(source, crop, animationId);
+    if (!source) UpdateMirrorBackdrop(false);
     return S_OK;
 }
 
+HRESULT CompositionEngine::DrawMirrorBackdrop() {
+    constexpr UINT extent = QuickView::MirrorBackdrop::Extent;
+    if (!m_mirrorVisual) {
+        ComPtr<IDCompositionSurface> surface;
+        HRESULT hr = m_device->CreateSurface(extent, extent, DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_ALPHA_MODE_PREMULTIPLIED, &surface);
+        if (FAILED(hr)) return hr;
+        ComPtr<IDCompositionVisual2> visual;
+        hr = m_device->CreateVisual(&visual);
+        if (FAILED(hr)) return hr;
+        // Share one surface between the four margins, with no draw under the image.
+        for (const auto& clip : QuickView::MirrorBackdrop::Margins) {
+            ComPtr<IDCompositionVisual2> margin;
+            hr = m_device->CreateVisual(&margin);
+            if (FAILED(hr)) return hr;
+            margin->SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR);
+            margin->SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD);
+            hr = margin->SetClip(clip);
+            if (FAILED(hr)) return hr;
+            hr = margin->SetContent(surface.Get());
+            if (FAILED(hr)) return hr;
+            hr = visual->AddVisual(margin.Get(), FALSE, nullptr);
+            if (FAILED(hr)) return hr;
+        }
+        m_mirrorSurface = std::move(surface);
+        m_mirrorVisual = std::move(visual);
+    }
+    auto* context = BeginDrawHelper(m_mirrorSurface.Get(), DXGI_FORMAT_B8G8R8A8_UNORM);
+    if (!context) return E_FAIL;
+    const HRESULT hr = m_mirror.Draw(context);
+    const HRESULT draw = context->EndDraw();
+    context->SetTarget(nullptr);
+    const HRESULT surface = m_mirrorSurface->EndDraw();
+    if (FAILED(hr)) return hr;
+    return FAILED(draw) ? draw : surface;
+}
+
+void CompositionEngine::UpdateMirrorBackdrop(bool enabled) {
+    const auto& layer = m_activeLayerIndex == 0 ? m_imageA : m_imageB;
+    bool show = enabled && m_mirror.HasSource() && layer.width && layer.height;
+    if (show && m_mirror.NeedsDraw() && FAILED(DrawMirrorBackdrop())) {
+        // Never show the previous image or retry a failed effect on every zoom tick.
+        m_mirror.SetSource(nullptr, {}, 0);
+        show = false;
+    }
+    if (show && (m_mirrorSize.width != layer.width || m_mirrorSize.height != layer.height)) {
+        constexpr float tile = QuickView::MirrorBackdrop::Tile;
+        // The image container supplies all view transforms. Only a backing
+        // surface resize (e.g. replacing a preview) changes this local matrix.
+        m_mirrorVisual->SetTransform(
+            D2D1::Matrix3x2F::Translation(-1.5f * tile, -1.5f * tile) *
+            D2D1::Matrix3x2F::Scale(layer.width / tile, layer.height / tile));
+        m_mirrorSize = D2D1::SizeU(layer.width, layer.height);
+    }
+    if (show != m_mirrorVisible) {
+        const HRESULT hr = show
+            ? m_imageContainer->AddVisual(m_mirrorVisual.Get(), FALSE, m_imageB.visual.Get())
+            : m_imageContainer->RemoveVisual(m_mirrorVisual.Get());
+        if (SUCCEEDED(hr)) m_mirrorVisible = show;
+    }
+}
+
 HRESULT CompositionEngine::HideActiveImage() {
+    m_mirror.SetSource(nullptr, {}, 0);
+    UpdateMirrorBackdrop(false);
     ComPtr<IDCompositionVisual3> topVisual, bottomVisual;
     if (SUCCEEDED(m_imageA.visual.As(&topVisual))) {
         topVisual->SetOpacity(0.0f);
@@ -904,6 +980,14 @@ HRESULT CompositionEngine::AlignActiveLayer(float windowW, float windowH) {
 // ============================================================================
 // UI Layer Management
 // ============================================================================
+// Grow only the axis that ran out of room. Animating a change in aspect
+// ratio otherwise repeatedly grows the other (often shrinking) axis too.
+static constexpr UINT SurfaceCapacity(UINT current, UINT needed) noexcept {
+    if (current == 0) return needed;
+    if (needed <= current) return current;
+    return (std::max(needed, current * 5 / 4) + 255u) & ~255u;
+}
+
 HRESULT CompositionEngine::CreateLayerSurface(UILayer layer, UINT width, UINT height) {
     if (!m_device || width == 0 || height == 0) return E_FAIL;
     
@@ -916,17 +1000,10 @@ HRESULT CompositionEngine::CreateLayerSurface(UILayer layer, UINT width, UINT he
         return S_OK;
     }
 
-    // Cold start / initial allocation: allocate exact dimensions to minimize memory footprint.
-    // Dynamic resize: step allocation with 25% headroom and 256-pixel alignment to prevent frequent reallocations.
-    UINT allocW = width;
-    UINT allocH = height;
-    if (data.allocatedWidth > 0) {
-        allocW = std::max(width, (data.allocatedWidth * 5) / 4);
-        allocW = (allocW + 255) & ~255;
-        allocH = std::max(height, (data.allocatedHeight * 5) / 4);
-        allocH = (allocH + 255) & ~255;
-    }
+    const UINT allocW = SurfaceCapacity(data.allocatedWidth, width);
+    const UINT allocH = SurfaceCapacity(data.allocatedHeight, height);
 
+    if (layer == UILayer::Gallery) m_gallerySurfaceClear = false;
     data.surface.Reset();
     
     HRESULT hr = m_device->CreateSurface(
@@ -952,14 +1029,8 @@ HRESULT CompositionEngine::CreateAllSurfaces(UINT width, UINT height) {
 
     // Zero-Flicker: Reuse background surface if allocated capacity is sufficient
     if (!m_backgroundLayer.surface || m_backgroundLayer.allocatedWidth < width || m_backgroundLayer.allocatedHeight < height) {
-        UINT allocW = width;
-        UINT allocH = height;
-        if (m_backgroundLayer.allocatedWidth > 0) {
-            allocW = std::max(width, (m_backgroundLayer.allocatedWidth * 5) / 4);
-            allocW = (allocW + 255) & ~255;
-            allocH = std::max(height, (m_backgroundLayer.allocatedHeight * 5) / 4);
-            allocH = (allocH + 255) & ~255;
-        }
+        const UINT allocW = SurfaceCapacity(m_backgroundLayer.allocatedWidth, width);
+        const UINT allocH = SurfaceCapacity(m_backgroundLayer.allocatedHeight, height);
 
         m_backgroundLayer.surface.Reset();
         HRESULT hr = m_device->CreateSurface(allocW, allocH, kUiSurfaceFormat, DXGI_ALPHA_MODE_PREMULTIPLIED, &m_backgroundLayer.surface);
@@ -1006,7 +1077,7 @@ ID2D1DeviceContext* CompositionEngine::BeginLayerUpdate(UILayer layer, const REC
     return data.context.Get();
 }
 
-HRESULT CompositionEngine::EndLayerUpdate(UILayer layer) {
+HRESULT CompositionEngine::EndLayerUpdate(UILayer layer, bool clearedOnly) {
     LayerData& data = GetLayer(layer);
     
     if (!data.isDrawing) return E_FAIL;
@@ -1018,6 +1089,8 @@ HRESULT CompositionEngine::EndLayerUpdate(UILayer layer) {
     
     HRESULT hr2 = data.surface->EndDraw();
     data.isDrawing = false;
+    if (layer == UILayer::Gallery)
+        m_gallerySurfaceClear = clearedOnly && SUCCEEDED(hr) && SUCCEEDED(hr2);
     
     return SUCCEEDED(hr) ? hr2 : hr;
 }
@@ -1118,6 +1191,38 @@ HRESULT CompositionEngine::ClearImageOverlay() {
         return m_imageOverlayVisual->SetContent(nullptr);
     }
     return S_OK;
+}
+
+bool CompositionEngine::SetGalleryOpacity(float opacity, const QuickView::Motion::Tween* transition) {
+    if (!m_galleryFadeVisual) return false;
+    // Only the full grid has fixed geometry during a fade. Its opacity can
+    // keep progressing on the compositor even while a thumbnail batch is slow.
+    if (m_galleryAnimationSupported && transition && transition->Active()) {
+        const auto curve = transition->Coefficients();
+        if (curve.start == m_galleryAnimationStart && transition->Goal() == m_galleryOpacity)
+            return true;
+
+        ComPtr<IDCompositionAnimation> animation;
+        LARGE_INTEGER start{}, frequency{};
+        QueryPerformanceFrequency(&frequency);
+        QueryPerformanceCounter(&start);
+        start.QuadPart -= std::llround((QuickView::Motion::Now() - curve.start) * frequency.QuadPart);
+        if (SUCCEEDED(m_device->CreateAnimation(&animation)) &&
+            SUCCEEDED(animation->SetAbsoluteBeginTime(start)) &&
+            SUCCEEDED(animation->AddCubic(0, curve.constant, curve.linear, curve.quadratic, curve.cubic)) &&
+            SUCCEEDED(animation->End(curve.duration, transition->Goal())) &&
+            SUCCEEDED(m_galleryFadeVisual->SetOpacity(animation.Get()))) {
+            m_galleryAnimationStart = curve.start;
+            m_galleryOpacity = transition->Goal();
+            return true;
+        }
+        m_galleryAnimationSupported = false; // Fall back once per device.
+    }
+    if (!HasGalleryAnimation() && opacity == m_galleryOpacity) return true;
+    if (FAILED(m_galleryFadeVisual->SetOpacity(opacity))) return false;
+    m_galleryAnimationStart = -1;
+    m_galleryOpacity = opacity;
+    return true;
 }
 
 HRESULT CompositionEngine::SetGalleryOffset(float offsetX, float offsetY) {
@@ -1239,11 +1344,11 @@ HRESULT CompositionEngine::UpdateTransformMatrix(VisualState vs, float /*winW*/,
         effectivePanY += (snappedOriginY - originY);
     }
 
-    // 3. Set Transforms Directly (Zero-latency atomic presentation)
-    bool targetChanged = (fabsf(targetScaleX - m_currentScale * m_currentCompScaleX) > 0.0001f) ||
-                         (fabsf(targetScaleY - m_currentScale * m_currentCompScaleY) > 0.0001f) ||
-                         (fabsf(effectivePanX - m_currentPanX) > 0.0001f) ||
-                         (fabsf(effectivePanY - m_currentPanY) > 0.0001f);
+    // At high refresh a small per-frame delta may represent several pixels
+    // on a large image. Never advance the cached scale past a skipped write.
+    const bool targetChanged = targetScaleX != m_currentScale * m_currentCompScaleX ||
+                               targetScaleY != m_currentScale * m_currentCompScaleY ||
+                               effectivePanX != m_currentPanX || effectivePanY != m_currentPanY;
 
     if (targetChanged) {
         m_scaleTransform->SetScaleX(targetScaleX);
@@ -1336,14 +1441,36 @@ HRESULT CompositionEngine::SetRootOpacity(float opacity) {
 // ============================================================================
 // Background Management
 // ============================================================================
-HRESULT CompositionEngine::UpdateBackground(float width, float height, const D2D1_COLOR_F& bgColor, bool showGrid) {
+void CompositionEngine::BeginAcrylicMaximize(bool light) {
+    // DWM scales the source backdrop during maximise, then replaces it with
+    // the blur at the destination. Cover that handoff on the background only.
+    // The compositor fades to transparent, even if no more paints are needed.
+    if (!m_device || !m_backgroundLayer.visual) return;
+    ComPtr<IDCompositionVisual3> visual;
+    ComPtr<IDCompositionAnimation> fade;
+    constexpr double hold = 0.300;
+    constexpr float duration = 0.165f;
+    if (FAILED(m_backgroundLayer.visual.As(&visual)) ||
+        FAILED(m_device->CreateAnimation(&fade)) ||
+        FAILED(fade->AddCubic(0.0, 1, 0, 0, 0)) ||
+        FAILED(fade->AddCubic(hold, 1, 0, -3 / (duration * duration), 2 / (duration * duration * duration))) ||
+        FAILED(fade->End(hold + duration, 0)) ||
+        FAILED(visual->SetOpacity(fade.Get()))) return;
+    m_acrylicTint = D2D1::ColorF(light ? 0xD6D9DC : 0x28292B);
+    m_acrylicReveal = true;
+}
+
+HRESULT CompositionEngine::UpdateBackground(float width, float height, const D2D1_COLOR_F& canvas, bool showGrid,
+                                             bool maximizedAcrylic) {
     if (!m_device) return E_FAIL;
-    
-    // Ensure visibility
-    ComPtr<IDCompositionVisual3> v3;
-    if (SUCCEEDED(m_backgroundLayer.visual.As(&v3))) {
-        v3->SetOpacity(1.0f);
+
+    if (m_acrylicReveal && !maximizedAcrylic) {
+        // Also cancels an in-flight reveal on restore, theme or canvas change.
+        ComPtr<IDCompositionVisual3> visual;
+        if (SUCCEEDED(m_backgroundLayer.visual.As(&visual))) visual->SetOpacity(1.0f);
+        m_acrylicReveal = false;
     }
+    const auto& bgColor = m_acrylicReveal ? m_acrylicTint : canvas;
 
     // 1. Ensure Surface
     UINT w = (UINT)width;
@@ -1352,7 +1479,7 @@ HRESULT CompositionEngine::UpdateBackground(float width, float height, const D2D
 
     extern GalleryOverlay g_gallery;
     float galleryH =
-        g_gallery.IsVisible() ? g_gallery.GetVisualHeight((float)h) : 0.0f;
+        showGrid && g_gallery.IsVisible() ? g_gallery.GetVisualHeight((float)h) : 0.0f;
 
     extern SlideshowState g_slideshowState;
     extern AppConfig g_config;
@@ -1362,21 +1489,19 @@ HRESULT CompositionEngine::UpdateBackground(float width, float height, const D2D
     bool needsRedraw =
         (bgColor.r != m_lastBgColor.r || bgColor.g != m_lastBgColor.g ||
          bgColor.b != m_lastBgColor.b || bgColor.a != m_lastBgColor.a) ||
-        (showGrid != m_lastBgGrid) || (w != m_lastBgW || h != m_lastBgH) ||
+        (showGrid != m_lastBgGrid) || !m_lastBgW ||
+        // A uniform clear already covers the allocated surface. Window-only
+        // changes need another draw only for position-dependent backgrounds.
+        ((showGrid || isSpotlight) && (w != m_lastBgW || h != m_lastBgH)) ||
         (galleryH != m_lastGalleryH) || (isSpotlight != m_lastSpotlight) ||
-        (!m_backgroundLayer.surface);
+        (!m_backgroundLayer.surface) ||
+        m_backgroundLayer.allocatedWidth < w || m_backgroundLayer.allocatedHeight < h;
 
     if (!needsRedraw) return S_OK;
 
     if (!m_backgroundLayer.surface || m_backgroundLayer.allocatedWidth < w || m_backgroundLayer.allocatedHeight < h) {
-        UINT allocW = (UINT)w;
-        UINT allocH = (UINT)h;
-        if (m_backgroundLayer.allocatedWidth > 0) {
-            allocW = std::max((UINT)w, (m_backgroundLayer.allocatedWidth * 5) / 4);
-            allocW = (allocW + 255) & ~255;
-            allocH = std::max((UINT)h, (m_backgroundLayer.allocatedHeight * 5) / 4);
-            allocH = (allocH + 255) & ~255;
-        }
+        const UINT allocW = SurfaceCapacity(m_backgroundLayer.allocatedWidth, w);
+        const UINT allocH = SurfaceCapacity(m_backgroundLayer.allocatedHeight, h);
 
         m_backgroundLayer.surface.Reset();
         HRESULT hr = m_device->CreateSurface(allocW, allocH, kUiSurfaceFormat, DXGI_ALPHA_MODE_PREMULTIPLIED, &m_backgroundLayer.surface);
@@ -1580,6 +1705,8 @@ HRESULT CompositionEngine::SetWebViewMode(bool enabled) {
 
     if (enabled) {
         // Hide bitmap/SVG ping-pong layers and gamut overlay; WebView owns the pixels.
+        m_mirror.SetSource(nullptr, {}, 0);
+        UpdateMirrorBackdrop(false);
         SetVisualOpacitySafe(m_imageA.visual.Get(), 0.0f);
         SetVisualOpacitySafe(m_imageB.visual.Get(), 0.0f);
         SetVisualOpacitySafe(m_imageOverlayVisual.Get(), 0.0f);

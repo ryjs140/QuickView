@@ -113,7 +113,7 @@ TEST(GeekIconsTest, SoftwareRasterAtMenuSize) {
 TEST(GeekIconsTest, TransientStatusDoesNotLeakIntoTaskOrFileName) {
     OSDState osd;
     osd.Message = L"✓ sample.png";
-    osd.StartTime = GetTickCount();
+    osd.StartTime = QuickView::Motion::Now();
     osd.Duration = 60000;
     std::wstring message;
     float progress{};

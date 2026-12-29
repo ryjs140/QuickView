@@ -2,6 +2,7 @@
 #include "UiFont.h"
 #include "AppStrings.h"
 #include "GalleryOverlay.h"
+#include "FrameClock.h"
 #include "RatingStore.h"
 #include "Toolbar.h"
 #include "ThumbnailManager.h"
@@ -151,9 +152,20 @@ void GalleryOverlay::Open(int currentIndex, GalleryMode targetMode, bool freezeD
         currentIndex = (std::max)(m_pNav->Index(), 0);
     }
     
+    const bool opening = m_mode == GalleryMode::Hidden;
     m_mode = targetMode;
     m_targetProgress = 1.0f;
     m_targetGridProgress = (targetMode == GalleryMode::FullGrid) ? 1.0f : 0.0f;
+    // Direct grid opens have no filmstrip to morph from. Lay out only the
+    // visible rows once and fade the composed layer instead of visiting every
+    // file in the directory at every intermediate grid position.
+    if (opening) m_gridProgress = m_targetGridProgress;
+    const double now = QuickView::Motion::Now();
+    m_fade.Start(m_transitionProgress, 1.0f, now, 0.16);
+    m_expand.Start(m_gridProgress, m_targetGridProgress, now, 0.22);
+    if (m_gridProgress == m_targetGridProgress) m_expand.Stop();
+    if (!g_config.GlassUIAnimations) ForceFinishTransition();
+    Wake();
     m_selectedIndex = currentIndex;
     m_lastSyncedNavIndex = -2;
     
@@ -162,13 +174,13 @@ void GalleryOverlay::Open(int currentIndex, GalleryMode targetMode, bool freezeD
         m_restoreInfoPanel = true;
         g_runtime.ShowInfoPanel = false;
         g_toolbar.SetExifState(false);
-        RequestRepaint(QuickView::PaintLayer::Static);
     }
     
     // Reset transient states
     m_scrollTop = 0.0f;
     m_scrollLeft = 0.0f;
-    m_targetScrollLeft = -1.0f;
+    m_scrollX.Stop();
+    m_scrollY.Stop();
     m_hoverIndex = -1;
     m_velocityX = 0.0f;
     m_lastUserScrollTime = 0;
@@ -184,12 +196,27 @@ void GalleryOverlay::Open(int currentIndex, GalleryMode targetMode, bool freezeD
     m_dragMode = DragMode::None;
     m_freezeDismissalUntilEnter = freezeDismissal;
     
-    RequestRepaint(QuickView::PaintLayer::Gallery);
+    RequestRepaint(QuickView::PaintLayer::Gallery | QuickView::PaintLayer::Static | QuickView::PaintLayer::Dynamic);
 }
 
 void GalleryOverlay::Close(bool keepSelection) {
+    m_gridBackdrop.Reset();
+    if (g_mainHwnd) {
+        KillTimer(g_mainHwnd, RecenterTimer);
+        KillTimer(g_mainHwnd, SettleTimer);
+    }
+    m_previewUntil = 0;
+    m_paintQueued = false;
     m_targetProgress = 0.0f;
-    m_targetGridProgress = 0.0f;
+    m_targetGridProgress = m_gridProgress;
+    m_expand.Stop();
+    m_scrollX.Stop();
+    m_scrollY.Stop();
+    m_velocityX = 0.0f;
+    m_recenterPending = false;
+    m_fade.Start(m_transitionProgress, 0.0f, QuickView::Motion::Now(), 0.14);
+    if (!g_config.GlassUIAnimations) ForceFinishTransition();
+    Wake();
     m_mode = GalleryMode::Hidden;
     m_expandHoverTimer = 0.0f;
     m_gridSliderDragging = false;
@@ -204,85 +231,93 @@ void GalleryOverlay::Close(bool keepSelection) {
         g_runtime.ShowInfoPanel = true;
         m_restoreInfoPanel = false;
         g_toolbar.SetExifState(true);
-        RequestRepaint(QuickView::PaintLayer::Static);
     }
     
-    RequestRepaint(QuickView::PaintLayer::Gallery);
+    RequestRepaint(QuickView::PaintLayer::Gallery | QuickView::PaintLayer::Static | QuickView::PaintLayer::Dynamic);
 }
 
 void GalleryOverlay::SetMode(GalleryMode mode) {
     if (m_mode == mode) return;
+    m_gridBackdrop.Reset();
     m_mode = mode;
     m_targetGridProgress = (mode == GalleryMode::FullGrid) ? 1.0f : 0.0f;
+    m_scrollX.Stop();
+    m_scrollY.Stop();
+    m_velocityX = 0;
+    m_expand.Start(m_gridProgress, m_targetGridProgress, QuickView::Motion::Now(), 0.22);
+    if (!g_config.GlassUIAnimations) ForceFinishTransition();
+    Wake();
     m_expandHoverTimer = 0.0f;
     m_bottomHintHover = false;
-    RequestRepaint(QuickView::PaintLayer::Gallery);
+    RequestRepaint(QuickView::PaintLayer::Gallery | QuickView::PaintLayer::Static | QuickView::PaintLayer::Dynamic);
 }
 
-void GalleryOverlay::Update(float deltaTime, HWND hwnd) {
+void GalleryOverlay::Wake() {
+    if (!QuickView::frameClock.Has(QuickView::MotionTrack::Gallery)) {
+        m_lastFrame = QuickView::Motion::Now();
+        QuickView::frameClock.Set(QuickView::MotionTrack::Gallery);
+    }
+}
+
+// Cooldowns require a wake-up at their deadline, not a stream of blank frames.
+void GalleryOverlay::OnDelay(HWND hwnd, UINT_PTR timer) {
+    KillTimer(hwnd, timer);
+    if (m_mode == GalleryMode::Hidden) return;
+    if (timer == SettleTimer && m_previewUntil) {
+        const ULONGLONG now = GetTickCount64();
+        if (now < m_previewUntil) {
+            SetTimer(hwnd, timer, static_cast<UINT>(m_previewUntil - now), nullptr);
+        } else {
+            m_previewUntil = 0;
+            QueuePaint(); // Submit full-quality thumbs even for cached previews.
+        }
+    } else if (timer == RecenterTimer && m_recenterPending) {
+        const DWORD elapsed = GetTickCount() - m_lastUserScrollTime;
+        if (elapsed < 3000) SetTimer(hwnd, timer, 3000 - elapsed, nullptr);
+        else Wake();
+    }
+}
+
+void GalleryOverlay::Update(HWND hwnd) {
     m_hwnd = hwnd;
-    bool repaintNeeded = false;
-    const float dt = std::max(0.0f, deltaTime);
-    auto dampAlpha = [dt](float speed) -> float {
-        return 1.0f - std::exp(-speed * dt);
-    };
-    
-    // 1. Transition Progress interpolation (Hidden <-> Filmstrip)
-    if (fabsf(m_transitionProgress - m_targetProgress) > 0.001f) {
-        if (!g_config.GlassUIAnimations) {
-            m_transitionProgress = m_targetProgress;
+    const double now = QuickView::Motion::Now();
+    const float deltaTime = static_cast<float>(std::clamp(now - m_lastFrame, 0.0, 0.1));
+    m_lastFrame = now;
+    bool repaintNeeded = std::exchange(m_paintQueued, false);
+    bool keepTicking = false;
+    auto dampAlpha = [deltaTime](float speed) { return 1.0f - std::exp(-speed * deltaTime); };
+
+    if (m_fade.Active()) {
+        m_transitionProgress = m_fade.Advance(now);
+        if (m_compositedFade && CanCompositeFade() && m_fade.Active()) {
+            if (!m_fadeOnCompositor) InvalidateRect(hwnd, nullptr, FALSE);
         } else {
-            m_transitionProgress += (m_targetProgress - m_transitionProgress) * dampAlpha(12.0f);
-            if (fabsf(m_transitionProgress - m_targetProgress) <= 0.001f) m_transitionProgress = m_targetProgress;
-        }
-        repaintNeeded = true;
-    }
-    
-    // 2. Grid Progress interpolation (Filmstrip <-> FullGrid)
-    if (fabsf(m_gridProgress - m_targetGridProgress) > 0.001f) {
-        if (!g_config.GlassUIAnimations) {
-            m_gridProgress = m_targetGridProgress;
-        } else {
-            m_gridProgress += (m_targetGridProgress - m_gridProgress) * dampAlpha(10.0f);
-            if (fabsf(m_gridProgress - m_targetGridProgress) <= 0.001f) m_gridProgress = m_targetGridProgress;
-        }
-        repaintNeeded = true;
-    }
-    
-    // 3. Physical Inertia for Horizontal Scroll
-    if (!m_isLButtonDown && fabsf(m_velocityX) > 0.1f) {
-        m_scrollLeft -= m_velocityX * dt;
-        m_velocityX *= powf(m_friction, dt * 60.0f);
-        
-        if (m_scrollLeft < 0.0f) {
-            m_scrollLeft = 0.0f;
-            m_velocityX = 0.0f;
-        }
-        if (m_scrollLeft > m_maxScrollLeft) {
-            m_scrollLeft = m_maxScrollLeft;
-            m_velocityX = 0.0f;
-        }
-        m_targetScrollLeft = m_scrollLeft;
-        repaintNeeded = true;
-    } else if (m_gridProgress < 0.2f && !m_isLButtonDown) {
-        // Smooth scroll interpolation for Filmstrip horizontal scrolling
-        if (m_targetScrollLeft < 0.0f) {
-            m_targetScrollLeft = m_scrollLeft;
-        }
-        if (fabsf(m_scrollLeft - m_targetScrollLeft) > 0.1f) {
-            if (!g_config.GlassUIAnimations) {
-                m_scrollLeft = std::clamp(m_targetScrollLeft, 0.0f, m_maxScrollLeft);
-            } else {
-                m_scrollLeft += (m_targetScrollLeft - m_scrollLeft) * dampAlpha(12.0f);
-                m_scrollLeft = std::clamp(m_scrollLeft, 0.0f, m_maxScrollLeft);
-            }
             repaintNeeded = true;
         }
-    } else {
-        // Under manual dragging or non-filmstrip mode, keep target in sync
-        m_targetScrollLeft = m_scrollLeft;
+        if (!m_fade.Active()) RequestRepaint(QuickView::PaintLayer::Static | QuickView::PaintLayer::Dynamic);
     }
-    
+    if (m_expand.Active()) {
+        m_gridProgress = m_expand.Advance(now);
+        repaintNeeded = true;
+        if (!m_expand.Active()) RequestRepaint(QuickView::PaintLayer::Static);
+    }
+
+    if (!m_isLButtonDown && std::abs(m_velocityX) > 1.0f) {
+        m_scrollLeft -= QuickView::Motion::IntegrateFling(m_velocityX, m_friction, deltaTime);
+        if (m_scrollLeft <= 0 || m_scrollLeft >= m_maxScrollLeft) {
+            m_scrollLeft = std::clamp(m_scrollLeft, 0.0f, m_maxScrollLeft);
+            m_velocityX = 0;
+        }
+        repaintNeeded = true;
+    }
+    auto advance = [&](QuickView::Motion::Tween& tween, float& value, float limit) {
+        if (!tween.Active()) return;
+        value = std::clamp(tween.Advance(now), 0.0f, limit);
+        repaintNeeded = true;
+    };
+    advance(m_scrollX, m_scrollLeft, m_maxScrollLeft);
+    advance(m_scrollY, m_scrollTop, m_maxScroll);
+
     // 4. Alpha Transitions for Arrows & Visual Cues
     float targetLeftArrowAlpha = (m_arrowLeftHover && m_gridProgress < 0.2f) ? 1.0f : 0.0f;
     if (fabsf(m_arrowLeftAlpha - targetLeftArrowAlpha) > 0.01f) {
@@ -308,15 +343,10 @@ void GalleryOverlay::Update(float deltaTime, HWND hwnd) {
         repaintNeeded = true;
     }
     
-    // Ensure a final full-quality submission even when all previews are cached.
-    if (m_previewUntil) {
-        if (GetTickCount64() >= m_previewUntil) m_previewUntil = 0;
-        repaintNeeded = true;
-    }
-
     // 5. Grid columns zoom debounce
     if (m_isZooming) {
         m_zoomDebounceTimer -= deltaTime;
+        keepTicking = true;
         if (m_zoomDebounceTimer <= 0.0f) {
             m_isZooming = false;
             repaintNeeded = true;
@@ -336,9 +366,6 @@ void GalleryOverlay::Update(float deltaTime, HWND hwnd) {
                 ? m_selectedIndex
                 : ((m_pNav && m_pNav->Index() >= 0) ? m_pNav->Index() : 0);
             Open(initialIdx, GalleryMode::Filmstrip);
-            if (hwnd) {
-                SetTimer(hwnd, 998, 16, nullptr);
-            }
             m_hoverDelayTimer = 0.0f;
             m_hoveringHotspot = false;
         }
@@ -414,8 +441,7 @@ void GalleryOverlay::Update(float deltaTime, HWND hwnd) {
             m_dismissalTimer = 0.0f;
             // Snap any in-progress fade to its target so we stop driving repaints.
             if (fabsf(m_transitionProgress - m_targetProgress) > 0.001f) {
-                m_transitionProgress = m_targetProgress;
-                m_gridProgress = m_targetGridProgress;
+                ForceFinishTransition();
                 repaintNeeded = true;
             }
         }
@@ -427,7 +453,7 @@ void GalleryOverlay::Update(float deltaTime, HWND hwnd) {
                 Close(true);
                 m_dismissalTimer = 0.0f;
             }
-            repaintNeeded = true;
+            keepTicking = true;
         }
 
         // 8. User scroll cooldown check (robust against idle demand-driven rendering)
@@ -450,6 +476,8 @@ void GalleryOverlay::Update(float deltaTime, HWND hwnd) {
                         m_recenterPending = false;
                     } else {
                         m_recenterPending = true;
+                        const DWORD elapsed = GetTickCount() - m_lastUserScrollTime;
+                        SetTimer(hwnd, RecenterTimer, elapsed < 3000 ? 3000 - elapsed : 1, nullptr);
                     }
                     repaintNeeded = true;
                 }
@@ -459,17 +487,11 @@ void GalleryOverlay::Update(float deltaTime, HWND hwnd) {
     
     if (repaintNeeded) {
         RequestRepaint(QuickView::PaintLayer::Gallery);
-        if (fabsf(m_transitionProgress - m_targetProgress) > 0.001f ||
-            fabsf(m_gridProgress - m_targetGridProgress) > 0.001f) {
-            RequestRepaint(QuickView::PaintLayer::Static);
-        }
-        if (m_mode == GalleryMode::Hidden) {
-            RequestRepaint(QuickView::PaintLayer::Dynamic);
-        }
-        if (g_mainHwnd) {
-            ::PostMessageW(g_mainHwnd, WM_APP + 4, 0, 0); // WM_DEFERRED_REPAINT
-        }
+        if (m_mode == GalleryMode::Hidden) RequestRepaint(QuickView::PaintLayer::Dynamic);
     }
+    QuickView::frameClock.Set(QuickView::MotionTrack::Gallery,
+        keepTicking || repaintNeeded || m_fade.Active() || m_expand.Active() ||
+        m_scrollX.Active() || m_scrollY.Active());
 }
 
 float GalleryOverlay::GetVisualHeight(float winH) const {
@@ -506,6 +528,7 @@ void GalleryOverlay::CreateDeviceResources(ID2D1RenderTarget* pDC) {
 }
 
 void GalleryOverlay::DiscardDeviceResources() {
+    m_gridBackdrop.Reset();
     m_brushBg.Reset();
     m_brushSelection.Reset();
     m_brushText.Reset();
@@ -544,39 +567,25 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
         EnsureVisible(m_selectedIndex, size);
     }
     
-    float galleryH = GetVisualHeight(size.height);
+    const bool composed = m_compositedFade && CanCompositeFade();
+    const float drawOpacity = composed ? 1.0f : m_transitionProgress;
+    const float galleryH = composed ? size.height : GetVisualHeight(size.height);
     if (galleryH <= 0.0f) return;
     
     D2D1_RECT_F panelRect = D2D1::RectF(0.0f, 0.0f, size.width, galleryH);
     
-    // 1. D2D GeekGlass Background Rendering
-    m_geekGlass.InitializeResources(pDC);
-    QuickView::UI::GeekGlass::GeekGlassConfig glassConfig;
-    glassConfig.panelBounds = panelRect;
-    glassConfig.cornerRadius = 0.0f;
-    glassConfig.enableGeekGlass = g_config.EnableGeekGlass;
-    glassConfig.theme = IsLightThemeActive() ? QuickView::UI::GeekGlass::ThemeMode::Light : QuickView::UI::GeekGlass::ThemeMode::Dark;
-    glassConfig.tintProfile = g_config.GlassTintProfile;
-    
-    // Boost gallery background opacity by a coefficient (e.g. 1.3x) to improve readability over complex image details.
-    float galleryOpacityCoeff = 1.30f; 
-    float boostedTintAlpha = (std::min)(1.0f, g_config.GlassTintAlpha * galleryOpacityCoeff);
-    float boostedOpacity = (std::min)(1.0f, (g_config.GlassPanelsOpacity / 100.0f) * galleryOpacityCoeff);
-
-    glassConfig.customTintColor = D2D1::ColorF(g_config.GlassCustomTintR, g_config.GlassCustomTintG, g_config.GlassCustomTintB, boostedTintAlpha);
-    glassConfig.tintAlpha = boostedTintAlpha;
-    glassConfig.specularOpacity = g_config.GlassSpecularOpacity;
-    glassConfig.blurStandardDeviation = g_config.GlassBlurSigma * g_uiScale * m_transitionProgress;
-    glassConfig.opacity = boostedOpacity * m_transitionProgress;
-    glassConfig.strokeWeight = g_config.GetVectorStrokeWeight();
-    glassConfig.shadowOpacity = g_config.GlassShadowOpacity;
+    auto glassConfig = QuickView::UI::GeekGlass::GetGlobalThemeConfig(
+        QuickView::UI::GeekGlass::Surface::Panel, panelRect, 0.0f, g_uiScale);
+    glassConfig.visibility = drawOpacity;
+    glassConfig.blurStandardDeviation *= drawOpacity;
     glassConfig.pBackgroundCommandList = pBgCmdList;
     glassConfig.backgroundTransform = bgTransform;
-    
+
     bool isPinnedFilmstrip = (m_isPinned && m_mode == GalleryMode::Filmstrip);
     bool isLight = IsLightThemeActive();
 
     if (isPinnedFilmstrip) {
+        m_gridBackdrop.Reset();
         // [Pinned Filmstrip Mode] Ambient Cyber Gradient Injection (3% Cold Slate / Cyber Blue Mist)
         // When pinned, the main image shifts down below galleryH, leaving a black void in pBgCmdList.
         // Instead of sampling the black void which turns the glass dark/dirty, we render a high-end ambient gradient base.
@@ -623,7 +632,7 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
         }
 
         if (m_brushPinnedGradient) {
-            m_brushPinnedGradient->SetOpacity(m_transitionProgress);
+            m_brushPinnedGradient->SetOpacity(drawOpacity);
             pDC->FillRectangle(panelRect, m_brushPinnedGradient.Get());
         }
 
@@ -632,21 +641,14 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
             m_geekGlass.DrawGeekGlassToppings(pDC, glassConfig);
         }
     } else {
-        // [Floating Mode] Normal GeekGlass sampling from background image
-        m_geekGlass.DrawGeekGlassPanel(pDC, glassConfig);
-        
-        // Setup brushes
-        if (!m_brushBg) pDC->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f), &m_brushBg);
-        
-        D2D1_COLOR_F bgClr = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f);
-        
-        // Material Boost Fill - only if GeekGlass is enabled (matches InfoPanel and Toolbar)
-        if (g_config.EnableGeekGlass) {
-            m_brushBg->SetColor(bgClr);
-            m_brushBg->SetOpacity(glassConfig.opacity);
-            pDC->FillRectangle(panelRect, m_brushBg.Get());
-            
-            m_geekGlass.DrawGeekGlassToppings(pDC, glassConfig);
+        auto drawBackground = [&] {
+            m_geekGlass.DrawGeekGlassPanel(pDC, glassConfig);
+        };
+        if (m_mode == GalleryMode::FullGrid && m_gridProgress == 1.0f && drawOpacity == 1.0f) {
+            m_gridBackdrop.Render(pDC, glassConfig, g_config.GlassShowBorders, drawBackground);
+        } else {
+            m_gridBackdrop.Reset();
+            drawBackground();
         }
     }
 
@@ -732,9 +734,14 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
     else if (m_gridProgress == 0.0f)
         visible = Visible(visible.end, 1, m_scrollLeft - filmLeftMargin, size.width, filmCellW + currentGap);
 
-    if (std::abs(m_lastThumbLeft - m_scrollLeft) > 0.5f ||
-        std::abs(m_lastThumbTop - m_scrollTop) > 0.5f) {
-        m_previewUntil = GetTickCount64() + 140;
+    else
+        visible = IntersectingRows(visible.end, gridCols, 0, 0, size.width, galleryH,
+                                   [&](int i) { return GetItemRect(i, size.width); });
+
+    if (m_mode != GalleryMode::Hidden &&
+        (std::abs(m_lastThumbLeft - m_scrollLeft) > 0.5f || std::abs(m_lastThumbTop - m_scrollTop) > 0.5f)) {
+        if (m_previewUntil || (g_mainHwnd && SetTimer(g_mainHwnd, SettleTimer, 140, nullptr)))
+            m_previewUntil = GetTickCount64() + 140;
         m_lastThumbLeft = m_scrollLeft;
         m_lastThumbTop = m_scrollTop;
     }
@@ -756,7 +763,8 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
     const D2D1_COLOR_F starAccentColor = QuickView::UI::Theme::ClampCustomAccentText(
         tp.isLight ? tp.accentFill : tp.accentText, false);
 
-    // Single item draw lambda to keep Z-Order multipass loops clean and hyper-efficient
+    // The brush is shared within one draw pass. Do not retain its bitmap across frames.
+    ComPtr<ID2D1BitmapBrush> bmpBrush;
     auto drawItem = [&](int i) {
         D2D1_RECT_F cellRect = GetItemRect(i, size.width);
         
@@ -823,14 +831,10 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
         }
         
         if (bmp) {
-            // Use BitmapBrush to draw with elegant rounded corners
-            ComPtr<ID2D1BitmapBrush> bmpBrush;
-            HRESULT hr = pDC->CreateBitmapBrush(bmp.Get(), &bmpBrush);
-            if (SUCCEEDED(hr) && bmpBrush) {
-                bmpBrush->SetExtendModeX(D2D1_EXTEND_MODE_CLAMP);
-                bmpBrush->SetExtendModeY(D2D1_EXTEND_MODE_CLAMP);
-                bmpBrush->SetInterpolationMode(D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-                
+            // Direct2D defaults to clamped edges and linear interpolation.
+            if (bmpBrush) bmpBrush->SetBitmap(bmp.Get());
+            else pDC->CreateBitmapBrush(bmp.Get(), &bmpBrush);
+            if (bmpBrush) {
                 D2D1_SIZE_F bmpSize = bmp->GetSize();
                 D2D1_RECT_F src = GetCenterCropRect(bmpSize, cellRect);
                 float scaleX = (cellRect.right - cellRect.left) / (src.right - src.left);
@@ -843,7 +847,7 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
             } else if (m_brushBg) {
                 // Fallback to placeholder box if CreateBitmapBrush fails
                 D2D1_COLOR_F phBase = isLight ? D2D1::ColorF(0.85f, 0.85f, 0.85f, 1.0f) : D2D1::ColorF(0.2f, 0.2f, 0.2f, 1.0f);
-                phBase.a *= m_transitionProgress;
+                phBase.a *= drawOpacity;
                 m_brushBg->SetColor(phBase);
                 m_brushBg->SetOpacity(1.0f);
                 pDC->FillRoundedRectangle(D2D1::RoundedRect(cellRect, thumbCornerRadius, thumbCornerRadius), m_brushBg.Get());
@@ -852,7 +856,7 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
             // Draw placeholder box (matching rounded corners)
             if (m_brushBg) {
                 D2D1_COLOR_F phBase = isLight ? D2D1::ColorF(0.85f, 0.85f, 0.85f, 1.0f) : D2D1::ColorF(0.2f, 0.2f, 0.2f, 1.0f);
-                phBase.a *= m_transitionProgress;
+                phBase.a *= drawOpacity;
                 
                 m_brushBg->SetColor(phBase);
                 m_brushBg->SetOpacity(1.0f);
@@ -865,7 +869,7 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
             const float borderWidth = (scale >= 1.5f) ? 4.0f : 2.0f;
             const float borderOffset = borderWidth * 0.5f;
             const float borderRadius = thumbCornerRadius + borderOffset;
-            m_brushSelection->SetOpacity(1.0f * m_transitionProgress);
+            m_brushSelection->SetOpacity(1.0f * drawOpacity);
             pDC->DrawRoundedRectangle(
                 D2D1::RoundedRect(D2D1::RectF(cellRect.left - borderOffset, cellRect.top - borderOffset, cellRect.right + borderOffset, cellRect.bottom + borderOffset), borderRadius, borderRadius),
                 m_brushSelection.Get(), borderWidth);
@@ -899,12 +903,12 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
                 D2D1_RECT_F badge = D2D1::RectF(cellRect.left + bm, cellRect.bottom - bm - bh,
                                                 cellRect.left + bm + bw, cellRect.bottom - bm);
                 m_brushBg->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.55f));
-                m_brushBg->SetOpacity(m_transitionProgress);
+                m_brushBg->SetOpacity(drawOpacity);
                 pDC->FillRoundedRectangle(D2D1::RoundedRect(badge, br, br), m_brushBg.Get());
 
                 D2D1_COLOR_F prevStarTxt = m_brushText->GetColor();
                 m_brushText->SetColor(starAccentColor);
-                m_brushText->SetOpacity(m_transitionProgress * 0.95f);
+                m_brushText->SetOpacity(drawOpacity * 0.95f);
                 pDC->DrawText(stars.data(), (UINT32)stars.length(), m_textFormatBadge.Get(), badge, m_brushText.Get());
                 m_brushText->SetColor(prevStarTxt);
                 m_brushText->SetOpacity(1.0f);
@@ -922,12 +926,12 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
                 const float br = 3.5f * g_uiScale;
                 D2D1_RECT_F badge = D2D1::RectF(cellRect.right - bm - bw, cellRect.top + bm, cellRect.right - bm, cellRect.top + bm + bh);
                 m_brushBg->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.55f));
-                m_brushBg->SetOpacity(m_transitionProgress);
+                m_brushBg->SetOpacity(drawOpacity);
                 pDC->FillRoundedRectangle(D2D1::RoundedRect(badge, br, br), m_brushBg.Get());
 
                 D2D1_COLOR_F prevBadgeTxt = m_brushText->GetColor();
                 m_brushText->SetColor(D2D1::ColorF(D2D1::ColorF::White));
-                m_brushText->SetOpacity(m_transitionProgress * 0.95f);
+                m_brushText->SetOpacity(drawOpacity * 0.95f);
                 pDC->DrawText(badgeText.c_str(), (UINT32)badgeText.length(), m_textFormatBadge.Get(), badge, m_brushText.Get());
                 m_brushText->SetColor(prevBadgeTxt);
                 m_brushText->SetOpacity(1.0f);
@@ -1097,16 +1101,9 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
                 }
             }
 
-            // [UX Design] Readability ceiling: we want 100% full opacity at 100% panels concentration,
-            // while retaining 60% minimum opacity at 0% panels concentration to protect text contrast.
-            float panelsOpacity = g_config.GlassPanelsOpacity / 100.0f;
-            float protectedOpacity = 0.60f + panelsOpacity * 0.40f;
-            float finalAlpha = protectedOpacity * m_transitionProgress;
-            
-            D2D1_COLOR_F tipBgClr = isLight 
-                ? D2D1::ColorF(0.96f, 0.96f, 0.98f, finalAlpha) 
-                : D2D1::ColorF(0.11f, 0.11f, 0.13f, finalAlpha);
-                
+            auto tipBgClr = QuickView::UI::GeekGlass::SurfaceColor(isLight,
+                QuickView::UI::GeekGlass::Surface::Toast, glassConfig.opacity, glassConfig.tintAlpha);
+            tipBgClr.a *= drawOpacity;
             m_brushOverlay->SetColor(tipBgClr);
             m_brushOverlay->SetOpacity(1.0f);
             
@@ -1116,7 +1113,7 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
             // 2. Draw body border
             D2D1_COLOR_F tipBorderClr = isLight ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.08f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.15f);
             m_brushBg->SetColor(tipBorderClr);
-            m_brushBg->SetOpacity(m_transitionProgress);
+            m_brushBg->SetOpacity(drawOpacity);
             pDC->DrawRoundedRectangle(D2D1::RoundedRect(tooltipRect, 6.0f * g_uiScale, 6.0f * g_uiScale), m_brushBg.Get(), 1.0f);
 
             // 3. Fill triangle pointer ON TOP of body border to erase the base border line segment
@@ -1144,13 +1141,13 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
             D2D1_COLOR_F tipTxtClr = isLight ? D2D1::ColorF(0.12f, 0.12f, 0.15f) : D2D1::ColorF(D2D1::ColorF::White);
             D2D1_COLOR_F oldTextClr = m_brushText->GetColor();
             m_brushText->SetColor(tipTxtClr);
-            m_brushText->SetOpacity(m_transitionProgress);
+            m_brushText->SetOpacity(drawOpacity);
             pDC->DrawText(filenameStr.c_str(), (UINT32)filenameStr.length(), m_textFormat.Get(),
                 D2D1::RectF(tooltipRect.left + 10.0f * g_uiScale, tooltipRect.top + 8.0f * g_uiScale, tooltipRect.right - 10.0f * g_uiScale, tooltipRect.top + 26.0f * g_uiScale),
                 m_brushText.Get());
             
             // Draw subtitle (stats)
-            m_brushText->SetOpacity(m_transitionProgress * 0.65f);
+            m_brushText->SetOpacity(drawOpacity * 0.65f);
             pDC->DrawText(statsBuf, (UINT32)wcslen(statsBuf), m_textFormatStats.Get(),
                 D2D1::RectF(tooltipRect.left + 10.0f * g_uiScale, tooltipRect.top + 28.0f * g_uiScale, tooltipRect.right - 10.0f * g_uiScale, tooltipRect.bottom - 6.0f * g_uiScale),
                 m_brushText.Get());
@@ -1179,7 +1176,7 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
             float cx = filmLeftMargin / 2.0f;
             float cy = arrowCy;
             
-            m_brushSelection->SetOpacity(m_arrowLeftAlpha * m_transitionProgress);
+            m_brushSelection->SetOpacity(m_arrowLeftAlpha * drawOpacity);
             pDC->DrawLine(D2D1::Point2F(cx + dx, cy - dy), D2D1::Point2F(cx - tipDx, cy), m_brushSelection.Get(), strokeW);
             pDC->DrawLine(D2D1::Point2F(cx - tipDx, cy), D2D1::Point2F(cx + dx, cy + dy), m_brushSelection.Get(), strokeW);
         }
@@ -1189,7 +1186,7 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
             float cx = size.width - filmLeftMargin / 2.0f;
             float cy = arrowCy;
             
-            m_brushSelection->SetOpacity(m_arrowRightAlpha * m_transitionProgress);
+            m_brushSelection->SetOpacity(m_arrowRightAlpha * drawOpacity);
             pDC->DrawLine(D2D1::Point2F(cx - dx, cy - dy), D2D1::Point2F(cx + tipDx, cy), m_brushSelection.Get(), strokeW);
             pDC->DrawLine(D2D1::Point2F(cx + tipDx, cy), D2D1::Point2F(cx - dx, cy + dy), m_brushSelection.Get(), strokeW);
         }
@@ -1206,17 +1203,17 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
         
         ID2D1SolidColorBrush* pPinBrush = nullptr;
         if (m_pinHover) {
-            m_brushSelection->SetOpacity(m_transitionProgress * (1.0f - m_gridProgress / 0.2f) * 0.95f);
+            m_brushSelection->SetOpacity(drawOpacity * (1.0f - m_gridProgress / 0.2f) * 0.95f);
             pPinBrush = m_brushSelection.Get();
         } else if (m_isPinned) {
             // Pinned state should stand out with active accent selection color, just like the toolbar
-            m_brushSelection->SetOpacity(m_transitionProgress * (1.0f - m_gridProgress / 0.2f) * 1.0f);
+            m_brushSelection->SetOpacity(drawOpacity * (1.0f - m_gridProgress / 0.2f) * 1.0f);
             pPinBrush = m_brushSelection.Get();
         } else {
             // Unpinned and not hovered: make it clear and visible but not overwhelming (increased contrast to 0.85)
             D2D1_COLOR_F pinClr = isLight ? D2D1::ColorF(0.12f, 0.12f, 0.15f, 0.85f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.85f);
             m_brushBg->SetColor(pinClr);
-            m_brushBg->SetOpacity(m_transitionProgress * (1.0f - m_gridProgress / 0.2f));
+            m_brushBg->SetOpacity(drawOpacity * (1.0f - m_gridProgress / 0.2f));
             pPinBrush = m_brushBg.Get();
         }
         if (pPinBrush) {
@@ -1238,7 +1235,7 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
             ? D2D1::ColorF(0.96f, 0.96f, 0.98f, 0.88f)
             : D2D1::ColorF(0.06f, 0.06f, 0.08f, 0.88f);
         m_brushBg->SetColor(barBgClr);
-        m_brushBg->SetOpacity(barAlpha * m_transitionProgress);
+        m_brushBg->SetOpacity(barAlpha * drawOpacity);
         pDC->FillRectangle(barRect, m_brushBg.Get());
         
         // Top separator line
@@ -1246,11 +1243,11 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
             ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.06f)
             : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f);
         m_brushOverlay->SetColor(sepClr);
-        m_brushOverlay->SetOpacity(barAlpha * m_transitionProgress);
+        m_brushOverlay->SetOpacity(barAlpha * drawOpacity);
         pDC->DrawLine(D2D1::Point2F(0.0f, barY), D2D1::Point2F(size.width, barY), m_brushOverlay.Get(), 1.0f);
         
         float barCenterY = barY + barH / 2.0f;
-        float opacityFinal = barAlpha * m_transitionProgress;
+        float opacityFinal = barAlpha * drawOpacity;
         
         // --- Slider ---
         float sliderW = 120.0f * scale;
@@ -1362,16 +1359,16 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
         
         // Reusing m_brushOverlay for shadow brush
         m_brushOverlay->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
-        m_brushOverlay->SetOpacity(m_transitionProgress * 0.35f);
+        m_brushOverlay->SetOpacity(drawOpacity * 0.35f);
         
         ID2D1SolidColorBrush* pHandleBrush = nullptr;
         if (m_bottomHintHover) {
-            m_brushSelection->SetOpacity(m_transitionProgress);
+            m_brushSelection->SetOpacity(drawOpacity);
             pHandleBrush = m_brushSelection.Get();
         } else {
             D2D1_COLOR_F handleClr = isLight ? D2D1::ColorF(0.12f, 0.12f, 0.15f) : D2D1::ColorF(0.90f, 0.90f, 0.92f);
             m_brushBg->SetColor(handleClr);
-            m_brushBg->SetOpacity(m_transitionProgress);
+            m_brushBg->SetOpacity(drawOpacity);
             pHandleBrush = m_brushBg.Get();
         }
         
@@ -1384,7 +1381,7 @@ void GalleryOverlay::Render(ID2D1DeviceContext *pDC, const D2D1_SIZE_F &size,
                 D2D1_COLOR_F strokeClr = isLight ? D2D1::ColorF(1.0f, 1.0f, 1.0f) : D2D1::ColorF(0.0f, 0.0f, 0.0f);
                 float shadowOpacityMultiplier = isLight ? 0.75f : 0.60f;
                 m_brushOverlay->SetColor(strokeClr);
-                m_brushOverlay->SetOpacity(m_transitionProgress * shadowOpacityMultiplier);
+                m_brushOverlay->SetOpacity(drawOpacity * shadowOpacityMultiplier);
 
                 // Handle Shadow (shifted down by 1px)
                 D2D1_RECT_F handleShadowRect = D2D1::RectF(
@@ -1479,10 +1476,8 @@ bool GalleryOverlay::OnMouseWheel(int delta) {
         float step = 15.0f; // 15 logical pixels per wheel notch
         m_preferredCellWidth = std::clamp(m_preferredCellWidth + (delta > 0 ? step : -step), 80.0f, 300.0f);
         
-        // Cancel Auto mode on scroll zoom and persist immediately
+        // Persist once when the wheel settles.
         g_config.GalleryThumbnailSize = std::clamp((int)m_preferredCellWidth, 80, 300);
-        SaveConfig();
-        
         m_isZooming = true;
         m_zoomDebounceTimer = 0.15f; // 150ms debounce
         return true;
@@ -1494,16 +1489,16 @@ bool GalleryOverlay::OnMouseWheel(int delta) {
     if (m_gridProgress < 0.5f) {
         // Scroll at least ~1.25 thumbnail cells (cell width + 10% gap) per wheel notch
         const float cellStep = GetFilmCellSize() * scale * 1.10f * 1.25f;
-        m_scrollLeft -= notches * cellStep;
-        m_scrollLeft = std::clamp(m_scrollLeft, 0.0f, m_maxScrollLeft);
-        m_targetScrollLeft = m_scrollLeft; // Sync target to prevent smooth-scroll snap-back
-        m_velocityX = 0.0f;               // Kill any residual inertia
+        QuickView::Motion::ScrollBy(m_scrollX, m_scrollLeft, -notches * cellStep, 0, m_maxScrollLeft,
+                                     g_config.GlassUIAnimations, QuickView::Motion::Now());
+        m_velocityX = 0;
         m_lastUserScrollTime = GetTickCount(); // Suppress auto-centering while user browses
         m_recenterPending = true;
+        if (g_mainHwnd) SetTimer(g_mainHwnd, RecenterTimer, 3000, nullptr);
     } else {
         const float rowStep = (m_cellHeight > 0.0f) ? (m_cellHeight * 1.10f) : (160.0f * scale);
-        m_scrollTop -= notches * rowStep;
-        m_scrollTop = std::clamp(m_scrollTop, 0.0f, m_maxScroll);
+        QuickView::Motion::ScrollBy(m_scrollY, m_scrollTop, -notches * rowStep, 0, m_maxScroll,
+                                     g_config.GlassUIAnimations, QuickView::Motion::Now());
     }
     return true;
 }
@@ -1539,14 +1534,18 @@ bool GalleryOverlay::OnLButtonDown(int x, int y) {
         bool inYRange = (fy >= 2.0f * scale && fy <= galleryH - 2.0f * scale);
         
         if (inYRange && (fx >= 2.0f * scale && fx <= filmLeftMargin - 2.0f * scale) && !isLeftPinZone) {
-            if (m_targetScrollLeft < 0.0f) m_targetScrollLeft = m_scrollLeft;
-            m_targetScrollLeft = std::max(0.0f, m_targetScrollLeft - 300.0f);
+            m_velocityX = 0;
+            QuickView::Motion::ScrollBy(m_scrollX, m_scrollLeft, -300.0f, 0, m_maxScrollLeft,
+                                         g_config.GlassUIAnimations, QuickView::Motion::Now());
+            Wake();
             RequestRepaint(QuickView::PaintLayer::Gallery);
             return true;
         }
         if (inYRange && (fx >= m_lastSize.width - filmLeftMargin + 2.0f * scale && fx <= m_lastSize.width - 2.0f * scale)) {
-            if (m_targetScrollLeft < 0.0f) m_targetScrollLeft = m_scrollLeft;
-            m_targetScrollLeft = std::min(m_maxScrollLeft, m_targetScrollLeft + 300.0f);
+            m_velocityX = 0;
+            QuickView::Motion::ScrollBy(m_scrollX, m_scrollLeft, +300.0f, 0, m_maxScrollLeft,
+                                         g_config.GlassUIAnimations, QuickView::Motion::Now());
+            Wake();
             RequestRepaint(QuickView::PaintLayer::Gallery);
             return true;
         }
@@ -1643,11 +1642,13 @@ bool GalleryOverlay::OnLButtonDown(int x, int y) {
     m_dragStartX = fx;
     m_dragStartY = fy;
     m_dragStartScrollLeft = m_scrollLeft;
+    m_scrollX.Stop();
+    m_scrollY.Stop();
     m_dragStartScrollTop = m_scrollTop;
     m_dragYOffset = 0.0f;
     m_velocityX = 0.0f;
     m_lastMousePos = { x, y };
-    m_lastMouseMoveTime = GetTickCount();
+    m_lastMouseMoveTime = QuickView::Motion::Now();
     
     return true;
 }
@@ -1790,10 +1791,10 @@ bool GalleryOverlay::OnMouseMove(int x, int y) {
             m_scrollLeft = std::clamp(m_scrollLeft, 0.0f, m_maxScrollLeft);
             m_lastUserScrollTime = GetTickCount(); // Suppress auto-centering while user drags
             m_recenterPending = true;
+            if (g_mainHwnd) SetTimer(g_mainHwnd, RecenterTimer, 3000, nullptr);
             
             // Track velocity for inertia
-            DWORD now = GetTickCount();
-            float dt = (now - m_lastMouseMoveTime) / 1000.0f;
+            const float dt = static_cast<float>(QuickView::Motion::Now() - m_lastMouseMoveTime);
             if (dt > 0.001f && dt < 0.1f) {
                 float moveX = (float)(x - m_lastMousePos.x);
                 m_velocityX = moveX / dt;
@@ -1817,7 +1818,7 @@ bool GalleryOverlay::OnMouseMove(int x, int y) {
         }
         
         m_lastMousePos = { x, y };
-        m_lastMouseMoveTime = GetTickCount();
+        m_lastMouseMoveTime = QuickView::Motion::Now();
     } else {
         // Hover hit test
         int newHover = HitTest(fx, fy);
@@ -1851,6 +1852,9 @@ bool GalleryOverlay::OnLButtonUp(int x, int y, int& outSelectedIndex) {
     m_dragMode = DragMode::None;
     
     if (!wasDragging) return false;
+    if (!g_config.GlassUIAnimations || QuickView::Motion::Now() - m_lastMouseMoveTime > 0.08)
+        m_velocityX = 0;
+    if (m_velocityX != 0) Wake();
     
     float dx = (float)x - m_dragStartX;
     float dy = (float)y - m_dragStartY;
@@ -1893,6 +1897,7 @@ void GalleryOverlay::EnsureVisible(int index, const D2D1_SIZE_F& size, bool smoo
         float itemTop = currentPadding + row * (m_cellHeight + currentGap);
         float itemBottom = itemTop + m_cellHeight;
         
+        m_scrollY.Stop();
         if (itemTop < m_scrollTop) {
             m_scrollTop = itemTop;
         } else if (itemBottom > m_scrollTop + size.height) {
@@ -1907,10 +1912,10 @@ void GalleryOverlay::EnsureVisible(int index, const D2D1_SIZE_F& size, bool smoo
         float target = itemCenter - size.width * 0.5f;
         float clampedTarget = std::clamp(target, 0.0f, m_maxScrollLeft);
         
-        m_targetScrollLeft = clampedTarget;
-        if (!smooth || !g_config.GlassUIAnimations) {
-            m_scrollLeft = clampedTarget;
-        }
+        m_scrollX.Stop();
+        QuickView::Motion::ScrollBy(m_scrollX, m_scrollLeft, clampedTarget - m_scrollLeft, 0, m_maxScrollLeft,
+                                     smooth && g_config.GlassUIAnimations, QuickView::Motion::Now());
+        if (m_scrollX.Active()) Wake();
     }
 }
 
@@ -1949,8 +1954,9 @@ D2D1_RECT_F GalleryOverlay::GetItemRect(int index, float winW) const {
     float gx = gridPadding + col * (gridCellW + currentGap);
     float gy = gridPadding + row * (gridCellH + currentGap) - m_scrollTop;
     
-    float cx = fx + (gx - fx) * m_gridProgress;
-    float cy = fy + (gy - fy) * m_gridProgress;
+    // Keep the grid endpoint exact even for large filmstrip coordinates.
+    float cx = std::lerp(fx, gx, m_gridProgress);
+    float cy = std::lerp(fy, gy, m_gridProgress);
     float cw = filmCellW + (gridCellW - filmCellW) * m_gridProgress;
     float ch = filmCellH + (gridCellH - filmCellH) * m_gridProgress;
     
@@ -1969,8 +1975,11 @@ int GalleryOverlay::HitTest(float x, float y) {
         }
     }
 
-    for (size_t i = 0; i < count; ++i) {
-        D2D1_RECT_F rect = GetItemRect((int)i, m_lastSize.width);
+    const auto visible = QuickView::Gallery::IntersectingRows(
+        static_cast<int>(count), std::max(1, m_cols), x, y, x, y,
+        [&](int i) { return GetItemRect(i, m_lastSize.width); });
+    for (int i = visible.begin; i < visible.end; ++i) {
+        D2D1_RECT_F rect = GetItemRect(i, m_lastSize.width);
         if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
             return (int)i;
         }
@@ -1990,9 +1999,6 @@ void GalleryOverlay::SetMouseInGallery(bool inGallery) {
             // Trigger a repaint to start the auto-dismissal timer loop in Update()
             if (m_mode != GalleryMode::Hidden && !m_isPinned) {
                 RequestRepaint(QuickView::PaintLayer::Gallery);
-                if (g_mainHwnd) {
-                    ::PostMessageW(g_mainHwnd, WM_APP + 4, 0, 0); // WM_DEFERRED_REPAINT
-                }
             }
         }
     }

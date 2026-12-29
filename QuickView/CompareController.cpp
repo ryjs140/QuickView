@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "CompareController.h"
+#include "FrameClock.h"
 #include <algorithm>
 #include "AppStrings.h"
 #include "ImageLoader.h"
@@ -16,7 +17,6 @@ extern float g_uiScale;
 extern AppConfig g_config;
 extern OSDState g_osd;
 
-extern CompareView GetRightCompareView();
 extern int GetEffectiveExifOrientation(int orientation, const EditState& state);
 extern void DrawResourceIntoViewport(ID2D1DeviceContext* ctx, const ImageResource& res, int exifOrientation, const CompareView& view, const D2D1_RECT_F& viewport, DXGI_FORMAT targetSurfaceFormat = DXGI_FORMAT_B8G8R8A8_UNORM, float targetSdrWhiteNits = 80.0f);
 extern FireAndForget LoadImageAsync(HWND hwnd, std::wstring path, bool showOSD = true, QuickView::BrowseDirection dir = QuickView::BrowseDirection::IDLE);
@@ -55,7 +55,7 @@ extern CompareSlotCallback g_leftPaneReadyCallback;
 extern void MarkCompareDirty();
 extern void ReloadCurrentImage(HWND hwnd);
 extern float ComputeZoomMultiplier(float delta, bool fineInterval);
-extern void ApplyCompareZoomWithMultiplier([[maybe_unused]] HWND hwnd, ComparePane pane, float multiplier, const POINT* anchorPoint, bool syncZoom);
+extern void ApplyCompareZoomWithMultiplier([[maybe_unused]] HWND hwnd, ComparePane pane, float multiplier, const POINT* anchorPoint, bool syncZoom, bool animate);
 
 extern PaneContext g_panes[2];
 extern Toolbar g_toolbar;
@@ -120,32 +120,6 @@ std::optional<LRESULT> CompareController::HandleMessage(HWND hwnd, UINT message,
             }
             break;
         }
-        case WM_TIMER: {
-            if (wParam == 999) {
-                bool changed = false;
-                const float step = 0.15f;
-                if (m_context.Compare.showDividerHandle) {
-                    if (m_context.Compare.dividerOpacity < 1.0f) {
-                        m_context.Compare.dividerOpacity = std::min(1.0f, m_context.Compare.dividerOpacity + step);
-                        changed = true;
-                    }
-                } else {
-                    if (m_context.Compare.dividerOpacity > 0.0f) {
-                        m_context.Compare.dividerOpacity = std::max(0.0f, m_context.Compare.dividerOpacity - step);
-                        changed = true;
-                    }
-                }
-
-                if (changed) {
-                    MarkDirty();
-                    RequestRepaint(QuickView::PaintLayer::Image | QuickView::PaintLayer::Dynamic);
-                } else {
-                    KillTimer(hwnd, 999);
-                }
-                return 0;
-            }
-            break;
-        }
     }
     return std::nullopt;
 }
@@ -198,12 +172,12 @@ std::optional<LRESULT> CompareController::OnMouseMove(HWND hwnd, int x, int y) {
     if (IsNearCompareDivider(hwnd, pt)) {
         if (!m_context.Compare.showDividerHandle) {
             m_context.Compare.showDividerHandle = true;
-            SetTimer(hwnd, 999, 16, nullptr); // Fade in timer
+            AnimateDivider();
         }
     } else if (!m_context.Compare.draggingDivider) {
         if (m_context.Compare.showDividerHandle) {
             m_context.Compare.showDividerHandle = false;
-            SetTimer(hwnd, 999, 16, nullptr); // Fade out timer
+            AnimateDivider();
         }
     }
     return std::nullopt;
@@ -293,6 +267,78 @@ float CompareController::GetSplitRatio() const {
     return (m_context.Compare.mode == ViewMode::CompareSideBySide) ? 0.5f : ClampCompareRatio(m_context.Compare.splitRatio);
 }
 
+
+void CompareController::AnimateDivider() {
+    auto& state = m_context.Compare;
+    const float goal = state.showDividerHandle ? 1.0f : 0.0f;
+    m_divider.Start(state.dividerOpacity, goal, QuickView::Motion::Now(), 0.11);
+    if (g_config.GlassUIAnimations) QuickView::frameClock.Set(QuickView::MotionTrack::Divider);
+    else TickDivider();
+}
+
+void CompareController::TickDivider() {
+    if (IsActive()) {
+        m_context.Compare.dividerOpacity = g_config.GlassUIAnimations
+            ? m_divider.Advance(QuickView::Motion::Now()) : m_divider.Goal();
+        MarkDirty();
+        RequestRepaint(QuickView::PaintLayer::Image | QuickView::PaintLayer::Dynamic);
+    }
+    if (!IsActive() || !g_config.GlassUIAnimations) m_divider.Stop();
+    QuickView::frameClock.Set(QuickView::MotionTrack::Divider, m_divider.Active());
+}
+
+// Logical pane values remain the exact accumulated destination. A drag,
+// navigation or fit command supersedes the display-only interpolation.
+CompareView CompareController::DisplayedView(ComparePane pane) const {
+    const bool left = pane == ComparePane::Left;
+    const auto& ctx = GetPaneContext(left ? PaneSlot::Left : PaneSlot::Primary);
+    const auto& motion = left ? m_leftZoom : m_rightZoom;
+    auto view = ctx.view;
+    if (motion.Matches(view, ctx.generationId)) {
+        view.Zoom = motion.zoom;
+        view.PanX = std::lerp(motion.startX, motion.endX, motion.scale.Progress());
+        view.PanY = std::lerp(motion.startY, motion.endY, motion.scale.Progress());
+    }
+    return view;
+}
+
+void CompareController::AnimateView(ComparePane pane, const CompareView& from, bool animate, double now) {
+    const bool left = pane == ComparePane::Left;
+    const auto& ctx = GetPaneContext(left ? PaneSlot::Left : PaneSlot::Primary);
+    auto& motion = left ? m_leftZoom : m_rightZoom;
+    if (!animate || !g_config.GlassUIAnimations ||
+        (from.Zoom == ctx.view.Zoom && from.PanX == ctx.view.PanX && from.PanY == ctx.view.PanY)) {
+        motion.scale.Stop();
+        return;
+    }
+    if (motion.generation != ctx.generationId) motion.scale.Stop();
+    motion.generation = ctx.generationId;
+    motion.zoom = from.Zoom;
+    motion.startX = from.PanX;
+    motion.startY = from.PanY;
+    motion.endX = ctx.view.PanX;
+    motion.endY = ctx.view.PanY;
+    motion.scale.Start(from.Zoom, ctx.view.Zoom, now, 0.125);
+    QuickView::frameClock.Set(QuickView::MotionTrack::CompareView);
+}
+
+void CompareController::TickView() {
+    const double now = QuickView::Motion::Now();
+    auto advance = [&](PaneZoom& motion, PaneSlot slot) {
+        const auto& ctx = GetPaneContext(slot);
+        if (IsActive() && g_config.GlassUIAnimations && motion.Matches(ctx.view, ctx.generationId))
+            motion.zoom = motion.scale.Advance(now);
+        else motion.scale.Stop();
+    };
+    advance(m_leftZoom, PaneSlot::Left);
+    advance(m_rightZoom, PaneSlot::Primary);
+    QuickView::frameClock.Set(QuickView::MotionTrack::CompareView,
+                              m_leftZoom.scale.Active() || m_rightZoom.scale.Active());
+    if (IsActive()) {
+        MarkDirty();
+        RequestRepaint(QuickView::PaintLayer::Image | QuickView::PaintLayer::Static);
+    }
+}
 
 void CompareController::MarkDirty() {
     m_context.Compare.dirty = true;
@@ -414,7 +460,8 @@ bool CompareController::RenderComposite(HWND hwnd) {
     ctx->SetTransform(D2D1::Matrix3x2F::Identity());
 
     ctx->Clear(D2D1::ColorF(0, 0, 0, 0));
-    const CompareView rightView = GetRightCompareView();
+    const auto leftView = DisplayedView(ComparePane::Left);
+    const auto rightView = DisplayedView(ComparePane::Right);
 
     // Logic for drawing the composite (moved into cmdList recording)
     auto DrawDividerHandleInternal = [&](float splitX, float winH, float opacity) {
@@ -462,7 +509,7 @@ bool CompareController::RenderComposite(HWND hwnd) {
 
         ctx->PushAxisAlignedClip(leftClip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         int leftExif = GetEffectiveExifOrientation(GetPaneContext(PaneSlot::Left).view.ExifOrientation, GetPaneContext(PaneSlot::Left).editState);
-        DrawResourceIntoViewport(ctx, GetPaneContext(PaneSlot::Left).resource, leftExif, GetPaneContext(PaneSlot::Left).view, full, compareSurfaceFormat, sdrWhiteNits);
+        DrawResourceIntoViewport(ctx, GetPaneContext(PaneSlot::Left).resource, leftExif, leftView, full, compareSurfaceFormat, sdrWhiteNits);
         ctx->PopAxisAlignedClip();
 
         ctx->PushAxisAlignedClip(rightClip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -482,7 +529,7 @@ bool CompareController::RenderComposite(HWND hwnd) {
         const D2D1_RECT_F rightVp = D2D1::RectF(splitX, 0.0f, (float)winW, (float)winH);
         int leftExif = GetEffectiveExifOrientation(GetPaneContext(PaneSlot::Left).view.ExifOrientation, GetPaneContext(PaneSlot::Left).editState);
         int rightExif = GetEffectiveExifOrientation(GetPaneContext(PaneSlot::Primary).view.ExifOrientation, GetPaneContext(PaneSlot::Primary).editState);
-        DrawResourceIntoViewport(ctx, GetPaneContext(PaneSlot::Left).resource, leftExif, GetPaneContext(PaneSlot::Left).view, leftVp, compareSurfaceFormat, sdrWhiteNits);
+        DrawResourceIntoViewport(ctx, GetPaneContext(PaneSlot::Left).resource, leftExif, leftView, leftVp, compareSurfaceFormat, sdrWhiteNits);
         DrawResourceIntoViewport(ctx, GetPaneContext(PaneSlot::Primary).resource, rightExif, rightView, rightVp, compareSurfaceFormat, sdrWhiteNits);
 
         ComPtr<ID2D1SolidColorBrush> dividerBrush;
@@ -748,6 +795,11 @@ void CompareController::EnterSrCompareMode(HWND hwnd) {
 }
 
 void CompareController::ExitMode(HWND hwnd) {
+    m_leftZoom.scale.Stop();
+    m_rightZoom.scale.Stop();
+    QuickView::frameClock.Set(QuickView::MotionTrack::CompareView, false);
+    m_divider.Stop();
+    QuickView::frameClock.Set(QuickView::MotionTrack::Divider, false);
     if (!IsActive()) return;
 
     m_context.Compare.mode = ViewMode::Single;
@@ -844,7 +896,7 @@ void CompareController::ApplyZoomStep([[maybe_unused]] HWND hwnd, float delta, b
     if (!IsActive()) return;
     const ComparePane pane = m_context.Compare.selectedPane;
     float multiplier = ComputeZoomMultiplier(delta, fineInterval);
-    ApplyCompareZoomWithMultiplier(hwnd, pane, multiplier, nullptr, m_context.Compare.syncZoom);
+    ApplyCompareZoomWithMultiplier(hwnd, pane, multiplier, nullptr, m_context.Compare.syncZoom, true);
 }
 
 

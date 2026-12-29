@@ -1,4 +1,5 @@
 #include "UIRenderer.h"
+#include "FrameClock.h"
 #include "UiFont.h"
 #include "RatingStore.h"
 #include "StringUtils.h"
@@ -39,6 +40,8 @@ namespace {
 #include "GeekIconRenderer.h"
 #include "AppContext.h"   // [Loupe] loupe + compare state
 #include "PaneContext.h"  // [Loupe] per-pane image + view transform
+
+namespace Glass = QuickView::UI::GeekGlass;
 
 // External globals (retained - these are global state needed by overlays)
 extern Toolbar g_toolbar;
@@ -553,6 +556,8 @@ std::wstring UIRenderer::MakeEndEllipsis(float maxWidth, std::wstring_view text,
 }
 
 void UIRenderer::SetOSD(const std::wstring& text, float opacity, D2D1_COLOR_F color, OSDPosition pos, float progress, OSDMark mark) {
+    if (!m_isCompareOSD && m_osdMark == mark && m_osdText == text && m_osdOpacity == opacity &&
+        m_osdPos == pos && m_osdProgress == progress && !memcmp(&m_osdColor, &color, sizeof(color))) return;
     m_osdText = text;
     m_osdMark = mark;
     m_osdOpacity = opacity;
@@ -567,6 +572,8 @@ void UIRenderer::SetOSD(const std::wstring& text, float opacity, D2D1_COLOR_F co
 }
 
 void UIRenderer::SetCompareOSD(const std::wstring& left, const std::wstring& right, float opacity, D2D1_COLOR_F color) {
+    if (m_isCompareOSD && m_osdTextLeft == left && m_osdTextRight == right &&
+        m_osdOpacity == opacity && !memcmp(&m_osdColor, &color, sizeof(color))) return;
     m_osdTextLeft = left;
     m_osdTextRight = right;
     m_osdOpacity = opacity;
@@ -578,48 +585,74 @@ void UIRenderer::SetCompareOSD(const std::wstring& left, const std::wstring& rig
     MarkOSDDirty();
 }
 
-RECT UIRenderer::CalculateOSDDirtyRect() {
+UIRenderer::OSDLayout UIRenderer::LayoutOSD() const {
+    OSDLayout result;
+    if (m_osdOpacity <= 0.01f || !m_osdFormat || !m_dwriteFactory || !m_width || !m_height) return result;
+
     const float s = m_uiScale;
-    float paddingH = 30.0f * s; (void)paddingH;
-    float paddingV = 15.0f * s; (void)paddingV;
-    float maxOSDWidth = 800.0f * s;  // Estimated max
-    float maxOSDHeight = 80.0f * s;  // Estimated max
-    
-    // Conservative coverage
-    float toastW = std::min(maxOSDWidth, (float)m_width * 0.8f);
-    float toastH = maxOSDHeight;
-    
-    float x = (m_width - toastW) / 2.0f;
-    float y = 0.0f;
-    
-    if (m_osdPos == OSDPosition::Top) {
-        y = 60.0f * s; // Top offset
-    } else if (m_osdPos == OSDPosition::TopRight) {
-        x = m_width - toastW - 20.0f * s;
-        y = 55.0f * s;
+    const float height = static_cast<float>(m_height);
+    auto prepare = [&](size_t index, const std::wstring& text, float left, float right, OSDMark mark) {
+        if (text.empty()) return;
+        const float margin = std::min(12.0f * s, (right - left) * 0.04f);
+        const float available = right - left - 2.0f * margin;
+        if (available < 20.0f * s) return;
+        const float padX = std::min(22.0f * s, available * 0.12f);
+        const float padY = std::min(11.0f * s, height * 0.08f);
+        if (available < 136.0f * s) mark = OSDMark::None;
+        const float markWidth = mark == OSDMark::None ? 0.0f : 28.0f * s;
+        const float maxWidth = std::min(800.0f * s, available - 2.0f * padX - markWidth);
+        const float maxHeight = std::min(160.0f * s, height - 2.0f * padY);
+
+        auto& toast = result.toasts[index];
+        const auto length = static_cast<UINT32>(text.size());
+        if (FAILED(m_dwriteFactory->CreateTextLayout(text.data(), length, m_osdFormat.Get(),
+                                                   maxWidth, maxHeight, &toast.layout))) return;
+        // The 14 DIP format is shared with crop controls. Enlarge only this layout.
+        toast.layout->SetFontSize(16.0f * s, DWRITE_TEXT_RANGE{0, length});
+        toast.layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        DWRITE_TEXT_METRICS metrics{};
+        toast.layout->GetMetrics(&metrics);
+        if (metrics.height > maxHeight) {
+            ComPtr<IDWriteInlineObject> ellipsis;
+            DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+            if (SUCCEEDED(m_dwriteFactory->CreateEllipsisTrimmingSign(toast.layout.Get(), &ellipsis))) {
+                toast.layout->SetTrimming(&trim, ellipsis.Get());
+                toast.layout->GetMetrics(&metrics);
+            }
+        }
+
+        const float textHeight = std::min(metrics.height, maxHeight);
+        const float w = std::min(available, std::ceil(metrics.width) + markWidth + 2.0f * padX);
+        const float h = std::min(height, std::max(46.0f * s, textHeight + 2.0f * padY));
+        const float x = m_osdPos == OSDPosition::TopRight ?
+            std::max(left + margin, right - w - 20.0f * s) : (left + right - w) * 0.5f;
+        const float y = m_osdPos == OSDPosition::Bottom ?
+            height - h - std::min(80.0f * s, (height - h) * 0.5f) :
+            std::min((m_osdPos == OSDPosition::TopRight ? 60.0f : 40.0f) * s, (height - h) * 0.5f);
+        toast.bounds = D2D1::RectF(x, y, x + w, y + h);
+        toast.origin = D2D1::Point2F(x + (w + markWidth - maxWidth) * 0.5f, y + (h - textHeight) * 0.5f);
+        toast.mark = mark;
+
+        // Cover the measured panel, rim and three shadow sigmas in both panes.
+        const float bleed = 40.0f * std::max(1.0f, s);
+        const RECT bounds{static_cast<LONG>(std::max(0.0f, x - bleed)),
+                          static_cast<LONG>(std::max(0.0f, y - bleed)),
+                          static_cast<LONG>(std::min<float>(m_width, std::ceil(x + w + bleed))),
+                          static_cast<LONG>(std::min(height, std::ceil(y + h + bleed)))};
+        UnionRect(&result.dirty, &result.dirty, &bounds);
+    };
+    if (m_isCompareOSD) {
+        int pane = 0;
+        float split = 0.5f;
+        bool wipe = false;
+        GetCompareIndicatorState(pane, split, wipe);
+        const float divider = m_width * std::clamp(split, 0.0f, 1.0f);
+        prepare(0, m_osdTextLeft, 0.0f, divider, OSDMark::None);
+        prepare(1, m_osdTextRight, divider, static_cast<float>(m_width), OSDMark::None);
     } else {
-        y = m_height - toastH - 100.0f * s; // Bottom offset
+        prepare(0, m_osdText, 0.0f, static_cast<float>(m_width), m_osdMark);
     }
-    
-    // Expand margin
-    const float MARGIN = 10.0f * s;
-    x = std::max(0.0f, x - MARGIN);
-    y = std::max(0.0f, y - MARGIN);
-    float right = std::min((float)m_width, x + toastW + MARGIN * 2);
-    float bottom = std::min((float)m_height, y + toastH + MARGIN * 2);
-    
-    // Merge with previous frame rect (to clear old position)
-    if (m_lastOSDRect.right > 0) {
-        x = std::min(x, m_lastOSDRect.left);
-        y = std::min(y, m_lastOSDRect.top);
-        right = std::max(right, m_lastOSDRect.right);
-        bottom = std::max(bottom, m_lastOSDRect.bottom);
-    }
-    
-    // Save current rect
-    m_lastOSDRect = D2D1::RectF(x, y, right, bottom);
-    
-    return RECT{ (LONG)x, (LONG)y, (LONG)right, (LONG)bottom };
+    return result;
 }
 
 void UIRenderer::EnsureTextFormats() {
@@ -709,6 +742,7 @@ void UIRenderer::OnResize(UINT width, UINT height) {
     
     m_width = width;
     m_height = height;
+    m_lastOSDRect = {};
     
     if (m_compEngine && width > 0 && height > 0) {
         m_compEngine->Resize(width, height);
@@ -718,23 +752,29 @@ void UIRenderer::OnResize(UINT width, UINT height) {
     
     MarkStaticDirty();
     MarkDynamicDirty();
-    MarkGalleryDirty();
+    // A full transparent clear covers the allocation, including future
+    // sizes. Clear again after reallocation or when hiding a visible strip.
+    if (g_gallery.IsVisible() || !m_compEngine || !m_compEngine->IsGallerySurfaceClear())
+        MarkGalleryDirty();
 }
 // ============================================================================
 // Main Render Entry Point
 // ============================================================================
 
-bool UIRenderer::RenderAll(HWND hwnd, float deltaTime) {
+bool UIRenderer::RenderAll(HWND hwnd) {
     if (!m_compEngine || !m_compEngine->IsInitialized()) return false;
     
     bool rendered = false;
     
     EnsureTextFormats();
     
-    // [v6.0.8.2] Animation Updates (Must run even if layers aren't dirty yet to drive animation flags)
-    // Crop can start via keyboard while a gallery dwell is pending.
-    if (g_cropState.IsActive) g_gallery.SetHoveringHotspot(false);
-    g_gallery.Update(deltaTime, hwnd);
+    // Input, thumbnail and resize paints must not advance animation time.
+    const bool fade = g_gallery.CanCompositeFade();
+    const bool composited = m_compEngine->SetGalleryOpacity(fade ? g_gallery.GetOpacity() : 1.0f,
+                                                            fade ? &g_gallery.Fade() : nullptr);
+    g_gallery.SetCompositedFade(composited, m_compEngine->HasGalleryAnimation());
+    if ((g_gallery.IsVisible() && (m_isGalleryDirty || g_gallery.NeedsNavSync())) || g_gallery.IsHoveringHotspot())
+        g_gallery.Wake();
 
     // Note: Dirty flags are now managed by RequestRepaint() system.
     // DO NOT add auto-dirty checks here - they can block initial rendering.
@@ -757,8 +797,9 @@ bool UIRenderer::RenderAll(HWND hwnd, float deltaTime) {
     if (m_isGalleryDirty) {
         ID2D1DeviceContext* dc = m_compEngine->BeginLayerUpdate(UILayer::Gallery, nullptr);
         if (dc) {
-            RenderGalleryLayer(dc);
-            m_compEngine->EndLayerUpdate(UILayer::Gallery);
+            const bool visible = g_gallery.IsVisible();
+            if (visible) RenderGalleryLayer(dc);
+            m_compEngine->EndLayerUpdate(UILayer::Gallery, !visible);
             m_isGalleryDirty = false;
             rendered = true;
         }
@@ -767,19 +808,21 @@ bool UIRenderer::RenderAll(HWND hwnd, float deltaTime) {
     // ===== Dynamic Layer (Topmost, High Freq) =====
     if (m_isDynamicDirty) {
         // Smart Dirty Rects: Only use local updates when OSD changes
-        bool useOSDDirtyRect = m_osdDirty && !m_dynamicFullDirty && !m_tooltipDirty && !AppContext::GetInstance().Loupe.active && !m_borderGlowActive;
+        bool useOSDDirtyRect = !m_showDebugHUD && m_osdDirty && !m_dynamicFullDirty && !m_tooltipDirty && !AppContext::GetInstance().Loupe.active && !m_borderGlowActive;
         
         if (useOSDDirtyRect && m_osdOpacity > 0.01f) {
-            // Only OSD needs update - use Dirty Rects
-            RECT osdRect = CalculateOSDDirtyRect();
-            ID2D1DeviceContext* dc = m_compEngine->BeginLayerUpdate(UILayer::Dynamic, &osdRect);
+            const auto layout = LayoutOSD();
+            RECT dirty{};
+            UnionRect(&dirty, &layout.dirty, &m_lastOSDRect);
+            ID2D1DeviceContext* dc = m_compEngine->BeginLayerUpdate(UILayer::Dynamic, IsRectEmpty(&dirty) ? nullptr : &dirty);
             if (dc) {
-                // Create brushes
-                ComPtr<ID2D1SolidColorBrush> whiteBrush;
-                dc->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), &whiteBrush);
-                m_whiteBrush = whiteBrush;
-                
-                DrawOSD(dc, hwnd); // Local draw
+                // DirectComposition returns the atlas origin of the update rectangle.
+                D2D1_MATRIX_3X2_F transform{};
+                dc->GetTransform(&transform);
+                transform._31 -= dirty.left;
+                transform._32 -= dirty.top;
+                dc->SetTransform(transform);
+                DrawOSD(dc, layout);
                 m_compEngine->EndLayerUpdate(UILayer::Dynamic);
                 rendered = true;
             }
@@ -805,14 +848,8 @@ bool UIRenderer::RenderAll(HWND hwnd, float deltaTime) {
     const bool wantMarquee =
         (m_marqueeStaticActive && (g_settingsOverlay.IsVisible() || QuickView::ExportPanel::GetInstance().IsVisible())) ||
         (m_marqueeDynamicActive && AppContext::GetInstance().Dialog.IsVisible);
-    if (wantMarquee && !m_marqueeTimerActive) {
-        ::SetTimer(hwnd, 3003, 33, nullptr);
-        m_marqueeTimerActive = true;
-    } else if (!wantMarquee && m_marqueeTimerActive) {
-        ::KillTimer(hwnd, 3003);
-        m_marqueeTimerActive = false;
-    }
-    
+    QuickView::frameClock.Set(QuickView::MotionTrack::Marquee, wantMarquee);
+
     return rendered;
 }
 
@@ -822,11 +859,8 @@ bool UIRenderer::RenderAll(HWND hwnd, float deltaTime) {
 
 void UIRenderer::RenderStaticLayer(ID2D1DeviceContext* dc, HWND hwnd) {
     // Create brushes (each layer has a separate context and needs separate creation)
-    // [Fix] Clear surface before drawing to prevent "ghosting" of previous state (e.g. pinned vs unpinned background)
-    dc->Clear(D2D1::ColorF(0, 0, 0, 0));
+    // BeginLayerUpdate already clears the static surface.
 
-    // [Geek Glass] Initialize lazily here (we have valid context on the UI static layer)
-    m_geekGlass.InitializeResources(dc);
     const auto& themePal = QuickView::UI::Theme::GetThemePalette();
     ComPtr<ID2D1SolidColorBrush> whiteBrush, blackBrush, accentBrush;
     dc->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), &whiteBrush);
@@ -881,7 +915,10 @@ void UIRenderer::RenderStaticLayer(ID2D1DeviceContext* dc, HWND hwnd) {
     // Toolbar (Hidden if full grid gallery, settings, or help is open; remains visible for filmstrip)
     if (g_toolbar.IsVisible() && !isAnyOverlayActive) {
         g_toolbar.SetGeekGlassData(m_bgCommandList.Get(), m_compEngine ? m_compEngine->GetScreenTransform() : D2D1::Matrix3x2F::Identity());
-        g_toolbar.Render(dc);
+        g_toolbar.Render(dc, g_toolbar.HasPreview() ? GetWindowControlsWidth() : 0.f);
+        // A late thumbnail can start dissolving after the pointer and the
+        // hover transition have both stopped. Wake the same display clock.
+        if (g_toolbar.IsAnimating()) QuickView::frameClock.Set(QuickView::MotionTrack::Toolbar);
     }
 
     // ExportPanel (Save As Panel - Rendered on top of overlay mask and toolbar)
@@ -1283,7 +1320,7 @@ void UIRenderer::RenderDynamicLayer(ID2D1DeviceContext* dc, HWND hwnd) {
     DrawBorderIndicators(dc, hwnd);
 
     // OSD
-    DrawOSD(dc, hwnd);
+    DrawOSD(dc, LayoutOSD());
 
     // [Loupe] press-and-hold magnifier (drawn above OSD, below dialogs)
     DrawLoupe(dc, hwnd);
@@ -1456,264 +1493,95 @@ void UIRenderer::RenderGalleryLayer(ID2D1DeviceContext* dc) {
 // Drawing Functions
 // ============================================================================
 
-void UIRenderer::DrawOSD(ID2D1DeviceContext* dc, HWND hwnd) {
-    if (m_osdOpacity <= 0.01f) return;
-    const float s = m_uiScale;
-    // Background brushes
-    ComPtr<ID2D1SolidColorBrush> bgBrush, textBrush;
-    // Directly map GlassOsdOpacity (0-100%) to OSD background alpha in traditional mode.
-    float osdAlpha = (g_config.GlassOsdOpacity / 100.0f) * m_osdOpacity;
-    D2D1_COLOR_F bgColor = IsLightThemeActive() ? D2D1::ColorF(0.95f, 0.95f, 0.97f, osdAlpha) : D2D1::ColorF(0.08f, 0.08f, 0.10f, osdAlpha);
-    dc->CreateSolidColorBrush(bgColor, &bgBrush);
-    
-    // [Fix] Theme-aware OSD Text: Automatically flip White text to Dark Grey in Light Mode
-    D2D1_COLOR_F finalOsdColor = m_osdColor;
-    if (IsLightThemeActive()) {
-        float luminance = m_osdColor.r * 0.299f + m_osdColor.g * 0.587f + m_osdColor.b * 0.114f;
-        if (luminance > 0.6f) { // If original is light (like the default White)
-            finalOsdColor = D2D1::ColorF(0.12f, 0.12f, 0.12f, 1.0f);
-        }
-    }
-    
-    D2D1_COLOR_F textColor = finalOsdColor;
-    textColor.a *= m_osdOpacity;
-    dc->CreateSolidColorBrush(textColor, &textBrush);
-
-    if (m_isCompareOSD) {
-        // --- DUAL OSD FOR COMPARE MODE ---
-        int pane = 0; float splitRatio = 0.5f; bool isWipe = false;
-        GetCompareIndicatorState(pane, splitRatio, isWipe);
-        float splitX = m_width * splitRatio;
-
-        auto drawSingleOSD = [&](const std::wstring& text, float centerX, float centerY, int index) {
-            if (text.empty()) return;
-            ComPtr<IDWriteTextLayout> layout;
-            m_dwriteFactory->CreateTextLayout(text.c_str(), (UINT32)text.length(), m_osdFormat.Get(), 1000.0f*s, 100.0f*s, &layout);
-            if (!layout) return;
-
-            if (text.find(L'\u2605') != std::wstring::npos) {
-                ComPtr<ID2D1SolidColorBrush> starAccentBrush;
-                const auto& tp = QuickView::UI::Theme::GetThemePalette();
-                D2D1_COLOR_F accentClr = D2D1::ColorF(tp.accentText.r, tp.accentText.g, tp.accentText.b, m_osdOpacity);
-                dc->CreateSolidColorBrush(accentClr, &starAccentBrush);
-                ApplyStarAccent(layout.Get(), text, starAccentBrush.Get());
-            }
-
-            DWRITE_TEXT_METRICS tm; layout->GetMetrics(&tm);
-            float padV = 8.0f * s;
-            float th = tm.height + padV * 2.0f;
-            float pillRadius = th * 0.5f;
-            float padH = std::max(20.0f * s, th * 0.55f);
-            float tw = tm.width + padH * 2.0f;
-            D2D1_RECT_F r = D2D1::RectF(centerX - tw/2, centerY - th/2, centerX + tw/2, centerY + th/2);
-            
-            bool glassDrawn = false;
-            if (m_bgCommandList) {
-                char buf[32];
-                sprintf_s(buf, "OSD_%d", index);
-                std::string key = buf;
-                auto& geekGlass = GetGlassEngine(key);
-                geekGlass.InitializeResources(dc);
-                QuickView::UI::GeekGlass::GeekGlassConfig config;
-                config.theme = IsLightThemeActive() ? QuickView::UI::GeekGlass::ThemeMode::Light : QuickView::UI::GeekGlass::ThemeMode::Dark;
-                config.panelBounds = r;
-                config.cornerRadius = pillRadius;
-                config.enableGeekGlass = g_config.EnableGeekGlass;
-                config.tintProfile = g_config.GlassTintProfile;
-                config.customTintColor = D2D1::ColorF(g_config.GlassCustomTintR, g_config.GlassCustomTintG, g_config.GlassCustomTintB, g_config.GlassTintAlpha);
-                config.tintAlpha = g_config.GlassTintAlpha;
-                config.specularOpacity = g_config.GlassSpecularOpacity;
-                config.blurStandardDeviation = g_config.GlassBlurSigma * s;
-                config.shadowOpacity = g_config.GlassShadowOpacity;
-                config.opacity = g_config.GlassOsdOpacity / 100.0f;
-                
-                if (g_config.EnableGeekGlass) {
-                    // Compensate shadow intensity to remain invariant to concentration balancing
-                    // but maintain consistency with the OSD Density scaling used in other windows.
-                    float density = g_config.GlassOsdOpacity / 100.0f;
-                    config.shadowOpacity = g_config.GlassShadowOpacity * density;
-
-                    config.pBackgroundCommandList = m_bgCommandList.Get();
-                    config.backgroundTransform = m_compEngine ? m_compEngine->GetScreenTransform() : D2D1::Matrix3x2F::Identity();
-                    
-                    // Draw blurred background first
-                    geekGlass.DrawGeekGlassPanel(dc, config);
-
-                    // Material Booster Layer (Theme-Aware and Full Range) - Draw on top of blurred background
-                    ComPtr<ID2D1SolidColorBrush> boosterBrush;
-                    bool isLight = (config.theme == QuickView::UI::GeekGlass::ThemeMode::Light);
-                    D2D1_COLOR_F fillerBase = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f);
-                    float baseAlpha = (g_config.GlassOsdOpacity / 100.0f);
-                    D2D1_COLOR_F boosterColor = D2D1::ColorF(fillerBase.r, fillerBase.g, fillerBase.b, baseAlpha);
-                    dc->CreateSolidColorBrush(boosterColor, &boosterBrush);
-                    dc->FillRoundedRectangle(D2D1::RoundedRect(r, pillRadius, pillRadius), boosterBrush.Get());
-                    
-                    // Draw reflections and borders last
-                    geekGlass.DrawGeekGlassToppings(dc, config);
-                    glassDrawn = true;
-                }
-            }
-
-            if (!glassDrawn) {
-                dc->FillRoundedRectangle(D2D1::RoundedRect(r, pillRadius, pillRadius), bgBrush.Get());
-            }
-            dc->DrawTextLayout(D2D1::Point2F(r.left + padH, r.top + padV), layout.Get(), textBrush.Get());
-        };
-
-        float centerYVal = m_height - 100.0f * s;
-        drawSingleOSD(m_osdTextLeft, splitX * 0.5f, centerYVal, 0);
-        drawSingleOSD(m_osdTextRight, splitX + (m_width - splitX) * 0.5f, centerYVal, 1);
-        return;
-    }
-
-    if (m_osdText.empty()) return;
-
-    // Keep status artwork independent of localized messages and file names.
-    const auto mark = m_osdMark == OSDMark::Success ? Icons::Check :
-        (m_osdMark == OSDMark::Failure ? Icons::Close : nullptr);
-    const float markWidth = mark ? 22.0f * s : 0.0f;
-    float paddingV = 10.0f * s;
-    
-    ComPtr<IDWriteTextLayout> textLayout;
-    if (m_osdFormat && m_dwriteFactory) {
-        m_dwriteFactory->CreateTextLayout(
-            m_osdText.c_str(), (UINT32)m_osdText.length(),
-            m_osdFormat.Get(), 2000.0f * s, 120.0f * s, &textLayout
-        );
-    }
-    if (textLayout && m_osdText.find(L'\u2605') != std::wstring::npos) {
-        ComPtr<ID2D1SolidColorBrush> starAccentBrush;
-        const auto& tp = QuickView::UI::Theme::GetThemePalette();
-        D2D1_COLOR_F accentClr = D2D1::ColorF(tp.accentText.r, tp.accentText.g, tp.accentText.b, m_osdOpacity);
-        dc->CreateSolidColorBrush(accentClr, &starAccentBrush);
-        ApplyStarAccent(textLayout.Get(), m_osdText, starAccentBrush.Get());
-    }
-    
-    float toastW = 300.0f * s, toastH = 50.0f * s;
-    float paddingH = 24.0f * s;
-    if (textLayout) {
-        DWRITE_TEXT_METRICS metrics;
-        textLayout->GetMetrics(&metrics);
-        toastH = metrics.height + paddingV * 2.0f;
-        paddingH = std::max(24.0f * s, toastH * 0.55f);
-        toastW = metrics.width + paddingH * 2.0f + markWidth;
-    }
-
-    float pillRadius = toastH * 0.5f;
-
-    // Calculate Window Width/Height for alignment
-    RECT rc; GetClientRect(hwnd, &rc);
-    float winW = (float)(rc.right - rc.left);
-
-    float x = 0, y = 0;
-    if (m_osdPos == OSDPosition::Bottom) {
-        x = (winW - toastW) / 2.0f;
-        y = (float)m_height - toastH - 80.0f * s;
-    } else if (m_osdPos == OSDPosition::TopRight) {
-        x = winW - toastW - 20.0f * s;
-        y = 60.0f * s;
-    } else {
-        x = (winW - toastW) / 2.0f;
-        y = 40.0f * s;
-    }
-
-    D2D1_RECT_F bgRect = D2D1::RectF(x, y, x + toastW, y + toastH);
-    bool glassDrawnMain = false;
-    
-    if (m_bgCommandList) {
-        auto& geekGlass = GetGlassEngine("OSD_0");
-        geekGlass.InitializeResources(dc);
-        QuickView::UI::GeekGlass::GeekGlassConfig config;
-        config.theme = IsLightThemeActive() ? QuickView::UI::GeekGlass::ThemeMode::Light : QuickView::UI::GeekGlass::ThemeMode::Dark;
-        config.panelBounds = bgRect;
-        config.cornerRadius = pillRadius;
-        config.enableGeekGlass = g_config.EnableGeekGlass;
-        config.tintProfile = g_config.GlassTintProfile;
-        config.customTintColor = D2D1::ColorF(g_config.GlassCustomTintR, g_config.GlassCustomTintG, g_config.GlassCustomTintB, g_config.GlassTintAlpha);
-        config.tintAlpha = g_config.GlassTintAlpha;
-        config.specularOpacity = g_config.GlassSpecularOpacity;
-        config.blurStandardDeviation = g_config.GlassBlurSigma * s;
-        config.shadowOpacity = g_config.GlassShadowOpacity;
-        config.opacity = g_config.GlassOsdOpacity / 100.0f;
-
-        if (g_config.EnableGeekGlass) {
-            // Compensate shadow intensity to remain invariant to concentration balancing
-            // but maintain consistency with the OSD Density scaling used in other windows.
-            float density = g_config.GlassOsdOpacity / 100.0f;
-            config.shadowOpacity = g_config.GlassShadowOpacity * density;
-
-            config.pBackgroundCommandList = m_bgCommandList.Get();
-            config.backgroundTransform = m_compEngine ? m_compEngine->GetScreenTransform() : D2D1::Matrix3x2F::Identity();
-            
-            // Draw blurred background first
-            geekGlass.DrawGeekGlassPanel(dc, config);
-
-            // Material Booster Layer (Theme-Aware and Full Range) - Draw on top of blurred background
-            ComPtr<ID2D1SolidColorBrush> boosterBrush;
-            bool isLight = (config.theme == QuickView::UI::GeekGlass::ThemeMode::Light);
-            D2D1_COLOR_F fillerBase = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f);
-            float baseAlpha = (g_config.GlassOsdOpacity / 100.0f);
-            D2D1_COLOR_F boosterColor = D2D1::ColorF(fillerBase.r, fillerBase.g, fillerBase.b, baseAlpha);
-            dc->CreateSolidColorBrush(boosterColor, &boosterBrush);
-            dc->FillRoundedRectangle(D2D1::RoundedRect(bgRect, pillRadius, pillRadius), boosterBrush.Get());
-
-            // Draw reflections and borders last
-            geekGlass.DrawGeekGlassToppings(dc, config);
-            glassDrawnMain = true;
-        }
-    }
-
-    if (!glassDrawnMain) {
-        dc->FillRoundedRectangle(D2D1::RoundedRect(bgRect, pillRadius, pillRadius), bgBrush.Get());
-    }
-    
-    if (textLayout && textBrush) {
-        if (mark) {
-            const auto slot = D2D1::RectF(x + paddingH, y, x + paddingH + 18.0f * s, y + toastH);
-            QuickView::UI::GeekIconRenderer::DrawCentered(dc, mark, slot, 18.0f * s, textBrush.Get());
-        }
-        dc->DrawTextLayout(D2D1::Point2F(x + paddingH + markWidth, y + paddingV), textLayout.Get(), textBrush.Get());
-    }
-
-    // [Glow Progress Underline] Inset 2px luminous sleek progress bar at the bottom inner edge of OSD pill
-    if (m_osdProgress >= 0.0f) {
-        float p = std::clamp(m_osdProgress, 0.0f, 1.0f);
-        float trackInsetH = std::max(16.0f * s, pillRadius * 0.75f);
-        float trackLeft = x + trackInsetH;
-        float trackRight = x + toastW - trackInsetH;
-        float trackW = trackRight - trackLeft;
-        float barH = 2.0f * s;
-        float barY = y + toastH - barH - 3.5f * s;
-
-        if (trackW > 0.0f) {
-            // Track rail (Subtle dark background)
-            D2D1_RECT_F railRect = D2D1::RectF(trackLeft, barY, trackRight, barY + barH);
-            ComPtr<ID2D1SolidColorBrush> railBrush;
-            dc->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.25f * m_osdOpacity), &railBrush);
-            dc->FillRoundedRectangle(D2D1::RoundedRect(railRect, barH * 0.5f, barH * 0.5f), railBrush.Get());
-
-            // Active progress fill with theme-accent luminous glow
-            float fillRight = trackLeft + trackW * p;
-            if (fillRight > trackLeft + 1.0f) {
-                D2D1_RECT_F fillRect = D2D1::RectF(trackLeft, barY, fillRight, barY + barH);
-                D2D1_RECT_F glowRect = D2D1::RectF(trackLeft, barY - 1.0f * s, fillRight, barY + barH + 1.0f * s);
-
-                const auto& tp = QuickView::UI::Theme::GetThemePalette();
-                ComPtr<ID2D1SolidColorBrush> workBrush;
-                D2D1_COLOR_F glowColor = D2D1::ColorF(tp.accentGlow.r, tp.accentGlow.g, tp.accentGlow.b, 0.40f * m_osdOpacity);
-                D2D1_COLOR_F barColor  = D2D1::ColorF(tp.accentFill.r, tp.accentFill.g, tp.accentFill.b, 0.95f * m_osdOpacity);
-
-                dc->CreateSolidColorBrush(glowColor, &workBrush);
-                if (workBrush) {
-                    dc->FillRoundedRectangle(D2D1::RoundedRect(glowRect, (barH + 2.0f * s) * 0.5f, (barH + 2.0f * s) * 0.5f), workBrush.Get());
-                    workBrush->SetColor(barColor);
-                    dc->FillRoundedRectangle(D2D1::RoundedRect(fillRect, barH * 0.5f, barH * 0.5f), workBrush.Get());
-                }
-            }
-        }
-    }
+Glass::GeekGlassConfig UIRenderer::PanelGlass(D2D1_RECT_F bounds, float radius, Glass::Surface surface) const {
+    auto config = Glass::GetGlobalThemeConfig(surface, bounds, radius, m_uiScale);
+    config.pBackgroundCommandList = m_bgCommandList.Get();
+    if (m_compEngine) config.backgroundTransform = m_compEngine->GetScreenTransform();
+    return config;
 }
 
+void UIRenderer::DrawOSD(ID2D1DeviceContext* dc, const OSDLayout& layout) {
+    m_lastOSDRect = layout.dirty;
+    if (IsRectEmpty(&layout.dirty)) return;
+    const auto& tp = QuickView::UI::Theme::GetThemePalette();
+    const float s = m_uiScale;
+    const bool normal = m_osdColor.r == 1.0f && m_osdColor.g == 1.0f && m_osdColor.b == 1.0f;
+
+    for (size_t i = 0; i < layout.toasts.size(); ++i) {
+        const auto& toast = layout.toasts[i];
+        if (!toast.layout) continue;
+        const auto& rect = toast.bounds;
+        const float radius = std::min({24.0f * s, (rect.bottom - rect.top) * 0.5f, (rect.right - rect.left) * 0.5f});
+        auto glass = PanelGlass(rect, radius, Glass::Surface::Toast);
+        glass.visibility = m_osdOpacity;
+        glass.strokeWeight = std::max(1.0f, s);
+        GetGlassEngine(i == 0 ? "OSD_0" : "OSD_1").DrawGeekGlassPanel(dc, glass);
+
+        const auto surface = Glass::GetSurfaceColor(glass);
+        const auto ink = normal ? tp.text : Glass::ReadableInk(tp, surface, m_osdColor);
+        ComPtr<ID2D1SolidColorBrush> brush;
+        if (FAILED(dc->CreateSolidColorBrush(ink, &brush))) continue;
+        brush->SetOpacity(m_osdOpacity);
+        const auto& text = m_isCompareOSD ? (i == 0 ? m_osdTextLeft : m_osdTextRight) : m_osdText;
+        if (text.find(L'\u2605') != std::wstring::npos) {
+            ComPtr<ID2D1SolidColorBrush> starBrush;
+            if (SUCCEEDED(dc->CreateSolidColorBrush(Glass::ReadableInk(tp, surface, tp.accentText), &starBrush))) {
+                starBrush->SetOpacity(m_osdOpacity);
+                ApplyStarAccent(toast.layout.Get(), text, starBrush.Get());
+            }
+        }
+
+        // The mark is supplied by the command, never inferred from a translated string.
+        if (toast.mark != OSDMark::None) {
+            const bool first = toast.mark == OSDMark::FirstImage;
+            const bool boundary = first || toast.mark == OSDMark::LastImage;
+            const bool success = toast.mark == OSDMark::Success;
+            const auto icon = boundary ? (first ? Icons::ChevronLeft : Icons::Chevron) :
+                                         (success ? Icons::Check : Icons::Close);
+            const auto color = boundary ? tp.accentText : (success ? tp.success : tp.error);
+            brush->SetColor(Glass::ReadableInk(tp, surface, color, 3.5f));
+            const float cy = (rect.top + rect.bottom) * 0.5f;
+            const float cx = rect.left + std::min(22.0f * s, (rect.right - rect.left) * 0.12f) + 10.0f * s;
+            const float side = 22.0f * s;
+            const float iconX = cx + (boundary ? (first ? 2.0f : -2.0f) * s : 0.0f);
+            const auto slot = D2D1::RectF(iconX - side * 0.5f, rect.top, iconX + side * 0.5f, rect.bottom);
+            QuickView::UI::GeekIconRenderer::DrawCentered(dc, icon, slot, side, brush.Get());
+            if (boundary) {
+                const float barX = cx + (first ? -7.0f : 7.0f) * s;
+                const auto bar = D2D1::RectF(barX - s, cy - 8.0f * s, barX + s, cy + 8.0f * s);
+                dc->FillRoundedRectangle(D2D1::RoundedRect(bar, s, s), brush.Get());
+            }
+            brush->SetColor(ink);
+        }
+        dc->DrawTextLayout(toast.origin, toast.layout.Get(), brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+
+    if (m_isCompareOSD || m_osdProgress < 0.0f) return;
+    const auto& bounds = layout.toasts[0].bounds;
+    const float x = bounds.left, y = bounds.top;
+    const float toastW = bounds.right - x, toastH = bounds.bottom - y;
+    const float pillRadius = std::min(24.0f * s, toastH * 0.5f);
+    // Active tasks retain their inset progress bar.
+    const float inset = std::max(16.0f * s, pillRadius * 0.75f);
+    const float trackWidth = toastW - 2.0f * inset;
+    if (trackWidth <= 0.0f) return;
+    const auto rail = D2D1::RectF(x + inset, y + toastH - 5.5f * s, bounds.right - inset, bounds.bottom - 3.5f * s);
+    ComPtr<ID2D1SolidColorBrush> bar;
+    if (FAILED(dc->CreateSolidColorBrush(tp.text, &bar))) return;
+    bar->SetOpacity(0.23f * m_osdOpacity);
+    dc->FillRoundedRectangle(D2D1::RoundedRect(rail, s, s), bar.Get());
+
+    const float filled = trackWidth * std::clamp(m_osdProgress, 0.0f, 1.0f);
+    if (filled <= 1.0f) return;
+    const auto fill = D2D1::RectF(rail.left, rail.top, rail.left + filled, rail.bottom);
+    const auto glow = D2D1::RectF(fill.left, fill.top - s, fill.right, fill.bottom + s);
+    bar->SetColor(tp.accentGlow);
+    bar->SetOpacity(0.40f * m_osdOpacity);
+    dc->FillRoundedRectangle(D2D1::RoundedRect(glow, 2.0f * s, 2.0f * s), bar.Get());
+    bar->SetColor(Glass::ReadableInk(tp, Glass::GetSurfaceColor(Glass::Surface::Toast), tp.accentFill, 3.5f));
+    bar->SetOpacity(m_osdOpacity);
+    dc->FillRoundedRectangle(D2D1::RoundedRect(fill, s, s), bar.Get());
+}
 
 void UIRenderer::DrawDecodingStatus(ID2D1DeviceContext* dc, HWND hwnd) {
     const int totalTiles = (m_telemetry.tileCount > 0) ? m_telemetry.tileCount : 0;
@@ -1742,7 +1610,7 @@ void UIRenderer::DrawDecodingStatus(ID2D1DeviceContext* dc, HWND hwnd) {
     }
 
 
-    const DWORD now = GetTickCount();
+    const double now = QuickView::Motion::Now() * 1000.0;
     if (m_decodeWasActive && !decodingActive) {
         m_decodeFinishTime = now;
         m_decodeDisplayedProgress = 1.0f;
@@ -1767,7 +1635,7 @@ void UIRenderer::DrawDecodingStatus(ID2D1DeviceContext* dc, HWND hwnd) {
             m_decodeDisplayedProgress = 0.0f;
         }
     } else if (m_decodeFinishTime != 0) {
-        const DWORD elapsed = now - m_decodeFinishTime;
+        const double elapsed = now - m_decodeFinishTime;
         if (elapsed >= 500) {
             m_decodeFinishTime = 0;
             m_decodeDisplayedProgress = 0.0f;
@@ -1824,11 +1692,11 @@ void UIRenderer::DrawDecodingStatus(ID2D1DeviceContext* dc, HWND hwnd) {
 
     if (alpha > 0.0f && scanningMode && workBrush) {
         // Electric-arc flow: wall-clock progression independent of paint cadence.
-        const uint64_t nowMs = ::GetTickCount64();
+        const double nowMs = now;
         if (m_decodeLastScanTickMs == 0 || nowMs <= m_decodeLastScanTickMs) {
             m_decodeLastScanTickMs = nowMs;
         } else {
-            const uint64_t dtMs = (std::min<uint64_t>)(nowMs - m_decodeLastScanTickMs, 100ull);
+            const double dtMs = (std::min)(nowMs - m_decodeLastScanTickMs, 100.0);
             m_decodeLastScanTickMs = nowMs;
             m_decodeScanPhase += static_cast<float>(dtMs) * 0.00055f;
             if (m_decodeScanPhase >= 1.0f) m_decodeScanPhase -= std::floor(m_decodeScanPhase);
@@ -1865,7 +1733,7 @@ void UIRenderer::DrawDecodingStatus(ID2D1DeviceContext* dc, HWND hwnd) {
         DrawArcSegment(xHead + packetW * 0.02f, xHead + packetW * 0.44f, 0.96f, 0.30f);
 
         // Spark fragment near head for "arc" feel.
-        float sparkOffset = sinf((float)now * 0.006f) * packetW * 0.08f;
+        float sparkOffset = static_cast<float>(std::sin(now * 0.006)) * packetW * 0.08f;
         DrawArcSegment(xHead + packetW * 0.46f + sparkOffset, xHead + packetW * 0.56f + sparkOffset, 0.98f, 0.34f);
     } else if (alpha > 0.0f && workBrush) {
         float fillW = progress * drawW;
@@ -1878,7 +1746,7 @@ void UIRenderer::DrawDecodingStatus(ID2D1DeviceContext* dc, HWND hwnd) {
 
         float flashBoost = 0.0f;
         if (finishingMode) {
-            DWORD elapsed = now - m_decodeFinishTime;
+            double elapsed = now - m_decodeFinishTime;
             if (elapsed < 120) {
                 float t = (float)elapsed / 120.0f;
                 flashBoost = (1.0f - t) * 0.30f;
@@ -2107,49 +1975,8 @@ void UIRenderer::DrawWindowControls(ID2D1DeviceContext* dc, HWND hwnd) {
     }
 
     bool isLight = IsLightThemeActive();
-    if (m_bgCommandList) {
-        auto& geekGlass = GetGlassEngine("WindowControls");
-        geekGlass.InitializeResources(dc);
-        QuickView::UI::GeekGlass::GeekGlassConfig config;
-        config.theme = isLight ? QuickView::UI::GeekGlass::ThemeMode::Light : QuickView::UI::GeekGlass::ThemeMode::Dark;
-        config.panelBounds = capsuleRect;
-        config.cornerRadius = cornerRadius;
-        config.enableGeekGlass = g_config.EnableGeekGlass;
-        config.tintProfile = g_config.GlassTintProfile;
-        config.customTintColor = D2D1::ColorF(g_config.GlassCustomTintR, g_config.GlassCustomTintG, g_config.GlassCustomTintB, g_config.GlassTintAlpha);
-        config.tintAlpha = g_config.GlassTintAlpha;
-        config.specularOpacity = g_config.GlassSpecularOpacity;
-        config.blurStandardDeviation = g_config.GlassBlurSigma * s;
-        config.opacity = g_config.GlassPanelsOpacity / 100.0f;
-        if (g_config.EnableGeekGlass) {
-            config.opacity = g_config.GlassPanelsOpacity / 100.0f;
-        }
-        config.strokeWeight = g_config.GetVectorStrokeWeight();
-        config.shadowOpacity = g_config.GlassShadowOpacity;
-        config.pBackgroundCommandList = m_bgCommandList.Get();
-        config.backgroundTransform = m_compEngine ? m_compEngine->GetScreenTransform() : D2D1::Matrix3x2F::Identity();
-        
-        geekGlass.DrawGeekGlassPanel(dc, config);
+    GetGlassEngine("WindowControls").DrawGeekGlassPanel(dc, PanelGlass(capsuleRect, cornerRadius));
 
-        // [Material Boost] Consistency with Toolbar
-        if (g_config.EnableGeekGlass) {
-            float masterOpacity = g_config.GlassPanelsOpacity / 100.0f;
-            D2D1_COLOR_F fillerColor = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f);
-            ComPtr<ID2D1SolidColorBrush> boosterBrush;
-            dc->CreateSolidColorBrush(D2D1::ColorF(fillerColor.r, fillerColor.g, fillerColor.b, masterOpacity), &boosterBrush);
-            dc->FillRoundedRectangle(D2D1::RoundedRect(capsuleRect, config.cornerRadius, config.cornerRadius), boosterBrush.Get());
-            
-            // Restore High-end Reflexes (Exact match with Toolbar: draw toppings again over filler)
-            geekGlass.DrawGeekGlassToppings(dc, config);
-        }
-    } else {
-        ComPtr<ID2D1SolidColorBrush> bgBrush;
-        float masterOpacity = g_config.GlassPanelsOpacity / 100.0f;
-        D2D1_COLOR_F fallbackBg = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, masterOpacity) : D2D1::ColorF(0.08f, 0.08f, 0.10f, masterOpacity);
-        dc->CreateSolidColorBrush(fallbackBg, &bgBrush);
-        dc->FillRoundedRectangle(D2D1::RoundedRect(capsuleRect, cornerRadius, cornerRadius), bgBrush.Get());
-    }
-    
     // [NEW] Cache hit rects for HitTestWindowControls
     m_winCloseRect = closeRect;
     m_winMaxRect = maxRect;
@@ -2188,18 +2015,14 @@ void UIRenderer::DrawWindowControls(ID2D1DeviceContext* dc, HWND hwnd) {
         }
     };
 
+    const auto& controlsPalette = QuickView::UI::Theme::GetThemePalette();
     if (m_winCtrlHover == 0) {
-        // macOS Red
-        DrawHover(closeRect, D2D1::ColorF(1.0f, 0.37f, 0.34f, 0.85f));
-    } else if (m_winCtrlHover == 1) {
-        // macOS Green
-        DrawHover(maxRect, D2D1::ColorF(0.15f, 0.79f, 0.25f, 0.85f));
-    } else if (m_winCtrlHover == 2) {
-        // Vibrant Blue for Min
-        DrawHover(minRect, D2D1::ColorF(0.0f, 0.48f, 1.0f, 0.85f));
-    } else if (m_winCtrlHover == 3) {
-        // macOS Yellow for Pin
-        DrawHover(pinRect, D2D1::ColorF(1.0f, 0.74f, 0.18f, 0.85f));
+        auto close = controlsPalette.error;
+        close.a = .85f;
+        DrawHover(closeRect, close);
+    } else if (m_winCtrlHover >= 1 && m_winCtrlHover <= 3) {
+        const auto& rect = m_winCtrlHover == 1 ? maxRect : m_winCtrlHover == 2 ? minRect : pinRect;
+        DrawHover(rect, controlsPalette.accentGlow);
     }
 
     ComPtr<ID2D1SolidColorBrush> foregroundBrush, accentBrush;
@@ -2226,6 +2049,13 @@ void UIRenderer::DrawWindowControls(ID2D1DeviceContext* dc, HWND hwnd) {
     if (useLayer) dc->PopLayer();
 }
 
+UINT UIRenderer::GlowDelayMs() noexcept {
+    (void)ComputeBorderGlowAlpha();
+    if (!m_borderGlowActive) return 0;
+    const double remaining = m_borderGlowLastTriggerMs + GlowHoldMs - QuickView::Motion::Now() * 1000.0;
+    return remaining > 0.0 ? static_cast<UINT>(std::ceil(remaining)) : 0;
+}
+
 float UIRenderer::ComputeBorderGlowAlpha() noexcept {
     if (!m_borderGlowActive) return 0.0f;
     if (g_config.ShowBorderIndicator == 0) {
@@ -2233,7 +2063,7 @@ float UIRenderer::ComputeBorderGlowAlpha() noexcept {
         return 0.0f;
     }
 
-    const uint64_t now = ::GetTickCount64();
+    const double now = QuickView::Motion::Now() * 1000.0;
     const auto& app = AppContext::GetInstance();
     const bool keepLit =
         app.SmoothZoom.Active ||
@@ -2246,13 +2076,13 @@ float UIRenderer::ComputeBorderGlowAlpha() noexcept {
         return 1.0f;
     }
 
-    const uint64_t elapsed = (now >= m_borderGlowLastTriggerMs) ? (now - m_borderGlowLastTriggerMs) : 0;
-    constexpr uint64_t kHoldMs = 450;
+    const double elapsed = now - m_borderGlowLastTriggerMs;
+    constexpr UINT kHoldMs = GlowHoldMs;
     constexpr uint64_t kFadeMs = 350;
     if (elapsed <= kHoldMs) {
         return 1.0f;
     }
-    if (elapsed < kHoldMs + kFadeMs) {
+    if (g_config.GlassUIAnimations && elapsed < kHoldMs + kFadeMs) {
         const float t = static_cast<float>(elapsed - kHoldMs) / static_cast<float>(kFadeMs);
         const float inv = 1.0f - t;
         return inv * inv; // Quadratic ease-out
@@ -2262,7 +2092,45 @@ float UIRenderer::ComputeBorderGlowAlpha() noexcept {
     return 0.0f;
 }
 
+namespace {
+bool ShouldShowNavigator(const MinimapState& minimap, const NavigatorPaneMetrics& metrics) {
+    if (!metrics.isOverflow || minimap.overrideState == MinimapOverride::Hide) return false;
+    return minimap.overrideState == MinimapOverride::Show || g_config.ShowNavigator == 1 ||
+           (g_config.ShowNavigator == 0 && metrics.shouldShowByDefault);
+}
+
+uint8_t OverflowEdges(const NavigatorPaneMetrics& metrics, float width, float height) {
+    const float excessX = (metrics.scaledW - width) * 0.5f;
+    const float excessY = (metrics.scaledH - height) * 0.5f;
+    constexpr float threshold = 1.0f;
+    return (excessX - metrics.panX > threshold ? 1u : 0u) |
+           (excessX + metrics.panX > threshold ? 2u : 0u) |
+           (excessY - metrics.panY > threshold ? 4u : 0u) |
+           (excessY + metrics.panY > threshold ? 8u : 0u);
+}
+} // namespace
+
+void UIRenderer::MarkViewportOverlaysDirty() {
+    NavigatorPaneMetrics metrics{};
+    if (!ComputeNavigatorPaneMetrics(PaneSlot::Primary, static_cast<float>(m_width),
+                                     static_cast<float>(m_height), 1, true, metrics) || !metrics.valid) {
+        MarkStaticDirty();
+        MarkDynamicDirty();
+        return;
+    }
+    const auto& app = AppContext::GetInstance();
+    const auto& map = app.Minimaps[0];
+    // Redraw once more when the minimap disappears, clearing its old pixels.
+    if (map.layoutRect.right > map.layoutRect.left || ShouldShowNavigator(map, metrics) ||
+        g_toolbar.IsVisible() || g_runtime.ShowInfoPanel || g_cropState.IsActive) MarkStaticDirty();
+    const auto insets = g_gallery.GetPinnedViewportInsets(static_cast<float>(m_height));
+    if ((m_borderGlowActive && m_visibleGlowEdges != OverflowEdges(metrics, static_cast<float>(m_width),
+            static_cast<float>(m_height) - insets.top - insets.bottom)) ||
+        app.Loupe.active || m_animState.ShowDirtyRect) MarkDynamicDirty();
+}
+
 void UIRenderer::DrawBorderIndicators(ID2D1DeviceContext* dc, HWND hwnd) {
+    m_visibleGlowEdges = 0;
     if (g_config.ShowBorderIndicator == 0) {
         m_borderGlowActive = false;
         return;
@@ -2294,22 +2162,13 @@ void UIRenderer::DrawBorderIndicators(ID2D1DeviceContext* dc, HWND hwnd) {
     const float vpBottom = winH - insets.bottom;
     if (vpBottom <= vpTop + 1.0f) return;
 
-    const float centerX = (vpLeft + vpRight) * 0.5f;
-    const float centerY = (vpTop + vpBottom) * 0.5f;
-    const float imgLeft = centerX - (metrics.scaledW * 0.5f) + metrics.panX;
-    const float imgRight = centerX + (metrics.scaledW * 0.5f) + metrics.panX;
-    const float imgTop = centerY - (metrics.scaledH * 0.5f) + metrics.panY;
-    const float imgBottom = centerY + (metrics.scaledH * 0.5f) + metrics.panY;
-
-    // Buffer to avoid flickering at exact edge bounds
-    constexpr float edgeBuffer = 1.0f;
-
-    const bool drawLeft = (imgLeft < vpLeft - edgeBuffer);
-    const bool drawRight = (imgRight > vpRight + edgeBuffer);
-    const bool drawTop = (imgTop < vpTop - edgeBuffer);
-    const bool drawBottom = (imgBottom > vpBottom + edgeBuffer);
-
-    if (!drawLeft && !drawRight && !drawTop && !drawBottom) return;
+    const uint8_t edgeMask = OverflowEdges(metrics, vpRight - vpLeft, vpBottom - vpTop);
+    if (!edgeMask) return;
+    m_visibleGlowEdges = edgeMask;
+    const bool drawLeft = (edgeMask & 1) != 0;
+    const bool drawRight = (edgeMask & 2) != 0;
+    const bool drawTop = (edgeMask & 4) != 0;
+    const bool drawBottom = (edgeMask & 8) != 0;
 
     D2D1_COLOR_F indicatorClr;
     if (g_config.ShowBorderIndicator == 2) {
@@ -2368,12 +2227,6 @@ void UIRenderer::DrawBorderIndicators(ID2D1DeviceContext* dc, HWND hwnd) {
     }
 
     m_borderGlowBrush->SetOpacity(glowAlpha);
-
-    const uint8_t edgeMask =
-        (drawLeft ? 1u : 0u) |
-        (drawRight ? 2u : 0u) |
-        (drawTop ? 4u : 0u) |
-        (drawBottom ? 8u : 0u);
 
     const bool geoDirty =
         (m_borderGlowCachedMask != edgeMask) ||
@@ -2628,10 +2481,11 @@ void UIRenderer::DrawDebugHUD(ID2D1DeviceContext* dc) {
 
     // 3. Text Data (Vitals)
     swprintf_s(buffer, 
-        L"FPS: %.1f\n"
+        L"UI %.1f fps   %.1f Hz %s   max %.1f ms\n"
         L"%s%s\n"
         L"Titan: %d/%d", 
-        s.fps,
+        s.fps, QuickView::frameClock.ModeHz(), QuickView::frameClock.UsingVBlank() ? L"VBlank" : L"Timer",
+        QuickView::frameClock.HudStats().MaxMs(),
         s.loaderName[0] == 0 ? L"-" : s.loaderName,
         s.isScaled ? L"  [Scaled]" : L"",
         s.tilesReady, s.tileCount);
@@ -4491,45 +4345,10 @@ void UIRenderer::DrawCompactInfo(ID2D1DeviceContext* dc) {
     }
     m_lastInfoPanelRect = panelRect;
     
-    // [Geek Glass] Panel Background Render
-    QuickView::UI::GeekGlass::GeekGlassConfig glassConfig;
-    glassConfig.theme = IsLightThemeActive() ? QuickView::UI::GeekGlass::ThemeMode::Light : QuickView::UI::GeekGlass::ThemeMode::Dark;
-    glassConfig.panelBounds = panelRect;
-    glassConfig.cornerRadius = 6.0f * s;
-    glassConfig.enableGeekGlass = g_config.EnableGeekGlass;
-    glassConfig.tintProfile = g_config.GlassTintProfile;
-    glassConfig.customTintColor = D2D1::ColorF(g_config.GlassCustomTintR, g_config.GlassCustomTintG, g_config.GlassCustomTintB, g_config.GlassTintAlpha);
-    glassConfig.tintAlpha = g_config.GlassTintAlpha;
-    glassConfig.specularOpacity = g_config.GlassSpecularOpacity;
-    glassConfig.blurStandardDeviation = g_config.GlassBlurSigma * s;
-    glassConfig.opacity = g_config.GlassPanelsOpacity / 100.0f;
-    glassConfig.strokeWeight = 0.0f; // [Compact refinement] Remove borders
-    glassConfig.shadowOpacity = g_config.GlassShadowOpacity;
-    glassConfig.pBackgroundCommandList = m_bgCommandList.Get();
-    
-    if (m_compEngine) {
-        glassConfig.backgroundTransform = m_compEngine->GetScreenTransform();
-    }
-    
-    m_geekGlass.DrawGeekGlassPanel(dc, glassConfig);
+    auto glass = PanelGlass(panelRect, 6.0f * s);
+    glass.strokeWeight = 0.0f; // Compact mode has no border.
+    m_geekGlass.DrawGeekGlassPanel(dc, glass);
 
-    // [Material Boost] Consistency
-    if (g_config.EnableGeekGlass) {
-        float masterOpacity = g_config.GlassPanelsOpacity / 100.0f;
-        ComPtr<ID2D1SolidColorBrush> materialBrush;
-        
-        bool isLight = IsLightThemeActive();
-        D2D1_COLOR_F fillerColor = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f);
-        
-        dc->CreateSolidColorBrush(fillerColor, &materialBrush);
-        if (materialBrush) {
-            materialBrush->SetOpacity(masterOpacity);
-            dc->FillRoundedRectangle(D2D1::RoundedRect(panelRect, glassConfig.cornerRadius, glassConfig.cornerRadius), materialBrush.Get());
-        }
-        
-        m_geekGlass.DrawGeekGlassToppings(dc, glassConfig);
-    }
-    
     // Theme-aware Text Colors
     float panelLuma = IsLightThemeActive() ? 1.0f : 0.0f; 
     float unusedBlend;
@@ -4577,6 +4396,9 @@ float UIRenderer::EstimateCanvasLuminance() const {
         case 1: bgColor = D2D1::ColorF(0.95f, 0.95f, 0.95f); break;
         case 2: bgColor = D2D1::ColorF(0.18f, 0.18f, 0.18f); break;
         case 3: bgColor = D2D1::ColorF(g_config.CanvasCustomR, g_config.CanvasCustomG, g_config.CanvasCustomB); break;
+        case 4:
+            if (g_config.IsMirrorCanvas()) bgColor = QuickView::MirrorBackdrop::BaseColor(IsLightThemeActive());
+            break;
         default: break;
     }
     return bgColor.r * 0.299f + bgColor.g * 0.587f + bgColor.b * 0.114f;
@@ -4725,7 +4547,9 @@ UIRenderer::AdaptiveUiPalette UIRenderer::BuildAdaptivePalette(float luminance, 
         D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.10f),
         blend);
     const auto& tp = QuickView::UI::Theme::GetThemePalette();
-    palette.accent = tp.isLight ? tp.accentFill : tp.accentText;
+    const auto film = Glass::GetSurfaceColor(Glass::Surface::Panel);
+    palette.textDim = Glass::ReadableInk(tp, film, palette.textDim);
+    palette.accent = Glass::ReadableInk(tp, film, tp.accentText);
     palette.success = LerpColor(
         D2D1::ColorF(0.20f, 0.90f, 0.40f, 1.00f),
         D2D1::ColorF(0.02f, 0.45f, 0.15f, 0.98f),
@@ -4738,6 +4562,9 @@ UIRenderer::AdaptiveUiPalette UIRenderer::BuildAdaptivePalette(float luminance, 
         D2D1::ColorF(1.0f, 0.32f, 0.32f, 1.0f),
         D2D1::ColorF(0.62f, 0.14f, 0.14f, 0.98f),
         blend);
+    palette.success = Glass::ReadableInk(tp, film, palette.success);
+    palette.warning = Glass::ReadableInk(tp, film, palette.warning);
+    palette.danger = Glass::ReadableInk(tp, film, palette.danger);
     return palette;
 }
 
@@ -4821,51 +4648,8 @@ void UIRenderer::DrawInfoPanel(ID2D1DeviceContext* dc) {
     }
     m_lastInfoPanelRect = panelRect;
     
-    // [Geek Glass] Panel Background Render
-    QuickView::UI::GeekGlass::GeekGlassConfig glassConfig;
-    glassConfig.theme = IsLightThemeActive() ? QuickView::UI::GeekGlass::ThemeMode::Light : QuickView::UI::GeekGlass::ThemeMode::Dark;
-    glassConfig.panelBounds = panelRect;
-    glassConfig.cornerRadius = 8.0f * s;
-    glassConfig.enableGeekGlass = g_config.EnableGeekGlass;
-    glassConfig.tintProfile = g_config.GlassTintProfile;
-    glassConfig.customTintColor = D2D1::ColorF(g_config.GlassCustomTintR, g_config.GlassCustomTintG, g_config.GlassCustomTintB, g_config.GlassTintAlpha);
-    glassConfig.tintAlpha = g_config.GlassTintAlpha;
-    glassConfig.specularOpacity = g_config.GlassSpecularOpacity;
-    glassConfig.blurStandardDeviation = g_config.GlassBlurSigma * s;
-    glassConfig.opacity = g_config.GlassPanelsOpacity / 100.0f;
-    if (g_config.EnableGeekGlass) {
-        glassConfig.opacity = g_config.GlassPanelsOpacity / 100.0f;
-    }
-    glassConfig.strokeWeight = g_config.GetVectorStrokeWeight();
-    glassConfig.shadowOpacity = g_config.GlassShadowOpacity;
-    glassConfig.pBackgroundCommandList = m_bgCommandList.Get();
-    
-    if (m_compEngine) {
-        glassConfig.backgroundTransform = m_compEngine->GetScreenTransform();
-    }
-    
-    m_geekGlass.DrawGeekGlassPanel(dc, glassConfig);
+    m_geekGlass.DrawGeekGlassPanel(dc, PanelGlass(panelRect, 8.0f * s));
 
-    // [Material Boost] Consistency
-    if (g_config.EnableGeekGlass) {
-        float masterOpacity = g_config.GlassPanelsOpacity / 100.0f;
-        ComPtr<ID2D1SolidColorBrush> materialBrush;
-        
-        // Theme-aware Material Filler (Ensures consistency and kills undesired transparency)
-        bool isLight = IsLightThemeActive();
-        D2D1_COLOR_F fillerColor = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f);
-        
-        dc->CreateSolidColorBrush(fillerColor, &materialBrush);
-        if (materialBrush) {
-            materialBrush->SetOpacity(masterOpacity);
-            // [Fix] Ensure corner radius matches exactly to prevent straight-edge leaking
-            dc->FillRoundedRectangle(D2D1::RoundedRect(panelRect, glassConfig.cornerRadius, glassConfig.cornerRadius), materialBrush.Get());
-        }
-        
-        // Restore High-end Reflexes
-        m_geekGlass.DrawGeekGlassToppings(dc, glassConfig);
-    }
-    
     // [Visual Consistency] Follow UI theme instead of image luma
     float panelLuma = IsLightThemeActive() ? 1.0f : 0.0f; 
     float unusedBlend;
@@ -4973,8 +4757,6 @@ void UIRenderer::DrawNavIndicators(ID2D1DeviceContext* dc) {
     float margin = 32.0f * s;
 
     bool isLight = IsLightThemeActive();
-    float masterOpacity = g_config.GlassPanelsOpacity / 100.0f;
-
     ComPtr<ID2D1SolidColorBrush> brushArrow;
     D2D1_COLOR_F arrowColor = isLight ? D2D1::ColorF(0.12f, 0.12f, 0.14f, 0.95f) : D2D1::ColorF(0.98f, 0.98f, 0.98f, 0.95f);
     dc->CreateSolidColorBrush(arrowColor, &brushArrow);
@@ -4985,7 +4767,6 @@ void UIRenderer::DrawNavIndicators(ID2D1DeviceContext* dc) {
 
     auto drawArrow = [&](float arrowCenterX, float arrowCenterY, bool isLeft) {
         D2D1_RECT_F circleBounds = D2D1::RectF(arrowCenterX - circleRadius, arrowCenterY - circleRadius, arrowCenterX + circleRadius, arrowCenterY + circleRadius);
-        D2D1_ELLIPSE ellipse = D2D1::Ellipse(D2D1::Point2F(arrowCenterX, arrowCenterY), circleRadius, circleRadius);
 
         ComPtr<ID2D1Layer> layer;
         bool useLayer = false;
@@ -5002,46 +4783,8 @@ void UIRenderer::DrawNavIndicators(ID2D1DeviceContext* dc) {
             useLayer = true;
         }
 
-        if (m_bgCommandList) {
-            std::string key = isLeft ? "Arrow_Left" : "Arrow_Right";
-            auto& geekGlass = GetGlassEngine(key);
-            geekGlass.InitializeResources(dc);
-            QuickView::UI::GeekGlass::GeekGlassConfig config;
-            config.theme = isLight ? QuickView::UI::GeekGlass::ThemeMode::Light : QuickView::UI::GeekGlass::ThemeMode::Dark;
-            config.panelBounds = circleBounds;
-            config.cornerRadius = circleRadius;
-            config.enableGeekGlass = g_config.EnableGeekGlass;
-            config.tintProfile = g_config.GlassTintProfile;
-            config.customTintColor = D2D1::ColorF(g_config.GlassCustomTintR, g_config.GlassCustomTintG, g_config.GlassCustomTintB, g_config.GlassTintAlpha);
-            config.tintAlpha = g_config.GlassTintAlpha;
-            config.specularOpacity = g_config.GlassSpecularOpacity;
-            config.blurStandardDeviation = g_config.GlassBlurSigma * s;
-            config.opacity = masterOpacity;
-            if (g_config.EnableGeekGlass) {
-                config.opacity = masterOpacity;
-            }
-            config.strokeWeight = g_config.GetVectorStrokeWeight();
-            config.shadowOpacity = g_config.GlassShadowOpacity;
-            config.pBackgroundCommandList = m_bgCommandList.Get();
-            config.backgroundTransform = m_compEngine ? m_compEngine->GetScreenTransform() : D2D1::Matrix3x2F::Identity();
-            
-            geekGlass.DrawGeekGlassPanel(dc, config);
-
-            // [Material Booster Layer] Consistent with Toolbar & Window Controls
-            if (g_config.EnableGeekGlass) {
-                D2D1_COLOR_F fillerColor = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f);
-                ComPtr<ID2D1SolidColorBrush> boosterBrush;
-                dc->CreateSolidColorBrush(D2D1::ColorF(fillerColor.r, fillerColor.g, fillerColor.b, masterOpacity), &boosterBrush);
-                dc->FillEllipse(ellipse, boosterBrush.Get());
-                
-                geekGlass.DrawGeekGlassToppings(dc, config);
-            }
-        } else {
-            ComPtr<ID2D1SolidColorBrush> fallbackBrush;
-            D2D1_COLOR_F fallbackColor = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, masterOpacity) : D2D1::ColorF(0.08f, 0.08f, 0.10f, masterOpacity);
-            dc->CreateSolidColorBrush(fallbackColor, &fallbackBrush);
-            dc->FillEllipse(ellipse, fallbackBrush.Get());
-        }
+        GetGlassEngine(isLeft ? "Arrow_Left" : "Arrow_Right").DrawGeekGlassPanel(dc,
+            PanelGlass(circleBounds, circleRadius));
 
         ComPtr<ID2D1PathGeometry> path;
         factory->CreatePathGeometry(&path);
@@ -5497,46 +5240,9 @@ void UIRenderer::DrawCompareInfoHUD(ID2D1DeviceContext* dc) {
             return;
         }
 
-        // --- Render Background Glass (Single Connected Panel) ---
-        auto drawGlassBackground = [&](const D2D1_RECT_F& targetRect) {
-            QuickView::UI::GeekGlass::GeekGlassConfig glassConfig;
-            glassConfig.theme = IsLightThemeActive() ? QuickView::UI::GeekGlass::ThemeMode::Light : QuickView::UI::GeekGlass::ThemeMode::Dark;
-            glassConfig.panelBounds = targetRect;
-            glassConfig.cornerRadius = 6.0f * s;
-            glassConfig.enableGeekGlass = g_config.EnableGeekGlass;
-            glassConfig.tintProfile = g_config.GlassTintProfile;
-            glassConfig.customTintColor = D2D1::ColorF(g_config.GlassCustomTintR, g_config.GlassCustomTintG, g_config.GlassCustomTintB, g_config.GlassTintAlpha);
-            glassConfig.tintAlpha = g_config.GlassTintAlpha;
-            glassConfig.specularOpacity = g_config.GlassSpecularOpacity;
-            glassConfig.blurStandardDeviation = g_config.GlassBlurSigma * s;
-            glassConfig.opacity = g_config.GlassPanelsOpacity / 100.0f;
-            glassConfig.strokeWeight = 0.0f; // [Compact refinement] Remove borders
-            glassConfig.shadowOpacity = g_config.GlassShadowOpacity;
-            glassConfig.pBackgroundCommandList = m_bgCommandList.Get();
-            if (m_compEngine) {
-                glassConfig.backgroundTransform = m_compEngine->GetScreenTransform();
-            }
-            
-            m_geekGlass.DrawGeekGlassPanel(dc, glassConfig);
-
-            if (g_config.EnableGeekGlass) {
-                float masterOpacity = g_config.GlassPanelsOpacity / 100.0f;
-                ComPtr<ID2D1SolidColorBrush> materialBrush;
-                
-                bool isLight = IsLightThemeActive();
-                D2D1_COLOR_F fillerColor = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f);
-                
-                dc->CreateSolidColorBrush(fillerColor, &materialBrush);
-                if (materialBrush) {
-                    materialBrush->SetOpacity(masterOpacity);
-                    dc->FillRoundedRectangle(D2D1::RoundedRect(targetRect, glassConfig.cornerRadius, glassConfig.cornerRadius), materialBrush.Get());
-                }
-                
-                m_geekGlass.DrawGeekGlassToppings(dc, glassConfig);
-            }
-        };
-
-        drawGlassBackground(panelRect);
+        auto glass = PanelGlass(panelRect, 6.0f * s);
+        glass.strokeWeight = 0.0f;
+        m_geekGlass.DrawGeekGlassPanel(dc, glass);
 
         // Theme-aware Text Colors (Synced with DrawCompactInfo)
         float panelLuma = IsLightThemeActive() ? 1.0f : 0.0f;
@@ -5829,8 +5535,7 @@ void UIRenderer::DrawCompareInfoHUD(ID2D1DeviceContext* dc) {
     const AdaptiveUiPalette basePalette = BuildAdaptivePalette(hudLuma, nullptr);
 
     const auto& tp = QuickView::UI::Theme::GetThemePalette();
-    ComPtr<ID2D1SolidColorBrush> brushBg, brushBorder, brushText, brushLabel, brushGood, brushBad, brushWarn, brushWinner;
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.005f, 0.005f, 0.008f, g_config.GlassPanelsOpacity / 100.0f), &brushBg); // [HUD Adjust] Apply User Alpha
+    ComPtr<ID2D1SolidColorBrush> brushBorder, brushText, brushLabel, brushGood, brushBad, brushWarn, brushWinner;
     dc->CreateSolidColorBrush(D2D1::ColorF(tp.accentText.r, tp.accentText.g, tp.accentText.b, 0.55f), &brushBorder);
     dc->CreateSolidColorBrush(basePalette.foreground, &brushText);
     dc->CreateSolidColorBrush(basePalette.textDim, &brushLabel);
@@ -5841,42 +5546,7 @@ void UIRenderer::DrawCompareInfoHUD(ID2D1DeviceContext* dc) {
 
     // Top-roll: No top corners rounded
     D2D1_RECT_F clipRect = D2D1::RectF(panelX, panelY - 10 * s, panelX + panelW, panelY + panelH);
-    if (m_bgCommandList) {
-        auto& geekGlass = GetGlassEngine("CompareHUD_0");
-        geekGlass.InitializeResources(dc);
-        QuickView::UI::GeekGlass::GeekGlassConfig config;
-        config.panelBounds = clipRect;
-        config.cornerRadius = 8.0f * s;
-        config.enableGeekGlass = g_config.EnableGeekGlass;
-        config.tintProfile = g_config.GlassTintProfile;
-        config.customTintColor = D2D1::ColorF(g_config.GlassCustomTintR, g_config.GlassCustomTintG, g_config.GlassCustomTintB, g_config.GlassTintAlpha);
-        config.tintAlpha = g_config.GlassTintAlpha;
-        config.specularOpacity = g_config.GlassSpecularOpacity;
-        config.blurStandardDeviation = g_config.GlassBlurSigma * s;
-        config.opacity = g_config.GlassPanelsOpacity / 100.0f;
-        config.shadowOpacity = g_config.GlassShadowOpacity;
-        config.pBackgroundCommandList = m_bgCommandList.Get();
-        config.backgroundTransform = m_compEngine ? m_compEngine->GetScreenTransform() : D2D1::Matrix3x2F::Identity();
-        geekGlass.DrawGeekGlassPanel(dc, config);
-        
-        // --- [Geek Upgrade] Restore Material Filler & Toppings for HUD Consistency ---
-        float masterOpacity = g_config.GlassPanelsOpacity / 100.0f;
-        ComPtr<ID2D1SolidColorBrush> materialBrush;
-        bool isLight = IsLightThemeActive();
-        D2D1_COLOR_F fillerColor = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f);
-        
-        dc->CreateSolidColorBrush(fillerColor, &materialBrush);
-        if (materialBrush) {
-            materialBrush->SetOpacity(masterOpacity);
-            // [Fix] Consistent corner radius
-            dc->FillRoundedRectangle(D2D1::RoundedRect(clipRect, config.cornerRadius, config.cornerRadius), materialBrush.Get());
-        }
-        
-        geekGlass.DrawGeekGlassToppings(dc, config);
-    } else {
-        dc->FillRoundedRectangle(D2D1::RoundedRect(clipRect, 8.0f * s, 8.0f * s), brushBg.Get());
-    }
-    // [HUD Adjust] Removed blue border
+    GetGlassEngine("CompareHUD_0").DrawGeekGlassPanel(dc, PanelGlass(clipRect, 8.0f * s));
 
     float y = panelY + padding;
     
@@ -6677,20 +6347,7 @@ void UIRenderer::DrawNavigator(ID2D1DeviceContext* dc) {
             continue;
         }
 
-        bool shouldShow = false;
-        if (metrics.isOverflow) {
-            if (minimap.overrideState == MinimapOverride::Show) {
-                shouldShow = true;
-            } else if (minimap.overrideState == MinimapOverride::Hide) {
-                shouldShow = false;
-            } else if (g_config.ShowNavigator == 0) {
-                shouldShow = metrics.shouldShowByDefault;
-            } else if (g_config.ShowNavigator == 1) {
-                shouldShow = true;
-            }
-        }
-
-        if (!shouldShow) continue;
+        if (!ShouldShowNavigator(minimap, metrics)) continue;
 
         const D2D1_RECT_F vpRect = metrics.vpRect;
         const D2D1_SIZE_F orientedSize = metrics.orientedSize;

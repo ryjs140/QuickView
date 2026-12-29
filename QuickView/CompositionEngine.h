@@ -6,6 +6,8 @@
 #include <wrl/client.h>
 #include "QuickView.h" // For VisualState
 #include "DisplayColorInfo.h"
+#include "Motion.h"
+#include "MirrorBackdrop.h"
 #include <algorithm>
 #include "TileTypes.h" // Resolve QuickView namespace
 
@@ -21,6 +23,7 @@ using Microsoft::WRL::ComPtr;
 // Visual Tree (Z-Order from back to front):
 //   Root Visual
 //     ├── ImageContainer (Scale/Translate Transforms)
+//     │     ├── Mirror backdrop (optional, behind both image layers)
 //     │     ├── TileVisual (Bottom - Titan Tiled Layer)
 //     │     ├── ImageVisual B (Pong - Hidden/Pending)
 //     │     └── ImageVisual A (Ping - Visible/Active)
@@ -51,7 +54,8 @@ public:
     HRESULT EndPendingUpdate();
     
     // SwapLayers: Instantly swap Active and Pending layers (0ms GPU layer swap, zero crossfade latency).
-    HRESULT SwapLayers();
+    HRESULT SwapLayers(ID2D1Bitmap* source = nullptr, D2D1_RECT_F crop = {}, uint64_t animationId = 0);
+    void UpdateMirrorBackdrop(bool enabled);
     
     // HideActiveImage: Instantly set all image layer opacities to 0.0f and commit, used during transitions.
     HRESULT HideActiveImage();
@@ -84,7 +88,7 @@ public:
     
     // ===== UI Layer Drawing =====
     ID2D1DeviceContext* BeginLayerUpdate(UILayer layer, const RECT* dirtyRect = nullptr);
-    HRESULT EndLayerUpdate(UILayer layer);
+    HRESULT EndLayerUpdate(UILayer layer, bool clearedOnly = false);
 
     // Image-space overlay. The surface is mask-sized, then scaled inside ImageContainer
     // so it follows zoom/pan/rotation exactly without repainting UI layers.
@@ -109,7 +113,9 @@ public:
     void SetWebViewProxyOpacity(float opacity);
     
     // Background management
-    HRESULT UpdateBackground(float width, float height, const D2D1_COLOR_F& bgColor, bool showGrid);
+    void BeginAcrylicMaximize(bool light);
+    HRESULT UpdateBackground(float width, float height, const D2D1_COLOR_F& bgColor, bool showGrid,
+                             bool maximizedAcrylic = false);
     
     // Legacy compatibility
     ID2D1DeviceContext* BeginUIUpdate(const RECT* dirtyRect = nullptr) {
@@ -119,6 +125,9 @@ public:
     
     // Gallery scroll control (uses DComp SetOffset)
     HRESULT SetGalleryOffset(float offsetX, float offsetY);
+    bool SetGalleryOpacity(float opacity, const QuickView::Motion::Tween* transition);
+    bool HasGalleryAnimation() const { return m_galleryAnimationStart >= 0; }
+    bool IsGallerySurfaceClear() const { return m_gallerySurfaceClear; }
     
     // Update interpolation mode based on config and state
     void SetImageInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE mode);
@@ -235,6 +244,12 @@ private:
     // Image Layers (Ping-Pong)
     ImageLayer m_imageA;
     ImageLayer m_imageB;
+    QuickView::MirrorBackdrop m_mirror;
+    ComPtr<IDCompositionVisual2> m_mirrorVisual;
+    ComPtr<IDCompositionSurface> m_mirrorSurface;
+    D2D1_SIZE_U m_mirrorSize{};
+    bool m_mirrorVisible = false;
+    HRESULT DrawMirrorBackdrop();
     // [Refactor] TileLayer removed. Titan mode uses m_imageA/B internal structure.
     int m_activeLayerIndex = 0; // 0 = A is active, 1 = B is active
     
@@ -266,9 +281,16 @@ private:
     
     // UI Layers
     LayerData m_backgroundLayer; // [New] Bottom-most layer for background color/grid
+    bool m_acrylicReveal = false;
+    D2D1_COLOR_F m_acrylicTint{};
     LayerData m_staticLayer;
     LayerData m_dynamicLayer;
     LayerData m_galleryLayer;
+    ComPtr<IDCompositionVisual3> m_galleryFadeVisual;
+    float m_galleryOpacity = 1.0f;
+    double m_galleryAnimationStart = -1;
+    bool m_gallerySurfaceClear = false;
+    bool m_galleryAnimationSupported = true;
     
     // D2D Device
     ComPtr<ID2D1Device> m_d2dDevice;

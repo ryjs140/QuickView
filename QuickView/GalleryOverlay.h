@@ -1,6 +1,8 @@
 #pragma once
 #include "FileNavigator.h"
 #include "GeekGlass.h"
+#include "GridBackdrop.h"
+#include "Motion.h"
 #include "GeekIconRenderer.h"
 #include "ThumbnailManager.h"
 #include "pch.h"
@@ -84,6 +86,8 @@ public:
 
   // Force-finish any in-progress fade transition (skip remaining animation frames)
   void ForceFinishTransition() {
+    m_fade.Stop();
+    m_expand.Stop();
     m_transitionProgress = m_targetProgress;
     m_gridProgress = m_targetGridProgress;
   }
@@ -107,7 +111,19 @@ public:
   int HitTestClient(int x, int y);
 
   // Animation tick (fade in/out, inertia, hover logic)
-  void Update(float deltaTime, HWND hwnd);
+  void Wake();
+  void QueuePaint() { m_paintQueued = true; Wake(); }
+  void Update(HWND hwnd);
+  static constexpr UINT_PTR RecenterTimer = 0x514647;
+  static constexpr UINT_PTR SettleTimer = 0x514648;
+  void OnDelay(HWND hwnd, UINT_PTR timer);
+  bool CanCompositeFade() const { return m_gridProgress == 1.0f && m_targetGridProgress == 1.0f; }
+  const QuickView::Motion::Tween& Fade() const { return m_fade; }
+  void SetCompositedFade(bool enabled, bool animated) {
+    m_compositedFade = enabled;
+    m_fadeOnCompositor = enabled && animated;
+  }
+  bool NeedsNavSync() const { return m_pNav && m_lastSyncedNavIndex != m_pNav->Index(); }
 
   struct ViewportInsets {
     float top = 0.0f;
@@ -133,7 +149,11 @@ private:
   GalleryMode m_mode = GalleryMode::Hidden;
   D2D1_SIZE_F m_lastSize = {0.0f, 0.0f};
 
-  // Spring/Lerp animation variables
+  QuickView::Motion::Tween m_fade, m_expand, m_scrollX, m_scrollY;
+  double m_lastFrame = 0;
+  bool m_compositedFade = false;
+  bool m_fadeOnCompositor = false;
+
   float m_transitionProgress = 0.0f; // 0.0 (Hidden) -> 1.0 (Filmstrip)
   float m_targetProgress = 0.0f;
   float m_gridProgress = 0.0f; // 0.0 (Filmstrip) -> 1.0 (FullGrid)
@@ -145,7 +165,6 @@ private:
 
   float m_scrollLeft = 0.0f;
   float m_maxScrollLeft = 0.0f;
-  float m_targetScrollLeft = -1.0f;
 
   // Physical Inertia
   float m_velocityX = 0.0f;
@@ -167,7 +186,7 @@ private:
   float m_dragYOffset = 0.0f; // Pull down offset
 
   POINT m_lastMousePos = {};
-  DWORD m_lastMouseMoveTime = 0;
+  double m_lastMouseMoveTime = 0;
 
   // Host Window reference for repaints
   HWND m_hwnd = nullptr;
@@ -184,6 +203,7 @@ private:
   // Grid zoom state (LOD / Smooth transition)
   float m_lastThumbLeft = 0, m_lastThumbTop = 0;
   ULONGLONG m_previewUntil = 0;
+  bool m_paintQueued = false;
   bool m_isZooming = false;
   float m_zoomDebounceTimer = 0.0f;
 
@@ -224,7 +244,7 @@ private:
 
   // Bottom visual handle indicator
   bool m_bottomHintHover = false;
-  float m_bottomHintAlpha = 0.0f;
+  float m_bottomHintAlpha = 0.35f;
   bool m_suppressHoverUntilMouseLeave = false;
 
   bool m_gridCloseHover = false;
@@ -248,6 +268,8 @@ private:
   ComPtr<IDWriteTextFormat> m_textFormatStats; // For stats
   ComPtr<IDWriteTextFormat> m_textFormatOSD;   // For global stats
   ComPtr<IDWriteTextFormat> m_textFormatBadge; // For the "+RAW" pairing badge
+
+  QuickView::Gallery::GridBackdrop m_gridBackdrop;
 
   // GeekGlass Support
   QuickView::UI::GeekGlass::GeekGlassEngine m_geekGlass;

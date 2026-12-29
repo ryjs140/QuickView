@@ -53,11 +53,10 @@ void GeekGlassEngine::ReleaseResources() {
     m_colorMatrixEffect.Reset();
     m_shadowEffect.Reset();
     m_shadowMask.Reset();
-    m_diagonalBrush.Reset();
+    m_sheenBrush.Reset();
     m_borderBrush.Reset();
     m_bevelBrush.Reset();
     m_baseTintBrush.Reset();
-    m_noiseBitmap.Reset();
     m_shadowClipGeometry.Reset();
     m_shadowLayer.Reset();
     m_currentBounds = {};
@@ -67,134 +66,99 @@ void GeekGlassEngine::CreateOrUpdateBrushes(ID2D1RenderTarget* pRT, const GeekGl
     float width = config.panelBounds.right - config.panelBounds.left;
     float height = config.panelBounds.bottom - config.panelBounds.top;
     
-    bool themeChanged = (config.theme != m_currentTheme) || (config.tintProfile != m_currentTintProfile);
-    bool materialChanged =
-        (std::abs(config.tintAlpha - m_currentTintAlpha) > 0.001f) ||
-        (std::abs(config.specularOpacity - m_currentSpecularOpacity) >
-         0.001f) ||
-        (std::abs(config.shadowOpacity - m_currentShadowOpacity) > 0.001f);
+    const auto& r = config.panelBounds;
+    const bool light = config.theme == ThemeMode::Light;
+    const bool sizeChanged = width != m_currentBounds.right - m_currentBounds.left ||
+                             height != m_currentBounds.bottom - m_currentBounds.top;
+    const bool shapeChanged = sizeChanged || config.cornerRadius != m_currentCornerRadius;
+    const bool changeShadow = shapeChanged || (config.shadowOpacity > 0.005f) != (m_currentShadowOpacity > 0.005f);
+    const bool changeFilm = !m_baseTintBrush || config.theme != m_currentTheme ||
+        config.surface != m_currentSurface || config.opacity != m_currentDensity ||
+        config.tintAlpha != m_currentTintAlpha || config.tintProfile != m_currentTintProfile ||
+        (config.tintProfile == 1 && (config.customTintColor.r != m_currentCustomTintColor.r ||
+         config.customTintColor.g != m_currentCustomTintColor.g || config.customTintColor.b != m_currentCustomTintColor.b));
 
-    bool sizeChanged = (std::abs(width - (m_currentBounds.right - m_currentBounds.left)) > 0.001f) ||
-                       (std::abs(height - (m_currentBounds.bottom - m_currentBounds.top)) > 0.001f);
+    auto gradient = [&](const auto& stops, ComPtr<ID2D1LinearGradientBrush>& brush) {
+        ComPtr<ID2D1GradientStopCollection> collection;
+        brush.Reset();
+        if (SUCCEEDED(pRT->CreateGradientStopCollection(stops.data(), static_cast<UINT32>(stops.size()),
+                                                       D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &collection))) {
+            pRT->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(
+                D2D1::Point2F(), D2D1::Point2F(1.0f, 0.0f)), collection.Get(), &brush);
+        }
+    };
 
-    if (config.tintProfile == 1 && (
-        config.customTintColor.r != m_currentCustomTintColor.r || 
-        config.customTintColor.g != m_currentCustomTintColor.g || 
-        config.customTintColor.b != m_currentCustomTintColor.b)) {
-        themeChanged = true;
+    if (changeFilm) {
+        std::array<D2D1_GRADIENT_STOP, kBand.size()> stops{};
+        for (size_t i = 0; i < kBand.size(); ++i) {
+            const auto& band = kBand[i];
+            stops[i] = {band.position, FilmColor(light, config.surface, config.opacity, config.tintAlpha,
+                config.tintProfile == 1 ? &config.customTintColor : nullptr,
+                D2D1::ColorF(light ? band.day : band.night))};
+        }
+        gradient(stops, m_baseTintBrush);
     }
 
-    bool needsRebuild = !m_diagonalBrush || !m_bevelBrush || !m_baseTintBrush ||
-                        themeChanged || materialChanged || sizeChanged ||
-                        (std::abs(config.cornerRadius - m_currentCornerRadius) > 0.001f);
-
-    if (!needsRebuild) {
-      // Just update points if moving
-      m_diagonalBrush->SetStartPoint(
-          D2D1::Point2F(config.panelBounds.left, config.panelBounds.top));
-      m_diagonalBrush->SetEndPoint(
-          D2D1::Point2F(config.panelBounds.right, config.panelBounds.bottom));
-      m_borderBrush->SetStartPoint(
-          D2D1::Point2F(config.panelBounds.left, config.panelBounds.top));
-      m_borderBrush->SetEndPoint(
-          D2D1::Point2F(config.panelBounds.right, config.panelBounds.bottom));
-
-      m_currentBounds = config.panelBounds;
-      return; 
+    if (shapeChanged || config.scale != m_currentScale || !m_sheenBrush) {
+        // Keep the strongest reflections near the rim. Large panels get the
+        // same highlight depth in DIPs as the small toolbar and toast.
+        const float band = std::min(1.0f, 48.0f * config.scale / std::max(height, 1.0f));
+        const std::array<D2D1_GRADIENT_STOP, 7> sheen{{
+            {0.0f, D2D1::ColorF(0xFFFFFF, 0.68f)},
+            {0.043f * band, D2D1::ColorF(0xE1F6FF, 0.30f)},
+            {0.18f * band, D2D1::ColorF(0xE6F4FF, kMaxInteriorSheen)},
+            {0.48f, D2D1::ColorF(0xD4DCFF, 0.0f)},
+            {1.0f - 0.18f * band, D2D1::ColorF(0xC1CCFF, 0.02f)},
+            {1.0f - 0.045f * band, D2D1::ColorF(0xB4BDF9, 0.14f)},
+            {1.0f, D2D1::ColorF(0xB9E9FF, 0.30f)}
+        }};
+        gradient(sheen, m_sheenBrush);
     }
+    if (config.theme != m_currentTheme || !m_borderBrush || !m_bevelBrush) {
+        const std::array<D2D1_GRADIENT_STOP, 5> rim{{
+            {0.00f, D2D1::ColorF(0xEDFFFF, 0.96f)},
+            {0.22f, D2D1::ColorF(0xA7EAFF, 0.64f)},
+            {0.51f, D2D1::ColorF(0xA7B9E7, 0.26f)},
+            {0.80f, D2D1::ColorF(0xD5C0FF, 0.62f)},
+            {1.00f, D2D1::ColorF(0xF1F7FF, 0.88f)}
+        }};
+        const std::array<D2D1_GRADIENT_STOP, 4> bevel{{
+            {0.00f, D2D1::ColorF(0xFFFFFF, 0.88f)},
+            {0.40f, D2D1::ColorF(0xD4F6FF, 0.20f)},
+            {0.81f, D2D1::ColorF(0x8A94CE, 0.10f)},
+            {1.00f, D2D1::ColorF(0x203052, light ? 0.28f : 0.46f)}
+        }};
+        gradient(rim, m_borderBrush);
+        gradient(bevel, m_bevelBrush);
+    }
+    auto position = [&](ID2D1LinearGradientBrush* brush, float vertical, float opacity) {
+        if (!brush) return;
+        // Specify the projected contributions of width and height so even a
+        // very wide, short toolbar has a visible diagonal reflection.
+        const float a = (1.0f - vertical) / std::max(1.0f, width);
+        const float b = vertical / std::max(1.0f, height);
+        const float d = a * a + b * b;
+        brush->SetStartPoint(D2D1::Point2F(r.left, r.top));
+        brush->SetEndPoint(D2D1::Point2F(r.left + a / d, r.top + b / d));
+        brush->SetOpacity(opacity * config.visibility);
+    };
+    const float shine = std::min(1.0f, config.specularOpacity * 4.0f);
+    position(m_baseTintBrush.Get(), 0.14f, 1.0f);
+    position(m_sheenBrush.Get(), 1.0f, shine);
+    position(m_borderBrush.Get(), 0.28f, light ? 0.80f : 0.92f);
+    position(m_bevelBrush.Get(), 1.0f, shine);
 
     m_currentTheme = config.theme;
+    m_currentSurface = config.surface;
+    m_currentDensity = config.opacity;
+    m_currentScale = config.scale;
     m_currentTintProfile = config.tintProfile;
     m_currentCustomTintColor = config.customTintColor;
     m_currentTintAlpha = config.tintAlpha;
-    m_currentSpecularOpacity = config.specularOpacity;
     m_currentShadowOpacity = config.shadowOpacity;
     m_currentCornerRadius = config.cornerRadius;
-    m_currentBounds = config.panelBounds;
-
-    ComPtr<ID2D1GradientStopCollection> pStops;
-    bool isLight = (config.theme == ThemeMode::Light);
-    
-    // 1. Base Tint Brush
-    if (config.tintProfile == 1 && config.enableGeekGlass) { // Custom
-        D2D1_COLOR_F tint = config.customTintColor;
-        pRT->CreateSolidColorBrush(tint, &m_baseTintBrush);
-    } else { // Auto
-        if (isLight) {
-            pRT->CreateSolidColorBrush(D2D1::ColorF(0.95f, 0.95f, 0.97f), &m_baseTintBrush);
-        } else {
-            pRT->CreateSolidColorBrush(D2D1::ColorF(0.08f, 0.08f, 0.10f), &m_baseTintBrush);
-        }
-    }
-
-    // 2. [Physical Bevel] Dual-tone Inner Edge (Inner Glow + Edge Depth)
-    D2D1_GRADIENT_STOP bevelStops[2];
-    float bevelLightAlpha = isLight ? 0.05f : 0.06f; // Reduced from 0.12f to soften inner white rim on dark
-    float bevelDarkAlpha = isLight ? 0.12f : 0.03f;
-
-    bevelStops[0] = { 0.00f, D2D1::ColorF(isLight ? 0.0f : 1.0f, isLight ? 0.0f : 1.0f, isLight ? 0.0f : 1.0f, bevelLightAlpha) };
-    bevelStops[1] = { 1.00f, D2D1::ColorF(isLight ? 1.0f : 0.0f, isLight ? 1.0f : 0.0f, isLight ? 1.0f : 0.0f, bevelDarkAlpha) };
-
-    pStops.Reset();
-    pRT->CreateGradientStopCollection(bevelStops, 2, &pStops);
-    pRT->CreateLinearGradientBrush(
-        D2D1::LinearGradientBrushProperties(
-            D2D1::Point2F(config.panelBounds.left, config.panelBounds.top),
-            D2D1::Point2F(config.panelBounds.right, config.panelBounds.bottom)),
-        pStops.Get(), &m_bevelBrush);
-
-    // 3. Specular Jewel Model: 5-stop Focused Refraction
-    float peakAlpha = 0.40f;
-    D2D1_GRADIENT_STOP stops[3];
-    stops[0] = {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f)};
-    stops[1] = {0.25f, D2D1::ColorF(1.0f, 1.0f, 1.0f, peakAlpha)};
-    stops[2] = {1.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.00f)};
-
-    pStops.Reset();
-    pRT->CreateGradientStopCollection(stops, 3, &pStops);
-    float margin = (config.panelBounds.right - config.panelBounds.left) * 0.2f;
-
-    pRT->CreateLinearGradientBrush(
-        D2D1::LinearGradientBrushProperties(
-            D2D1::Point2F(config.panelBounds.left - margin,
-                          config.panelBounds.top - margin),
-            D2D1::Point2F(config.panelBounds.right + margin,
-                          config.panelBounds.bottom + margin)),
-        pStops.Get(), &m_diagonalBrush);
-
-    // [Structure Retention Weights]
-    float masterOpacity = config.opacity;
-    float tintAlpha = masterOpacity * config.tintAlpha;
-    float bevelOpacity = 0.5f + (masterOpacity * 0.5f);
-    float specularAlpha = config.specularOpacity * (0.4f + masterOpacity * 0.6f);
-
-    if (m_baseTintBrush) m_baseTintBrush->SetOpacity(tintAlpha);
-    if (m_bevelBrush) m_bevelBrush->SetOpacity(bevelOpacity);
-    if (m_diagonalBrush) m_diagonalBrush->SetOpacity(specularAlpha);
-
-    // 4. [Geek Scheme] Gradient Border Brush (135-degree logic)
-    D2D1_GRADIENT_STOP borderStops[3];
-    // [UX Fix] Inject subtle cool tint instead of harsh pure white/black
-    float glowR = isLight ? 0.20f : 0.65f;
-    float glowG = isLight ? 0.25f : 0.70f;
-    float glowB = isLight ? 0.35f : 0.85f;
-
-    // [UX Fix] Soften the starting gradient borders to reduce harsh lines, especially for white borders on dark themes.
-    float startAlpha = isLight ? 0.12f : 0.08f;
-    float midAlpha   = isLight ? 0.06f : 0.04f;
-    float endAlpha   = isLight ? 0.02f : 0.01f;
-
-    borderStops[0] = {0.00f, D2D1::ColorF(glowR, glowG, glowB, startAlpha)}; // Top-Left: Light-catcher
-    borderStops[1] = {0.50f, D2D1::ColorF(glowR, glowG, glowB, midAlpha)};   // Middle: Transition
-    borderStops[2] = {1.00f, D2D1::ColorF(glowR, glowG, glowB, endAlpha)};   // Bottom-Right: Backlight fade
-    
-    pStops.Reset();
-    pRT->CreateGradientStopCollection(borderStops, 3, &pStops);
-    pRT->CreateLinearGradientBrush(
-        D2D1::LinearGradientBrushProperties(
-            D2D1::Point2F(config.panelBounds.left, config.panelBounds.top),
-            D2D1::Point2F(config.panelBounds.right, config.panelBounds.bottom)),
-        pStops.Get(), &m_borderBrush);
+    m_currentBounds = r;
+    if (!changeShadow) return;
 
     // 5. [GPU Performance Boost] Pre-record Shadow Mask (Off-screen)
     // Recorded only if shadow is enabled to save GPU cycles on static panels.
@@ -262,42 +226,59 @@ void GeekGlassEngine::CreateOrUpdateBrushes(ID2D1RenderTarget* pRT, const GeekGl
     }
 }
 
+D2D1_COLOR_F GetSurfaceColor(const GeekGlassConfig& config) {
+    return SurfaceColor(config.theme == ThemeMode::Light, config.surface, config.opacity,
+        config.enableGeekGlass ? config.tintAlpha : 0.0f,
+        config.tintProfile == 1 ? &config.customTintColor : nullptr);
+}
+
+static void DrawOutline(ID2D1RenderTarget* target, const GeekGlassConfig& config) {
+    if (!g_config.GlassShowBorders || config.strokeWeight <= 0.0f) return;
+    const bool light = config.theme == ThemeMode::Light;
+    const bool toast = config.surface == Surface::Toast;
+    const float alpha = toast ? (light ? 0.26f : 0.38f) : 0.16f;
+    ComPtr<ID2D1SolidColorBrush> brush;
+    target->CreateSolidColorBrush(D2D1::ColorF(light ? 0x101824 : 0xFFFFFF, alpha * config.visibility), &brush);
+    if (brush) target->DrawRoundedRectangle(D2D1::RoundedRect(config.panelBounds, config.cornerRadius,
+        config.cornerRadius), brush.Get(), config.strokeWeight);
+}
+
+void DrawPlainPanel(ID2D1RenderTarget* target, const GeekGlassConfig& config) {
+    if (!target || config.visibility <= 0.005f) return;
+    ComPtr<ID2D1SolidColorBrush> brush;
+    target->CreateSolidColorBrush(GetSurfaceColor(config), &brush);
+    if (!brush) return;
+    brush->SetOpacity(config.visibility);
+    target->FillRoundedRectangle(D2D1::RoundedRect(config.panelBounds, config.cornerRadius, config.cornerRadius), brush.Get());
+    DrawOutline(target, config);
+}
+
 void GeekGlassEngine::DrawGeekGlassPanel(ID2D1RenderTarget* pRT, const GeekGlassConfig& config) {
-    if (!pRT || config.opacity <= 0.005f) return;
+    if (!pRT || config.visibility <= 0.005f) return;
+    if (!config.enableGeekGlass) {
+        DrawPlainPanel(pRT, config);
+        return;
+    }
 
     ComPtr<ID2D1DeviceContext> pContext;
     pRT->QueryInterface(IID_PPV_ARGS(&pContext));
-
-    D2D1_ROUNDED_RECT roundedRect = D2D1::RoundedRect(config.panelBounds, config.cornerRadius, config.cornerRadius);
-    ComPtr<ID2D1Factory> factory;
-    pRT->GetFactory(&factory);
-    ComPtr<ID2D1RoundedRectangleGeometry> roundedGeometry;
-    factory->CreateRoundedRectangleGeometry(&roundedRect, &roundedGeometry);
-
-    // 0. Update Brushes and Shadow Mask first to ensure coordinate parity
+    if (config.track == RenderTrack::TrackA_CommandList) InitializeResources(pRT);
+    const auto roundedRect = D2D1::RoundedRect(config.panelBounds, config.cornerRadius, config.cornerRadius);
     CreateOrUpdateBrushes(pRT, config);
-
-    // [Requirement] Traditional Mode Fallback: Zero-Complexity Solid Film
-    // Bypass all expensive GPU effects (Blur, Crop, Scale) when disabled.
-    if (!config.enableGeekGlass) {
-        if (m_baseTintBrush) {
-            pRT->FillRoundedRectangle(roundedRect, m_baseTintBrush.Get());
-        }
-        return; 
-    }
 
     // 1. Hardware Accelerated Drop Shadow (GPU Shadow Mask Branch)
     // Only drawn for Track A (internal compositing). Track B (DWM windows) uses
     // OS-native shadows.
+    const float shadowDensity = config.surface == Surface::Toast ? 0.60f + 0.40f * config.opacity : config.opacity;
     if (pContext && m_shadowEffect && m_shadowMask &&
         config.track == RenderTrack::TrackA_CommandList &&
-        config.opacity > 0.15f && config.shadowOpacity > 0.005f) {
+        shadowDensity > 0.15f && config.shadowOpacity > 0.005f) {
       // [Performance Optimization] Direct GPU Draw
       
       // RESTORE: Essential parameters that were missing in previous edit
       m_shadowEffect->SetInput(0, m_shadowMask.Get());
       
-      float shadowMasterAlpha = config.shadowOpacity * config.opacity;
+      float shadowMasterAlpha = config.shadowOpacity * shadowDensity * config.visibility;
       if (config.theme == ThemeMode::Light) shadowMasterAlpha *= 0.6f;
       m_shadowEffect->SetValue(D2D1_SHADOW_PROP_COLOR, D2D1::ColorF(0, 0, 0, shadowMasterAlpha));
 
@@ -328,7 +309,8 @@ void GeekGlassEngine::DrawGeekGlassPanel(ID2D1RenderTarget* pRT, const GeekGlass
     }
 
     if (pContext && config.enableGeekGlass && config.track == RenderTrack::TrackA_CommandList && 
-        config.pBackgroundCommandList && m_blurEffect && m_cropEffect) {
+        config.pBackgroundCommandList && m_blurEffect && m_cropEffect && m_transformEffect &&
+        m_scaleDownEffect && m_scaleUpEffect && m_colorMatrixEffect) {
         
         float dpiX, dpiY;
         pRT->GetDpi(&dpiX, &dpiY);
@@ -363,7 +345,7 @@ void GeekGlassEngine::DrawGeekGlassPanel(ID2D1RenderTarget* pRT, const GeekGlass
             r*(1-sat)+sat, r*(1-sat), r*(1-sat), 0, 
             g*(1-sat), g*(1-sat)+sat, g*(1-sat), 0, 
             b*(1-sat), b*(1-sat), b*(1-sat)+sat, 0, 
-            0, 0, 0, config.opacity, // [Fix] Respect master opacity slider
+            0, 0, 0, config.visibility, // Frost filters image detail; the film controls density.
             0, 0, 0, 0
         );
         
@@ -395,99 +377,60 @@ void GeekGlassEngine::DrawGeekGlassPanel(ID2D1RenderTarget* pRT, const GeekGlass
         if (pContext && SUCCEEDED(pContext->CreateImageBrush(pFinalImage.Get(), &imageBrushProps, &brushProps, &pImageBrush))) {
             pRT->FillRoundedRectangle(roundedRect, pImageBrush.Get());
         }
-
-        // [UX Fix] Draw tint overlay on top of blurred background only for successful blur rendering.
-        // This avoids double tint overlay fill in flicker fallback mode.
-        if (m_baseTintBrush) {
-            pRT->FillRoundedRectangle(roundedRect, m_baseTintBrush.Get());
-        }
-
-        // Nano-Grain (Micro-Texture)
-        ComPtr<ID2D1SolidColorBrush> grain;
-        pRT->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.012f * config.opacity), &grain);
-        pRT->FillRoundedRectangle(roundedRect, grain.Get());
-    } else if (config.track == RenderTrack::TrackB_DWM) {
-        // Track B: system DWM backdrop (Mica / Mica Alt / Acrylic) supplies the blur.
-        // Only paint a light tint film so the backdrop remains visible. Never use the
-        // heavy Track-A flicker fallback here — that occludes Mica entirely.
-        if (m_baseTintBrush) {
-            pRT->FillRoundedRectangle(roundedRect, m_baseTintBrush.Get());
-        }
-        ComPtr<ID2D1SolidColorBrush> grain;
-        pRT->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.012f * config.opacity), &grain);
-        if (grain) pRT->FillRoundedRectangle(roundedRect, grain.Get());
-    } else {
-        // [Flicker Fallback] Track A without a background capture — raise tint so the
-        // unblurred host content does not flash through the panel.
-        if (m_baseTintBrush) {
-            float fallbackAlpha = 0.35f + (config.opacity * 0.45f);
-            m_baseTintBrush->SetOpacity(fallbackAlpha);
-            pRT->FillRoundedRectangle(roundedRect, m_baseTintBrush.Get());
-            m_baseTintBrush->SetOpacity(config.opacity * config.tintAlpha); // Restore immediately
-        }
     }
 
-    DrawGeekGlassToppings(pRT, config);
+    // The same protected film covers a GPU blur, DWM acrylic or a missing effect.
+    if (!m_baseTintBrush) {
+        DrawPlainPanel(pRT, config);
+        return;
+    }
+    pRT->FillRoundedRectangle(roundedRect, m_baseTintBrush.Get());
+    DrawHighlights(pRT, config);
 }
 
 void GeekGlassEngine::DrawGeekGlassToppings(ID2D1RenderTarget* pRT, const GeekGlassConfig& config) {
-    if (!pRT || !config.enableGeekGlass || config.opacity <= 0.005f) return;
+    if (!pRT || !config.enableGeekGlass || config.visibility <= 0.005f) return;
+    InitializeResources(pRT);
     CreateOrUpdateBrushes(pRT, config);
-
-    D2D1_ROUNDED_RECT roundedRect = D2D1::RoundedRect(config.panelBounds, config.cornerRadius, config.cornerRadius);
-    ComPtr<ID2D1DeviceContext> pContext;
-    pRT->QueryInterface(IID_PPV_ARGS(&pContext));
-    D2D1_PRIMITIVE_BLEND oldBlend = D2D1_PRIMITIVE_BLEND_SOURCE_OVER;
-    if (pContext) oldBlend = pContext->GetPrimitiveBlend();
-
-    // State-folding: Group all Additive primitives together
-    if (pContext && m_diagonalBrush) {
-        pContext->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
-    }
-
-    // 1. Specular (Primary Surface Gradient)
-    if (m_diagonalBrush) {
-        pRT->FillRoundedRectangle(roundedRect, m_diagonalBrush.Get());
-    }
-
-    // State-folding: Transition to SOURCE_OVER for smooth anti-aliased borders
-    if (pContext) {
-        pContext->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
-    }
-
-    // 2. [Geek Upgrade] Gradient Border (Standard Alpha Blend)
-    if (g_config.GlassShowBorders && m_borderBrush && config.strokeWeight > 0.0f) {
-        pRT->DrawRoundedRectangle(roundedRect, m_borderBrush.Get(), config.strokeWeight);
-    }
-
-    // 3. [Structural Depth] Inner Bevel (Micro-refraction)
-    if (g_config.GlassShowBorders && m_bevelBrush && config.strokeWeight > 0.0f) {
-        
-        // Draw slightly inside the main border
-        D2D1_ROUNDED_RECT innerRect = roundedRect;
-        float inset = 0.5f;
-        innerRect.rect.left += inset; innerRect.rect.top += inset;
-        innerRect.rect.right -= inset; innerRect.rect.bottom -= inset;
-        
-        pRT->DrawRoundedRectangle(innerRect, m_bevelBrush.Get(), 0.5f);
-    }
-
-    // Final Restore
-    if (pContext) pContext->SetPrimitiveBlend(oldBlend);
+    DrawHighlights(pRT, config);
 }
 
-GeekGlassConfig GetGlobalThemeConfig() {
+void GeekGlassEngine::DrawHighlights(ID2D1RenderTarget* pRT, const GeekGlassConfig& config) {
+    const auto panel = D2D1::RoundedRect(config.panelBounds, config.cornerRadius, config.cornerRadius);
+    if (m_sheenBrush) pRT->FillRoundedRectangle(panel, m_sheenBrush.Get());
+    if (!g_config.GlassShowBorders || config.strokeWeight <= 0.0f) return;
+
+    const float stroke = config.strokeWeight;
+    if (config.theme == ThemeMode::Light) DrawOutline(pRT, config);
+    if (m_borderBrush) pRT->DrawRoundedRectangle(panel, m_borderBrush.Get(), stroke);
+
+    if (m_bevelBrush) {
+        const float inset = stroke * 0.80f;
+        const auto& r = config.panelBounds;
+        const auto inside = D2D1::RectF(r.left + inset, r.top + inset, r.right - inset, r.bottom - inset);
+        const float corner = std::max(0.0f, config.cornerRadius - inset);
+        pRT->DrawRoundedRectangle(D2D1::RoundedRect(inside, corner, corner), m_bevelBrush.Get(), stroke * 0.7f);
+    }
+}
+
+GeekGlassConfig GetGlobalThemeConfig(Surface role, D2D1_RECT_F bounds, float radius, float scale) {
     GeekGlassConfig config;
     config.enableGeekGlass = g_config.EnableGeekGlass;
     config.theme = IsLightThemeActive() ? ThemeMode::Light : ThemeMode::Dark;
-    config.blurStandardDeviation = g_config.GlassBlurSigma;
+    config.blurStandardDeviation = g_config.GlassBlurSigma * scale;
     config.tintAlpha = g_config.GlassTintAlpha;
     config.specularOpacity = g_config.GlassSpecularOpacity;
     config.shadowOpacity = g_config.GlassShadowOpacity;
-    config.opacity = g_config.GlassModalsOpacity / 100.0f;
+    config.surface = role;
+    config.scale = scale;
+    config.panelBounds = bounds;
+    const float density = role == Surface::Toast ? g_config.GlassOsdOpacity :
+                          role == Surface::Modal ? g_config.GlassModalsOpacity :
+                          role == Surface::Menu ? g_config.GlassMenusOpacity : g_config.GlassPanelsOpacity;
+    config.opacity = std::clamp(density / 100.0f, 0.0f, 1.0f);
     config.tintProfile = g_config.GlassTintProfile;
     config.customTintColor = D2D1::ColorF(g_config.GlassCustomTintR, g_config.GlassCustomTintG, g_config.GlassCustomTintB);
-    config.cornerRadius = 8.0f;
+    config.cornerRadius = radius;
     config.track = RenderTrack::TrackA_CommandList;
     config.strokeWeight = g_config.GetVectorStrokeWeight();
     return config;

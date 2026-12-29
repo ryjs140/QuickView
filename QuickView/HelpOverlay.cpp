@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "UiFont.h"
 #include "HelpOverlay.h"
+#include "FrameClock.h"
 #include "GalleryOverlay.h"
 #include "AppStrings.h"
 #include "EditState.h"
@@ -34,15 +35,13 @@ void HelpOverlay::SetUIScale(float scale) {
 
 
 void HelpOverlay::CreateResources(ID2D1RenderTarget* pRT) {
-    if (!m_brushBg) {
+    if (!m_brushText) {
         const auto& tp = QuickView::UI::Theme::GetThemePalette();
         bool isLight = tp.isLight;
-        D2D1_COLOR_F bgClr = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f);
         D2D1_COLOR_F txtClr = isLight ? D2D1::ColorF(0.12f, 0.12f, 0.15f, 1.0f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f);
         D2D1_COLOR_F headClr = tp.accentText;
         D2D1_COLOR_F bordClr = isLight ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.15f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.15f);
 
-        pRT->CreateSolidColorBrush(bgClr, &m_brushBg);
         pRT->CreateSolidColorBrush(txtClr, &m_brushText);
         pRT->CreateSolidColorBrush(headClr, &m_brushHeader);
         pRT->CreateSolidColorBrush(bordClr, &m_brushBorder);
@@ -51,17 +50,15 @@ void HelpOverlay::CreateResources(ID2D1RenderTarget* pRT) {
         pRT->CreateSolidColorBrush(D2D1::ColorF(1.0f, 0.2f, 0.2f, 0.8f), &m_brushCloseBg);
     }
 
-    if (m_brushBg) {
+    if (m_brushText) {
         const auto& tp = QuickView::UI::Theme::GetThemePalette();
         bool isLight = tp.isLight;
-        D2D1_COLOR_F bgClr = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f);
         D2D1_COLOR_F txtClr = isLight ? D2D1::ColorF(0.12f, 0.12f, 0.15f, 1.0f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f);
         D2D1_COLOR_F headClr = tp.accentText;
         D2D1_COLOR_F bordClr = isLight ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.15f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.15f);
         D2D1_COLOR_F scrlBg = isLight ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.05f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.1f);
         D2D1_COLOR_F scrlTh = isLight ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.2f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.3f);
 
-        m_brushBg->SetColor(bgClr);
         m_brushText->SetColor(txtClr);
         m_brushHeader->SetColor(headClr);
         m_brushBorder->SetColor(bordClr);
@@ -100,6 +97,7 @@ void HelpOverlay::RebuildList() {
 
 void HelpOverlay::SetVisible(bool visible) {
     if (visible != m_visible) {
+        m_wheel.Stop();
         m_visible = visible;
         if (visible) {
             RebuildList(); // Refresh text in case language changed
@@ -148,52 +146,12 @@ void HelpOverlay::Render(ID2D1RenderTarget* pRT, float winW, float winH) {
 
     m_finalRect = D2D1::RectF(x, y, x + panelW, y + panelH);
 
-    // Panel Bg (Geek Glass or Fallback)
-    ComPtr<ID2D1DeviceContext> dc;
-    if (SUCCEEDED(pRT->QueryInterface(IID_PPV_ARGS(&dc))) && m_bgCmdList) {
-        m_geekGlass.InitializeResources(dc.Get());
-        
-        QuickView::UI::GeekGlass::GeekGlassConfig config;
-        config.theme = IsLightThemeActive() ? QuickView::UI::GeekGlass::ThemeMode::Light : QuickView::UI::GeekGlass::ThemeMode::Dark;
-        config.panelBounds = m_finalRect;
-        config.cornerRadius = 8.0f * s;
-        config.enableGeekGlass = g_config.EnableGeekGlass;
-        config.tintProfile = g_config.GlassTintProfile;
-        config.customTintColor = D2D1::ColorF(g_config.GlassCustomTintR, g_config.GlassCustomTintG, g_config.GlassCustomTintB, g_config.GlassTintAlpha);
-        config.tintAlpha = g_config.GlassTintAlpha;
-        config.specularOpacity = g_config.GlassSpecularOpacity;
-        config.blurStandardDeviation = g_config.GlassBlurSigma * m_uiScale;
-        config.opacity = 0.95f; 
-        if (g_config.EnableGeekGlass) {
-            config.opacity = g_config.GlassModalsOpacity / 100.0f;
-        }
-        config.strokeWeight = g_config.GetVectorStrokeWeight();
-        config.shadowOpacity = g_config.GlassShadowOpacity;
-        config.pBackgroundCommandList = m_bgCmdList;
-        config.backgroundTransform = m_bgTransform;
-        
-        m_geekGlass.DrawGeekGlassPanel(dc.Get(), config);
-
-        // [Material Boost] Consistency
-        if (g_config.EnableGeekGlass) {
-            float masterOpacity = g_config.GlassModalsOpacity / 100.0f;
-            
-            // Theme-aware Material Filler
-            bool isLight = IsLightThemeActive();
-            D2D1_COLOR_F fillerColor = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f);
-            m_brushBg->SetColor(fillerColor);
-            m_brushBg->SetOpacity(masterOpacity); 
-
-            // [Fix] Consistent corner radius
-            pRT->FillRoundedRectangle(D2D1::RoundedRect(m_finalRect, config.cornerRadius, config.cornerRadius), m_brushBg.Get());
-            
-            // Restore High-end Reflexes
-            m_geekGlass.DrawGeekGlassToppings(dc.Get(), config);
-        }
-    } else {
-        m_brushBg->SetOpacity(1.0f);
-        pRT->FillRoundedRectangle(D2D1::RoundedRect(m_finalRect, 8.0f * s, 8.0f * s), m_brushBg.Get());
-    }
+    auto glass = QuickView::UI::GeekGlass::GetGlobalThemeConfig(
+        QuickView::UI::GeekGlass::Surface::Modal, m_finalRect, 8.0f * s, m_uiScale);
+    glass.pBackgroundCommandList = m_bgCmdList;
+    glass.backgroundTransform = m_bgTransform;
+    glass.strokeWeight = 0.0f; // The help overlay owns its border.
+    m_geekGlass.DrawGeekGlassPanel(pRT, glass);
     pRT->DrawRoundedRectangle(D2D1::RoundedRect(m_finalRect, 8.0f * s, 8.0f * s), m_brushBorder.Get(), 1.0f * s);
 
     // Header Title
@@ -291,18 +249,20 @@ void HelpOverlay::DrawScrollbar(ID2D1RenderTarget* pRT, float x, float y, float 
     pRT->FillRoundedRectangle(D2D1::RoundedRect(thumb, 2, 2), m_brushScrollThumb.Get());
 }
 
+bool HelpOverlay::AdvanceScroll() {
+    if (!m_wheel.Active()) return false;
+    m_scrollOffset = m_wheel.Advance(QuickView::Motion::Now());
+    return m_wheel.Active();
+}
+
 bool HelpOverlay::OnMouseWheel(float delta) {
     if (!m_visible) return false;
     
-    m_scrollOffset += delta * 0.5f; 
-    
-    float visibleH = MAX_HEIGHT * m_uiScale - 70.0f * m_uiScale; // Adjusted for margins
-    float overflow = m_contentHeight - visibleH;
-    
-    if (m_scrollOffset > 0) m_scrollOffset = 0;
-    if (overflow > 0 && m_scrollOffset < -overflow) m_scrollOffset = -overflow;
-    if (overflow <= 0) m_scrollOffset = 0; 
-    
+    const float visibleH = (MAX_HEIGHT - 70.0f) * m_uiScale;
+    const float overflow = (std::max)(0.0f, m_contentHeight - visibleH);
+    QuickView::Motion::ScrollBy(m_wheel, m_scrollOffset, delta * 0.5f, -overflow, 0.0f,
+                                g_config.GlassUIAnimations, QuickView::Motion::Now());
+    if (m_wheel.Active()) QuickView::frameClock.Set(QuickView::MotionTrack::Scroll);
     return true;
 }
 

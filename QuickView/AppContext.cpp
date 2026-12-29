@@ -8,6 +8,7 @@ void SmoothZoomState::Reset() {
     Active = false;
     ImageId = 0;
     AnimateWindow = false;
+    ShowZoomOsd = false;
     HasAnchor = false;
     AnchorScreenPt = { 0, 0 };
     SourceWindowRect = { 0, 0, 0, 0 };
@@ -23,7 +24,6 @@ void SmoothZoomState::Reset() {
     AnchorImageY = 0.0f;
     LastWinW = 0.0f;
     LastWinH = 0.0f;
-    LastTick = 0;
 }
 
 AppContext& AppContext::GetInstance() {

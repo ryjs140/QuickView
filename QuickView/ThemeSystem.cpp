@@ -260,8 +260,13 @@ namespace QuickView::UI::ThemeSystem {
         get_color("accent_color", config.ThemeCustomAccentR, config.ThemeCustomAccentG, config.ThemeCustomAccentB);
         get_color("text_color", config.ThemeCustomTextR, config.ThemeCustomTextG, config.ThemeCustomTextB);
 
-        get_int("canvas_color", config.CanvasColor);
-        get_int("canvas_effect_style", config.CanvasEffectStyle);
+        int canvasColor = -1, canvasEffect = -1;
+        get_int("canvas_color", canvasColor);
+        get_int("canvas_effect_style", canvasEffect);
+        if (canvasColor >= 0 || canvasEffect >= 0) {
+            if (canvasEffect < 0 && canvasColor < 4) canvasEffect = config.CanvasEffectStyle;
+            config.LoadCanvasStyle(canvasColor >= 0 ? canvasColor : config.CanvasColor, canvasEffect);
+        }
         get_color("canvas_custom", config.CanvasCustomR, config.CanvasCustomG, config.CanvasCustomB);
 
         const int schemaVersion = (importedVersion >= 1.19f) ? 2 : 1;

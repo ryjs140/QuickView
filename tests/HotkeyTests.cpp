@@ -1,9 +1,43 @@
 #include "pch.h"
 #include <gtest/gtest.h>
 #include "EditState.h"
+#include "WheelInput.h"
+
+TEST(MouseGestureTest, WheelUsesModifiersFromTheSameMessageAsTheDelta) {
+    using namespace MouseModMask;
+    EXPECT_EQ(FromWheel(MAKEWPARAM(0, -120), false, false), None);
+    EXPECT_EQ(FromWheel(MAKEWPARAM(MK_CONTROL, 15), false, false), Ctrl);
+    EXPECT_EQ(FromWheel(MAKEWPARAM(MK_SHIFT, -15), false, false), Shift);
+    EXPECT_EQ(FromWheel(MAKEWPARAM(MK_CONTROL | MK_SHIFT, 120), true, false), Ctrl | Shift | Alt);
+    EXPECT_EQ(FromWheel(MAKEWPARAM(MK_RBUTTON | MK_CONTROL, -120), false, false), HoldRight | Ctrl);
+    EXPECT_EQ(FromWheel(MAKEWPARAM(MK_LBUTTON | MK_MBUTTON, 120), false, false), HoldLeft | HoldMiddle);
+    EXPECT_EQ(FromWheel(MAKEWPARAM(MK_XBUTTON1, 120), false, true), HoldX2);
+    EXPECT_EQ(FromWheel(MAKEWPARAM(MK_XBUTTON2, 120), false, true), HoldX1);
+    EXPECT_EQ(FromWheel(MAKEWPARAM(MK_XBUTTON1 | MK_SHIFT, 120), false, false), HoldX1 | Shift);
+}
+#include "AppStrings.h"
 
 // Define a dummy g_hotkeys if the compiler/linker requires it due to EditState.h extern
 std::array<HotkeyBinding, static_cast<size_t>(HotkeyAction::Count)> g_hotkeys = {};
+
+TEST(HotkeyTest, CopyImageUsesTheSameChineseLabelInMenusAndBindings) {
+    using namespace AppStrings;
+    SetLanguage(Language::ChineseTraditional);
+    EXPECT_STREQ(g.Context_CopyPixels, L"複製圖片\tCtrl+C");
+    EXPECT_STREQ(g.OSD_PixelsExtracting, L"正在複製圖片…");
+    EXPECT_STREQ(g.OSD_PixelsCopied, L"圖片已複製到剪貼簿");
+    EXPECT_EQ(GetHotkeyActionName(HotkeyAction::CopyPixels), L"複製圖片");
+    EXPECT_EQ(GetMouseActionTargetName(MouseActionTarget::CopyPixels), L"複製圖片");
+    SetLanguage(Language::ChineseSimplified);
+    EXPECT_STREQ(g.Context_CopyPixels, L"复制图片\tCtrl+C");
+    EXPECT_STREQ(g.OSD_PixelsExtracting, L"正在复制图片…");
+    EXPECT_STREQ(g.OSD_PixelsCopied, L"图片已复制到剪贴板");
+    EXPECT_EQ(GetHotkeyActionName(HotkeyAction::CopyPixels), L"复制图片");
+    EXPECT_EQ(GetMouseActionTargetName(MouseActionTarget::CopyPixels), L"复制图片");
+    EXPECT_EQ(GetHotkeyActionName(HotkeyAction::CopyFileItem), L"复制文件");
+    EXPECT_EQ(GetHotkeyActionName(HotkeyAction::CopyPath), L"复制路径");
+    SetLanguage(Language::Auto);
+}
 
 TEST(HotkeyTest, KeyComboIsEmptyFiltersModifiers) {
     // Empty key combo
