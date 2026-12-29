@@ -727,9 +727,24 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
     float shadowMargin = 60.0f * m_uiScale;
     params.contentBounds.left -= shadowMargin;
     params.contentBounds.top -= shadowMargin;
-    if (PhotoPreviewIndex() >= 0) params.contentBounds.top = 0;
     params.contentBounds.right += shadowMargin;
     params.contentBounds.bottom += shadowMargin;
+
+    const auto& track = m_photoTrack;
+    const int count = static_cast<int>(g_navigator.Count());
+    const int preview = PhotoPreviewIndex();
+    const bool showPreview = track.right > track.left && m_textFormatUI && preview >= 0 && preview < count;
+    const float px = PhotoSeek::Position(preview, track.left, track.right, count);
+    PhotoSeek::PreviewLayout frame{};
+    if (showPreview) {
+      const float bottom = m_bgRect.rect.top - (m_animMode ? 12 : 8) * m_uiScale;
+      frame = PhotoSeek::LayoutPreview(px, m_layoutWidth, bottom, m_uiScale, g_config.PhotoPreviewPercent);
+      // Include the preview shadow at either end without allocating a window-sized layer.
+      const float extent = frame.halfWidth + 2 * m_uiScale;
+      params.contentBounds.left = (std::min)(params.contentBounds.left, frame.centerX - extent);
+      params.contentBounds.right = (std::max)(params.contentBounds.right, frame.centerX + extent);
+      params.contentBounds.top = (std::min)(params.contentBounds.top, frame.top - m_uiScale);
+    }
 
     if (m_animMode) {
       params.contentBounds.top -= 10.0f * m_uiScale; // Extra room for progress bar
@@ -784,13 +799,10 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
         pRT->FillRoundedRectangle(m_bgRect, m_brushBg.Get());
     }
     
-    const auto& track = m_photoTrack;
     if (track.right > track.left) {
       const float s = m_uiScale;
-      const int count = static_cast<int>(g_navigator.Count());
       const int index = IsSeekingPhoto() && m_seekCount == count ? m_seekIndex : g_navigator.Index();
       const float x = PhotoSeek::Position(index, track.left, track.right, count);
-      const int preview = PhotoPreviewIndex();
       const auto rail = PhotoSeek::RailAt(m_bgRect.rect.top, s, preview >= 0 && preview == index, IsSeekingPhoto());
       // A neutral split rail leaves the theme accent for toggled toolbar actions.
       auto capsule = [&](float left, float right, float height, float opacity) {
@@ -805,34 +817,33 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
       capsule(track.left, x - rail.gapExtent, rail.thickness, 0.78f);
       capsule(x + rail.gapExtent, track.right, rail.thickness, 0.26f);
       capsule(x - rail.thumbWidth / 2, x + rail.thumbWidth / 2, rail.thumbHeight, 1.f);
-      if (m_textFormatUI && preview >= 0 && preview < count) {
-        const float px = PhotoSeek::Position(preview, track.left, track.right, count);
+      if (showPreview) {
         // Point to the prospective image without moving the current-image marker.
         if (std::abs(px - x) > rail.gapExtent + 2 * s) {
           capsule(px - s, px + s, 6 * s, 0.85f);
         }
-        const float cx = PhotoSeek::PreviewCenter(px, m_layoutWidth, s);
-        const float bottom = m_bgRect.rect.top - (m_animMode ? 12 : 8) * s;
-        const float height = std::clamp(bottom - 32 * s, 0.f, 96 * s);
-        auto bmp = LookupPhotoPreview(preview, pRT);
-        const float top = bottom - 24 * s - (bmp ? height + 4 * s : 0);
-        const float half = (bmp ? 80 : 54) * s;
-        const auto panel = D2D1::RectF(cx - half, top, cx + half, bottom);
+        const float cx = frame.centerX, cy = frame.imageCenterY, bottom = frame.bottom;
+        const auto panel = D2D1::RectF(cx - frame.halfWidth, frame.top, cx + frame.halfWidth, bottom);
         m_brushWork->SetColor(tp.shadow);
-        const auto shadow = D2D1::RectF(panel.left - s, top, panel.right + s, bottom + 2 * s);
+        const auto shadow = D2D1::RectF(panel.left - s, panel.top, panel.right + s, bottom + 2 * s);
         pRT->FillRoundedRectangle(D2D1::RoundedRect(shadow, 10*s, 10*s), m_brushWork.Get());
         m_brushWork->SetColor(tp.tooltipBg);
         pRT->FillRoundedRectangle(D2D1::RoundedRect(panel, 9*s, 9*s), m_brushWork.Get());
-        if (bmp && height > 0) {
+        auto bmp = LookupPhotoPreview(preview, pRT);
+        if (bmp && frame.imageHeight > 0) {
           const auto size = bmp->GetSize();
-          const float scale = (std::min)(148 * s / size.width, height / size.height);
+          const float scale = (std::min)(frame.imageWidth / size.width, frame.imageHeight / size.height);
           const float w = size.width * scale / 2, h = size.height * scale / 2;
-          const float cy = top + 5 * s + height / 2;
           pRT->DrawBitmap(bmp.Get(), D2D1::RectF(cx-w, cy-h, cx+w, cy+h));
+        } else if (frame.imageHeight > 0) {
+          const auto slot = D2D1::RectF(cx - frame.imageWidth / 2, cy - frame.imageHeight / 2,
+                                        cx + frame.imageWidth / 2, cy + frame.imageHeight / 2);
+          m_brushWork->SetColor(tp.subtleTint);
+          pRT->FillRoundedRectangle(D2D1::RoundedRect(slot, 5*s, 5*s), m_brushWork.Get());
         }
         wchar_t label[32];
         swprintf_s(label, L"%d / %d", preview + 1, count);
-        const auto box = D2D1::RectF(cx - half, bottom - 24 * s, cx + half, bottom);
+        const auto box = D2D1::RectF(panel.left, frame.captionTop, panel.right, bottom);
         pRT->DrawText(label, static_cast<UINT32>(wcslen(label)), m_textFormatUI.Get(), box, m_brushIcon.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
       }
     }

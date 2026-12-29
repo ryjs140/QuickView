@@ -186,13 +186,13 @@ void ThumbnailManager::SubmitVisible(std::vector<QuickView::Gallery::Request>& r
     if (!requests.empty()) m_ready.notify_all();
 }
 
-void ThumbnailManager::SubmitPreview(size_t id, const std::wstring& path) {
+void ThumbnailManager::SubmitPreview(size_t id, const std::wstring& path, int target) {
     bool needed = false;
-    GetThumbnail(id, nullptr, PreviewPixels, needed);
+    GetThumbnail(id, nullptr, target, needed);
     if (!needed) return;
     {
         std::lock_guard lock(m_queueMutex);
-        m_schedule.Preview({id, path, 0, PreviewPixels, false, false, 0});
+        m_schedule.Preview({id, path, 0, target, false, false, 0});
     }
     m_ready.notify_all();
 }

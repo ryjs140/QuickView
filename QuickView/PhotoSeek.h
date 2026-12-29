@@ -42,8 +42,39 @@ inline int HoverIndex(float x, float left, float right, int count, int current, 
     return IndexAt(x, left, right, count);
 }
 
-inline float PreviewCenter(float x, float width, float scale) {
-    const float margin = (std::min)(width / 2, 84 * scale);
-    return std::clamp(x, margin, width - margin);
+inline constexpr float PreviewMinPercent = 75.f;
+inline constexpr float PreviewMaxPercent = 200.f;
+inline constexpr float PreviewDefaultPercent = 100.f;
+
+inline float PreviewPercent(float value) {
+    return std::isfinite(value) ? std::clamp(value, PreviewMinPercent, PreviewMaxPercent)
+                                : PreviewDefaultPercent;
+}
+
+inline float PreferredImageWidth(float scale, float percent) {
+    return (160 * PreviewPercent(percent) / 100 - 12) * scale;
+}
+
+// Geometry is determined before a cache lookup. Only the contents of the
+// image area change when a decode finishes, fails or replaces a smaller hit.
+struct PreviewLayout {
+    float centerX, top, bottom, halfWidth;
+    float imageWidth, imageHeight, imageCenterY, captionTop;
+};
+
+inline PreviewLayout LayoutPreview(float x, float windowWidth, float bottom,
+                                   float scale, float percent) {
+    const float margin = 4 * scale;
+    const float captionTop = bottom - 24 * scale;
+    const float preferredWidth = PreferredImageWidth(scale, percent) + 12 * scale;
+    const float width = (std::min)(preferredWidth, (std::max)(0.f, windowWidth - 2 * margin));
+    const float imageWidth = (std::max)(0.f, width - 12 * scale);
+    const float availableHeight = (std::max)(0.f, captionTop - 2 * margin);
+    const float imageHeight = (std::min)(imageWidth * (96.f / 148.f), availableHeight);
+    const float top = captionTop - imageHeight - margin;
+    const float inset = (std::min)(windowWidth / 2, width / 2 + margin);
+    const float cx = std::clamp(x, inset, windowWidth - inset);
+    return {cx, top, bottom, width / 2, imageWidth, imageHeight,
+            top + margin + imageHeight / 2, captionTop};
 }
 }

@@ -364,6 +364,7 @@ namespace AppStrings {
         const wchar_t* Settings_Label_UIBorders = nullptr;
         const wchar_t* Settings_Tooltip_RoundedCorners = nullptr;
         const wchar_t* Settings_Label_LockToolbar = nullptr;
+        const wchar_t* Settings_Label_PhotoPreviewSize = nullptr;
         const wchar_t* Settings_Label_WindowMinSize = nullptr;
         const wchar_t* Settings_Label_WindowMaxSizePercent = nullptr;
         const wchar_t* Settings_Label_ShowBorderIndicator = nullptr;
