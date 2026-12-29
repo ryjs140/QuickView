@@ -374,7 +374,7 @@ bool g_animPlaying = true;
 static bool g_showAnimDirtyRect = false; // [v10.5] Dirty rect debug overlay
 OSDState g_osd; // Removed static, explicitly Global
 QuickView::PendingClipboardSnapshot g_pendingClipboard;
-bool g_pendingRegistryCheck = false;
+
 static const UINT_PTR TIMER_ID_SETTINGS_CARET = 991;
 static const UINT_PTR TIMER_ID_REGISTRY_CHECK = 993;
 
@@ -9756,7 +9756,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
     }
     g_isBootingWithImage = hasInitialImage;
 
-    AppStrings::Init();
     AppStrings::SetLanguage((AppStrings::Language)g_config.Language);
 
     // [RAW+JPEG Pairing] Capture-time fallback reader (LibRaw for RAW, WIC
@@ -9768,26 +9767,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
     // Now safe to start ETW
     EtwScope etwScope;
 
-    // [The Golden Path] Smart Lazy Registration: Check and self-repair user-selected associations.
-    // Bypass logic: Skip if MSIX/Store packaged, Portable Mode, AutoRepair disabled, or already synced.
-    if (!SystemInfo::IsPackagedApp() && !g_config.PortableMode && g_config.FileAssocAutoRepair) {
-        std::wstring currentVer = SettingsOverlay::GetAppVersion();
-        std::wstring currentPath = QuickView::GetCurrentExecutablePath();
-
-        const QuickView::FileAssocOptions assocOpts = SettingsOverlay::BuildCurrentAssocOptions();
-        std::wstring currentHash = QuickView::FormatAssocOptionsHash(QuickView::ComputeAssocOptionsHash(assocOpts));
-
-        const bool versionMatch = (currentVer == g_config.LastRegisteredVersion);
-        const bool pathMatch = (_wcsicmp(currentPath.c_str(), g_config.LastRegisteredPath.c_str()) == 0);
-        const bool hashMatch = (currentHash == g_config.LastRegisteredAssocHash);
-        const bool needsCheck = !versionMatch || !pathMatch || !hashMatch;
-
-        // Defer registry check/repair until the window is idle (1000ms timer).
-        if (needsCheck) {
-            g_pendingRegistryCheck = true;
-        }
-    }
-    
     [[maybe_unused]] HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     UINT primaryDpi = GetDpiForSystem();
     if (primaryDpi == 0) primaryDpi = USER_DEFAULT_SCREEN_DPI;
@@ -9821,6 +9800,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
     RECT workArea = { 0, 0, screenW, screenH };
     if (GetMonitorInfoW(hMonCursor, &miWork)) {
         workArea = miWork.rcWork;
+    }
+
+    // Overlap device creation with header I/O. Keep globals unpublished during WM_CREATE.
+    auto bootRenderer = std::make_unique<CRenderEngine>();
+    if (FAILED(bootRenderer->Initialize())) {
+        QV_LOG("Init_Error", TraceLoggingString("RenderEngine initialization failed. Exiting gracefully.", "Action"));
+        bootRenderer.reset();
+        UnregisterClassW(g_szClassName, hInstance);
+        CoUninitialize();
+        if (argv) LocalFree(argv);
+        return 0;
     }
 
     int peekW = 0, peekH = 0;
@@ -9972,17 +9962,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
     // Just sync runtime state
     g_runtime.SyncFrom(g_config);
 
-    g_renderEngine = std::make_unique<CRenderEngine>();
+    g_renderEngine = std::move(bootRenderer);
     g_pRenderEngine = g_renderEngine.get();
-    if (FAILED(g_renderEngine->Initialize(hwnd))) {
-        QV_LOG("Init_Error", TraceLoggingString("RenderEngine initialization failed. Exiting gracefully.", "Action"));
-        g_renderEngine.reset();
-        DestroyWindow(hwnd);
-        UnregisterClassW(g_szClassName, hInstance);
-        CoUninitialize();
-        if (argv) LocalFree(argv);
-        return 0;
-    }
     g_imageLoader = std::make_unique<CImageLoader>(); g_imageLoader->Initialize(g_renderEngine->GetWICFactory());
     g_pImageLoader = g_imageLoader.get();
     g_imageEngine = std::make_unique<ImageEngine>(g_imageLoader.get());
@@ -13129,7 +13110,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
     }
     case WM_CREATE: {
         // [Startup Optimization] Defer heavy registry maintenance to idle time (1000ms)
-        if (g_pendingRegistryCheck) {
+        if (!g_config.PortableMode && g_config.FileAssocAutoRepair) {
             SetTimer(hwnd, TIMER_ID_REGISTRY_CHECK, 1000, nullptr);
         }
 
@@ -14093,17 +14074,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         // [Startup Optimization] Handle deferred registry check
         if (wParam == TIMER_ID_REGISTRY_CHECK) {
             KillTimer(hwnd, TIMER_ID_REGISTRY_CHECK);
-            g_pendingRegistryCheck = false;
             
             if (!SystemInfo::IsPackagedApp() && !g_config.PortableMode && g_config.FileAssocAutoRepair) {
-                if (SettingsOverlay::IsRegistrationNeeded()) {
-                    SettingsOverlay::RegisterAssociations(); // Syncs delta changes and updates INI hash
-                } else {
-                    const QuickView::FileAssocOptions assocOpts = SettingsOverlay::BuildCurrentAssocOptions();
+                const auto version = SettingsOverlay::GetAppVersion();
+                const auto path = QuickView::GetCurrentExecutablePath();
+                const auto hash = QuickView::FormatAssocOptionsHash(
+                    QuickView::ComputeAssocOptionsHash(SettingsOverlay::BuildCurrentAssocOptions()));
+                if (version == g_config.LastRegisteredVersion &&
+                    _wcsicmp(path.c_str(), g_config.LastRegisteredPath.c_str()) == 0 &&
+                    hash == g_config.LastRegisteredAssocHash) return 0;
 
-                    g_config.LastRegisteredVersion = SettingsOverlay::GetAppVersion();
-                    g_config.LastRegisteredPath = QuickView::GetCurrentExecutablePath();
-                    g_config.LastRegisteredAssocHash = QuickView::FormatAssocOptionsHash(QuickView::ComputeAssocOptionsHash(assocOpts));
+                if (SettingsOverlay::IsRegistrationNeeded()) {
+                    SettingsOverlay::RegisterAssociations();
+                } else {
+                    g_config.LastRegisteredVersion = version;
+                    g_config.LastRegisteredPath = path;
+                    g_config.LastRegisteredAssocHash = hash;
                     SaveConfig();
                 }
             }
@@ -22202,10 +22188,10 @@ bool HandleHotkeyAction(HWND hwnd, HotkeyAction action) {
         return true;
 
     case HotkeyAction::SuperResolution: {
+        if (!QuickView::PluginHost::Instance().IsSrPluginEnabled()) return true;
         if (QuickView::PluginHost::Instance().GetSrPluginInstallState() == QuickView::PluginInstallState::NotInstalled) {
-            return true;
-        }
-        if (!QuickView::PluginHost::Instance().IsSrPluginEnabled()) {
+            g_osd.Show(hwnd, AppStrings::g.OSD_SrPluginDisabledOrMissing, true, false,
+                       D2D1::ColorF(1.0f, 0.4f, 0.4f), OSDPosition::Bottom, 3000);
             return true;
         }
         auto models = QuickView::PluginHost::Instance().GetCurrentSrModels();

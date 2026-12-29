@@ -22,6 +22,7 @@
 #include <string>
 #include <memory>
 #include <chrono>
+#include <functional>
 
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "dcomp.lib")
@@ -108,6 +109,7 @@ struct GeekMenuItem {
     bool isChecked = false;
     bool isDanger = false;       // Red hover (Delete button)
     std::vector<GeekMenuItem> submenu;
+    std::function<void(std::vector<GeekMenuItem>&, LinearWideStringPool&)> populateSubmenu;
 
     // Runtime layout (set by CalculateLayout)
     D2D1_RECT_F hitRect = {};
@@ -221,6 +223,8 @@ private:
     // Animation
     void StartAnimation();
     void TickAnimation();
+    void ApplyAnimation();
+    float ActionRadius() const;
 
     // --- Data ---
     std::vector<ActionButton> m_actions;
