@@ -73,6 +73,7 @@ public:
     ~Toolbar();
 
     void Init(ID2D1RenderTarget* pRT);
+    int PhotoPreviewIndex() const { return IsSeekingPhoto() ? m_seekIndex : m_photoHover; }
     bool BeginPhotoSeek(float x, float y);
     bool UpdatePhotoSeek(float x);
     int EndPhotoSeek();
@@ -220,6 +221,7 @@ private:
     bool m_animSpeedDownHover = false;
     
     D2D1_RECT_F m_photoTrack = {};
+    int m_photoHover = -1;
     int m_seekCount = 0;
     int m_seekIndex = -1;
     float m_seekStartX = 0;

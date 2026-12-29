@@ -1491,6 +1491,7 @@ static void EnsureUpdateInitialized(HWND hwnd);
 static void EnsureInfoPanelDataLoaded(HWND hwnd);
 static void RefreshToolbarSafeLayout(HWND hwnd);
 static void SyncToolbarHoverFromCursor(HWND hwnd);
+static void SchedulePhotoPreview(HWND hwnd);
 static void RequestCloseWindow(HWND hwnd);
 static void StopSlideshow(HWND hwnd);
 static bool IsAnyInlineInputFocused();
@@ -8230,6 +8231,7 @@ static void SyncToolbarHoverFromCursor(HWND hwnd) {
     if (insideClient) {
         UpdateToolbarInteractionAtClientPt(hwnd, pt, winW, winH);
         if (g_toolbar.OnMouseMove(static_cast<float>(pt.x), static_cast<float>(pt.y))) {
+            SchedulePhotoPreview(hwnd);
             RequestRepaint(PaintLayer::Static);
         }
     } else {
@@ -9687,6 +9689,22 @@ static void EnsureThumbMgrInitialized(HWND hwnd) {
     g_thumbMgrInitialized = true;
     g_thumbMgr.Initialize(hwnd, g_imageLoader.get());
     g_gallery.Initialize(&g_thumbMgr, &GetPaneContext(PaneSlot::Primary).navigator);
+}
+
+// Resolve Explorer paths only after the pointer settles. The render path is cache-only.
+static constexpr UINT_PTR TIMER_PHOTO_PREVIEW = 3017;
+
+ComPtr<ID2D1Bitmap> LookupPhotoPreview(int index, ID2D1RenderTarget* rt) {
+    if (!g_thumbMgrInitialized || index < 0) return nullptr;
+    const auto id = g_navigator.GetImageID(index);
+    return id ? g_thumbMgr.GetThumbnail(id, L"", rt) : nullptr;
+}
+
+static void SchedulePhotoPreview(HWND hwnd) {
+    if (g_toolbar.PhotoPreviewIndex() >= 0)
+        SetTimer(hwnd, TIMER_PHOTO_PREVIEW, 90, nullptr);
+    else
+        KillTimer(hwnd, TIMER_PHOTO_PREVIEW);
 }
 
 static void EnsureInfoPanelDataLoaded(HWND hwnd) {
@@ -14049,6 +14067,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
     }
 
     case WM_TIMER: {
+        if (wParam == TIMER_PHOTO_PREVIEW) {
+            KillTimer(hwnd, TIMER_PHOTO_PREVIEW);
+            const int index = g_toolbar.PhotoPreviewIndex();
+            if (index < 0 || !g_toolbar.IsVisible() || index >= static_cast<int>(g_navigator.Count())) return 0;
+            EnsureThumbMgrInitialized(hwnd);
+            if (!g_thumbMgrInitialized) return 0;
+            const std::wstring path = g_navigator.GetFile(index);
+            const auto id = g_navigator.GetImageID(index);
+            if (id && !path.empty() && index == g_toolbar.PhotoPreviewIndex()) {
+                g_thumbMgr.QueueRequest(id, path.c_str(), 0);
+                RequestRepaint(PaintLayer::Static);
+            }
+            return 0;
+        }
         if (wParam == IDT_SLIDESHOW) {
             if (g_slideshowState.IsActive && g_slideshowState.IsPlaying) {
                 if (CheckUnsavedChanges(hwnd, QuickView::PendingAction::NavigateNext)) {
@@ -14818,7 +14850,10 @@ case WM_DESTROY: {
      // Mouse Interaction
      case WM_MOUSEMOVE: {
           if (g_toolbar.IsSeekingPhoto()) {
-              if (g_toolbar.UpdatePhotoSeek((short)LOWORD(lParam))) RequestRepaint(PaintLayer::Static);
+              if (g_toolbar.UpdatePhotoSeek((short)LOWORD(lParam))) {
+                  SchedulePhotoPreview(hwnd);
+                  RequestRepaint(PaintLayer::Static);
+              }
               SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
               return 0;
           }
@@ -15369,6 +15404,7 @@ SKIP_EDGE_NAV:;
 
           // Toolbar Mouse Move
           if (g_toolbar.OnMouseMove((float)pt.x, (float)pt.y)) {
+              SchedulePhotoPreview(hwnd);
               RequestRepaint(PaintLayer::Static); // Toolbar is on Static layer
           }
 
@@ -16243,7 +16279,9 @@ SKIP_EDGE_NAV:;
         return 0;
         
     case WM_THUMB_KEY_READY:
-        // Redraw only Gallery layer when thumbnail is ready
+        if (g_toolbar.PhotoPreviewIndex() >= 0 &&
+            g_navigator.GetImageID(g_toolbar.PhotoPreviewIndex()) == static_cast<size_t>(wParam))
+            RequestRepaint(PaintLayer::Static);
         if (g_gallery.IsVisible()) {
             RequestRepaint(PaintLayer::Gallery);
         }
@@ -16570,6 +16608,7 @@ SKIP_EDGE_NAV:;
         // Toolbar Interaction - Prevent Window Drag if clicking toolbar
         if (g_toolbar.IsVisible() && g_toolbar.HitTest((float)pt.x, (float)pt.y)) {
             if (g_toolbar.BeginPhotoSeek((float)pt.x, (float)pt.y)) {
+                SchedulePhotoPreview(hwnd);
                 SetCapture(hwnd);
                 RequestRepaint(PaintLayer::Static);
                 return 0;
@@ -16857,6 +16896,7 @@ SKIP_EDGE_NAV:;
         if (g_toolbar.IsSeekingPhoto()) {
             g_toolbar.UpdatePhotoSeek((short)LOWORD(lParam));
             const int target = g_toolbar.EndPhotoSeek();
+            KillTimer(hwnd, TIMER_PHOTO_PREVIEW);
             ReleaseCapture();
             SeekPhoto(hwnd, target);
             RequestRepaint(PaintLayer::Static);
@@ -17710,6 +17750,7 @@ SKIP_EDGE_NAV:;
     case WM_CAPTURECHANGED:
         if (g_toolbar.IsSeekingPhoto()) {
             g_toolbar.EndPhotoSeek();
+            KillTimer(hwnd, TIMER_PHOTO_PREVIEW);
             RequestRepaint(PaintLayer::Static);
         }
         extern bool g_isDraggingFilmstrip;

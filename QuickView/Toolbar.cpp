@@ -18,6 +18,7 @@ using QuickView::UI::GeekIconRenderer;
 
 extern AppConfig g_config;
 extern FileNavigator& g_navigator;
+extern ComPtr<ID2D1Bitmap> LookupPhotoPreview(int index, ID2D1RenderTarget* rt);
 
 namespace Icons = GeekIcons;
 
@@ -142,7 +143,9 @@ void Toolbar::UpdateLayout(float winW, float winH) {
     return;
 
   const float buttonSize = BUTTON_SIZE * m_uiScale;
-  const float gap = GAP * m_uiScale;
+  const bool photoMode = g_navigator.Count() > 1 && !m_compareMode && !m_overlayMode &&
+      !m_cropMode && !m_slideshowMode;
+  const float gap = (photoMode ? 2.0f : GAP) * m_uiScale;
   const float padX = PADDING_X * m_uiScale;
   const float padY = PADDING_Y * m_uiScale;
   const float bottomMargin = BOTTOM_MARGIN * m_uiScale;
@@ -452,14 +455,16 @@ void Toolbar::UpdateLayout(float winW, float winH) {
   m_layoutWidth = winW;
   m_layoutHeight = winH;
   m_multiplePhotos = g_navigator.Count() > 1;
-  const bool showSeek = m_multiplePhotos && !m_compareMode && !m_overlayMode &&
-      !m_cropMode && !m_slideshowMode && totalW >= 220 * m_uiScale && effectiveBottom >= 130 * m_uiScale;
-  const float row = showSeek ? 24 * m_uiScale : 0;
+  const bool showSeek = photoMode && totalW >= 220 * m_uiScale && effectiveBottom >= 130 * m_uiScale;
+  const float row = showSeek ? 14 * m_uiScale : 0;
   float startY = (std::max)(4.0f * m_uiScale, effectiveBottom - bottomMargin - buttonSize - padY * 2 - row);
+  if (!showSeek) m_photoHover = -1;
   m_photoTrack = {};
   if (showSeek) {
-      const float y = startY + buttonSize + padY * 2;
-      m_photoTrack = D2D1::RectF(startX + 20 * m_uiScale, y, startX + totalW - 118 * m_uiScale, y + row);
+      // Leave the top 2 DIPs to the animation timeline; buttons start below this hit area.
+      const float inset = padX + buttonSize / 2;
+      m_photoTrack = D2D1::RectF(startX + inset, startY + 3 * m_uiScale,
+                                 startX + totalW - inset, startY + row + padY);
   }
 
   m_bgRect =
@@ -470,7 +475,7 @@ void Toolbar::UpdateLayout(float winW, float winH) {
 
   // Layout Buttons
   float cx = startX + padX;
-  float cy = startY + padY;
+  float cy = startY + row + padY;
   const float stepW = 56.0f * m_uiScale;
   const float stepH = buttonSize * 0.78f;
   const float stepY = cy + (buttonSize - stepH) * 0.5f;
@@ -650,10 +655,15 @@ const wchar_t *GetTooltipText(const ToolbarButton &btn) {
   }
 }
 
+static bool HitsPhotoTrack(const D2D1_RECT_F& r, float x, float y, float scale) {
+  const float padding = PhotoSeek::EndPadding * scale;
+  return r.right > r.left && y >= r.top && y < r.bottom &&
+         x >= r.left - padding && x <= r.right + padding;
+}
+
 bool Toolbar::BeginPhotoSeek(float x, float y) {
   const auto& r = m_photoTrack;
-  if (r.right <= r.left || y < r.top || y > r.bottom ||
-      x < r.left - 9 * m_uiScale || x > r.right + 9 * m_uiScale || g_navigator.Count() < 2) return false;
+  if (!HitsPhotoTrack(r, x, y, m_uiScale) || g_navigator.Count() < 2) return false;
   m_seekCount = static_cast<int>(g_navigator.Count());
   m_seekStartX = x;
   UpdatePhotoSeek(x);
@@ -663,10 +673,9 @@ bool Toolbar::BeginPhotoSeek(float x, float y) {
 bool Toolbar::UpdatePhotoSeek(float x) {
   // Multiple files share a pixel in large folders. A stationary thumb click must not jump.
   const auto& r = m_photoTrack;
-  const int current = g_navigator.Index();
-  const float thumb = PhotoSeek::Position(current, r.left, r.right, m_seekCount);
-  const int index = x == m_seekStartX && r.right > r.left && std::abs(x - thumb) <= 5 * m_uiScale
-      ? current : PhotoSeek::IndexAt(x, r.left, r.right, m_seekCount);
+  const int index = x == m_seekStartX
+      ? PhotoSeek::HoverIndex(x, r.left, r.right, m_seekCount, g_navigator.Index(), PhotoSeek::ThumbHitRadius * m_uiScale)
+      : PhotoSeek::IndexAt(x, r.left, r.right, m_seekCount);
   if (index == m_seekIndex) return false;
   m_seekIndex = index;
   return true;
@@ -674,6 +683,7 @@ bool Toolbar::UpdatePhotoSeek(float x) {
 
 int Toolbar::EndPhotoSeek() {
   const int target = m_seekCount == static_cast<int>(g_navigator.Count()) ? m_seekIndex : -1;
+  m_photoHover = -1;
   m_seekCount = 0;
   m_seekIndex = -1;
   return target;
@@ -716,6 +726,7 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
     float shadowMargin = 60.0f * m_uiScale;
     params.contentBounds.left -= shadowMargin;
     params.contentBounds.top -= shadowMargin;
+    if (PhotoPreviewIndex() >= 0) params.contentBounds.top = 0;
     params.contentBounds.right += shadowMargin;
     params.contentBounds.bottom += shadowMargin;
 
@@ -778,16 +789,49 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
       const int count = static_cast<int>(g_navigator.Count());
       const int index = IsSeekingPhoto() && m_seekCount == count ? m_seekIndex : g_navigator.Index();
       const float x = PhotoSeek::Position(index, track.left, track.right, count);
-      const float y = (track.top + track.bottom) / 2 - 2 * s;
-      const float radius = (IsSeekingPhoto() ? 7.0f : 5.0f) * s;
-      const auto thumb = D2D1::Point2F(x, y);
-      pRT->DrawLine(D2D1::Point2F(track.left, y), D2D1::Point2F(track.right, y), m_brushIconDisabled.Get(), 3 * s);
-      pRT->DrawLine(D2D1::Point2F(track.left, y), thumb, m_brushIconActive.Get(), 3 * s);
-      pRT->FillEllipse(D2D1::Ellipse(thumb, radius, radius), m_brushIconActive.Get());
-      if (m_textFormatUI && index >= 0) {
+      const int preview = PhotoPreviewIndex();
+      const auto rail = PhotoSeek::RailAt(m_bgRect.rect.top, s, preview >= 0 && preview == index, IsSeekingPhoto());
+      // A neutral split rail leaves the theme accent for toggled toolbar actions.
+      auto capsule = [&](float left, float right, float height, float opacity) {
+          if (right <= left) return;
+          const float radius = (std::min)(right - left, height) / 2;
+          const auto rect = D2D1::RectF(left, rail.centerY - height / 2, right, rail.centerY + height / 2);
+          auto ink = tp.text;
+          ink.a *= opacity;
+          m_brushWork->SetColor(ink);
+          pRT->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), m_brushWork.Get());
+      };
+      capsule(track.left, x - rail.gapExtent, rail.thickness, 0.78f);
+      capsule(x + rail.gapExtent, track.right, rail.thickness, 0.26f);
+      capsule(x - rail.thumbWidth / 2, x + rail.thumbWidth / 2, rail.thumbHeight, 1.f);
+      if (m_textFormatUI && preview >= 0 && preview < count) {
+        const float px = PhotoSeek::Position(preview, track.left, track.right, count);
+        // Point to the prospective image without moving the current-image marker.
+        if (std::abs(px - x) > rail.gapExtent + 2 * s) {
+          capsule(px - s, px + s, 6 * s, 0.85f);
+        }
+        const float cx = PhotoSeek::PreviewCenter(px, m_layoutWidth, s);
+        const float bottom = m_bgRect.rect.top - (m_animMode ? 12 : 8) * s;
+        const float height = std::clamp(bottom - 32 * s, 0.f, 96 * s);
+        auto bmp = LookupPhotoPreview(preview, pRT);
+        const float top = bottom - 24 * s - (bmp ? height + 4 * s : 0);
+        const float half = (bmp ? 80 : 54) * s;
+        const auto panel = D2D1::RectF(cx - half, top, cx + half, bottom);
+        m_brushWork->SetColor(tp.shadow);
+        const auto shadow = D2D1::RectF(panel.left - s, top, panel.right + s, bottom + 2 * s);
+        pRT->FillRoundedRectangle(D2D1::RoundedRect(shadow, 10*s, 10*s), m_brushWork.Get());
+        m_brushWork->SetColor(tp.tooltipBg);
+        pRT->FillRoundedRectangle(D2D1::RoundedRect(panel, 9*s, 9*s), m_brushWork.Get());
+        if (bmp && height > 0) {
+          const auto size = bmp->GetSize();
+          const float scale = (std::min)(148 * s / size.width, height / size.height);
+          const float w = size.width * scale / 2, h = size.height * scale / 2;
+          const float cy = top + 5 * s + height / 2;
+          pRT->DrawBitmap(bmp.Get(), D2D1::RectF(cx-w, cy-h, cx+w, cy+h));
+        }
         wchar_t label[32];
-        swprintf_s(label, L"%d / %d", index + 1, count);
-        const auto box = D2D1::RectF(track.right + 8 * s, y - 11 * s, m_bgRect.rect.right - 8 * s, y + 11 * s);
+        swprintf_s(label, L"%d / %d", preview + 1, count);
+        const auto box = D2D1::RectF(cx - half, bottom - 24 * s, cx + half, bottom);
         pRT->DrawText(label, static_cast<UINT32>(wcslen(label)), m_textFormatUI.Get(), box, m_brushIcon.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
       }
     }
@@ -1130,7 +1174,12 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
 
 bool Toolbar::OnMouseMove(float x, float y) {
   if (m_windowTooNarrow) return false;
-  bool changed = false;
+  const auto& r = m_photoTrack;
+  const int count = static_cast<int>(g_navigator.Count());
+  const int hover = IsVisible() && HitsPhotoTrack(r, x, y, m_uiScale)
+      ? PhotoSeek::HoverIndex(x, r.left, r.right, count, g_navigator.Index(), PhotoSeek::ThumbHitRadius * m_uiScale) : -1;
+  bool changed = m_photoHover != hover;
+  m_photoHover = hover;
   bool stepHover = false, stepUpHover = false, stepDownHover = false;
   for (auto &btn : m_buttons) {
     bool wasHovered = btn.isHovered;
@@ -1281,6 +1330,7 @@ bool Toolbar::IsPointInTriggerZone(float x, float y, float winW, float winH, boo
 }
 
 void Toolbar::SetVisible(bool visible, bool immediate) {
+  if (!visible) m_photoHover = -1;
   if (m_cropMode) {
     m_targetVisible = true;
     m_opacity = 1.0f;
