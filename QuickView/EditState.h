@@ -1303,6 +1303,7 @@ struct AppConfig {
     bool ShowOSD = true;
     bool AutoHideWindowControls = true;
     bool LockBottomToolbar = false;
+    float PhotoPreviewPercent = 100.0f;
     bool EnableCrossMonitor = false; // [Phase 2] Cross-Monitor Spanning
     int ExifPanelMode = 0;              // 0=Off, 1=Lite, 2=Full (startup default)
     int ToolbarInfoDefault = 0;         // 0=Lite, 1=Full (toolbar button default)

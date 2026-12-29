@@ -4,6 +4,7 @@
 #include "AsyncJob.h"
 #include "SettingsOverlay.h"
 #include "SettingsSliderMath.h"
+#include "PhotoSeek.h"
 #include "ThemeSystem.h"
 #include "ThemePalette.h"
 #include "HelpOverlay.h"
@@ -3066,6 +3067,18 @@ void SettingsOverlay::BuildVisualsTab(SettingsTab& tabVisuals) {
         if (g_config.LockBottomToolbar) g_toolbar.SetVisible(true);
     };
     tabVisuals.items.push_back(std::move(itemToolbar));
+
+    SettingsItem previewSize = { AppStrings::g.Settings_Label_PhotoPreviewSize, OptionType::Slider,
+                                 nullptr, &g_config.PhotoPreviewPercent };
+    previewSize.minVal = PhotoSeek::PreviewMinPercent;
+    previewSize.maxVal = PhotoSeek::PreviewMaxPercent;
+    previewSize.step = 5.0f;
+    previewSize.displayFormat = L"%.0f%%";
+    previewSize.onReset = [](SettingsOverlay*, SettingsItem*) {
+        g_config.PhotoPreviewPercent = PhotoSeek::PreviewDefaultPercent;
+        SaveConfig();
+    };
+    tabVisuals.items.push_back(std::move(previewSize));
     
     // Exif Panel Mode (Syncs to Runtime ShowInfoPanel)
     SettingsItem itemExif = { AppStrings::g.Settings_Label_ExifMode, OptionType::Segment, nullptr, nullptr, BindEnum(&g_config.ExifPanelMode), nullptr, 0, 0, {AppStrings::g.Settings_Option_Off, AppStrings::g.Settings_Option_Lite, AppStrings::g.Settings_Option_Full} };

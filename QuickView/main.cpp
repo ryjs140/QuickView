@@ -119,6 +119,7 @@ using namespace Microsoft::WRL;
 #include "GalleryOverlay.h"
 #include "RatingStore.h"
 #include "Toolbar.h"
+#include "PhotoSeek.h"
 #include "SettingsOverlay.h"
 #include "HelpOverlay.h"
 #include "UpdateManager.h"
@@ -5610,6 +5611,7 @@ void FlushConfigSnapshotToDiskLocked(
     sec.AddBool(L"ShowOSD", cfg.ShowOSD);
     sec.AddBool(L"AutoHideWindowControls", cfg.AutoHideWindowControls);
     sec.AddBool(L"LockBottomToolbar", cfg.LockBottomToolbar);
+    sec.AddFloat(L"PhotoPreviewPercent", cfg.PhotoPreviewPercent);
     sec.AddInt(L"ShowBorderIndicator", cfg.ShowBorderIndicator);
     sec.AddFloat(L"BorderIndicatorCustomR", cfg.BorderIndicatorCustomR);
     sec.AddFloat(L"BorderIndicatorCustomG", cfg.BorderIndicatorCustomG);
@@ -6152,6 +6154,9 @@ void LoadConfig() {
         }
         g_config.*(f.ptr) = val;
     }
+
+    g_config.PhotoPreviewPercent = PhotoSeek::PreviewPercent(
+        ReadIniFloat(ini, L"View", L"PhotoPreviewPercent", L"100"));
 
     static constexpr IniStrField kStrFields[] = {
         { L"General",  L"UiFontFamily",               &AppConfig::UiFontFamily,               L"", LF_FACESIZE },
@@ -9697,11 +9702,16 @@ static void EnsureThumbMgrInitialized(HWND hwnd) {
 // Resolve Explorer paths only after the pointer settles. The render path is cache-only.
 static constexpr UINT_PTR TIMER_PHOTO_PREVIEW = 3017;
 
+static int PhotoPreviewPixels() {
+    return QuickView::Gallery::TargetPixels(
+        PhotoSeek::PreferredImageWidth(g_uiScale, g_config.PhotoPreviewPercent), false);
+}
+
 ComPtr<ID2D1Bitmap> LookupPhotoPreview(int index, ID2D1RenderTarget* rt) {
     if (!g_thumbMgrInitialized || index < 0) return nullptr;
     const auto id = g_navigator.GetImageID(index);
     bool needed = false;
-    return id ? g_thumbMgr.GetThumbnail(id, rt, ThumbnailManager::PreviewPixels, needed) : nullptr;
+    return id ? g_thumbMgr.GetThumbnail(id, rt, PhotoPreviewPixels(), needed) : nullptr;
 }
 
 static void SchedulePhotoPreview(HWND hwnd) {
@@ -14063,7 +14073,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             const std::wstring path = g_navigator.GetFile(index);
             const auto id = g_navigator.GetImageID(index);
             if (id && !path.empty() && index == g_toolbar.PhotoPreviewIndex()) {
-                g_thumbMgr.SubmitPreview(id, path);
+                g_thumbMgr.SubmitPreview(id, path, PhotoPreviewPixels());
                 RequestRepaint(PaintLayer::Static);
             }
             return 0;
