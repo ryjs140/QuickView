@@ -6,7 +6,7 @@
 //   - WS_POPUP + WS_EX_NOREDIRECTIONBITMAP (required for DWM system backdrop)
 //   - DirectComposition surface for premultiplied content over Mica/Acrylic
 //   - DWMWA_SYSTEMBACKDROP_TYPE on Win11; SWCA acrylic fallback on Win10
-//   - SW_SHOWNOACTIVATE + SetCapture focus chain (never steals app activation)
+//   - Owned popup chain with root mouse capture and Escape dismissal
 //   - Cascading submenu via child popup windows
 // ============================================================
 
@@ -164,41 +164,40 @@ public:
                          std::vector<GeekMenuItem> items,
                          bool isTouch = false,
                          LinearWideStringPool stringCache = {});
-    static void ShowSubmenuPopup(HWND parent, int screenX, int screenY,
-                                 std::vector<GeekMenuItem> items,
-                                 GeekContextMenu* parentMenu);
     static void DismissAll(UINT cmdId = 0);
-    static bool TickAnimations();
     static bool IsMenuOpen() { return s_root != nullptr; }
-    static void EnsureClassRegistered();
+    static bool IsMenuWindow(HWND hwnd);
 
 private:
     // Window
+    static void EnsureClassRegistered();
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
     LRESULT HandleMsg(HWND, UINT, WPARAM, LPARAM);
+    bool PreparePopup(POINT anchor);
+    void RevealPopup();
 
     // DWM backdrop (Mica / Mica Alt / Acrylic)
-    bool ApplyBackdrop();
+    enum class Backdrop { Solid, Acrylic, Mica };
+    Backdrop ApplyBackdrop();
     void ApplyWindowChrome();
     static int ResolveSystemBackdropType();
 
     // D2D / DComp Resources
-    void CreateResources();
-    void DiscardResources();
+    bool CreateResources();
 
     // Layout
-    void CalculateLayout();
+    void CalculateLayout(float workAreaHeight);
     SIZE GetWindowSize() const;
 
     // Rendering
-    void Paint();
+    void InvalidateContent();
     void RenderActionRow();
     void RenderItems();
     void RenderItem(const GeekMenuItem& item, int index);
     void RenderSeparator(float y);
     void RenderScrollIndicators();
-    void RenderBevel();
-    void RenderAndUI();
+    void RenderBevel(D2D1_SIZE_F size);
+    bool RenderAndUI();
     void ApplyWindowRegion();
 
     // Hit Testing (coordinates are local to this menu window, in DIPs)
@@ -220,10 +219,6 @@ private:
     bool ShouldSuppressDismiss() const;
     void ArmDismissGrace();
 
-    // Animation
-    void TickAnimation();
-    void ApplyAnimation();
-
     // --- Data ---
     std::vector<ActionButton> m_actions;
     std::vector<GeekMenuItem> m_items;
@@ -238,10 +233,8 @@ private:
     ComPtr<IDCompositionTarget> m_dcompTarget;
     ComPtr<IDCompositionVisual2> m_dcompVisual;
     ComPtr<IDCompositionSurface> m_dcompSurface;
-    ComPtr<IDWriteFactory> m_dwFactory;
     ComPtr<IDWriteTextFormat> m_itemFont;
     ComPtr<IDWriteTextFormat> m_shortcutFont;
-
 
     // Brushes
     ComPtr<ID2D1SolidColorBrush> m_textBrush;
@@ -253,7 +246,6 @@ private:
     ComPtr<ID2D1SolidColorBrush> m_sepBrush;
     ComPtr<ID2D1SolidColorBrush> m_bevelLightBrush;
     ComPtr<ID2D1SolidColorBrush> m_bevelDarkBrush;
-    ComPtr<ID2D1LinearGradientBrush> m_diagBrush;
     ComPtr<ID2D1SolidColorBrush> m_dangerTextBrush;
 
     // State
@@ -263,20 +255,13 @@ private:
     int m_hoverAction = -1;
     int m_hoverItem = -1;
     int m_submenuIdx = -1;
-    bool m_hasBackdrop = false;
+    Backdrop m_backdrop = Backdrop::Solid;
+    bool m_contentDirty = false;
     bool m_isLight = false;
     bool m_isTouch = false;
     float m_scale = 1.0f;
     float m_monitorDpiScale = 1.0f;
     float PanelRadiusDIP() const;
-
-    // Animation
-    float m_animT = 0.0f;
-    std::chrono::steady_clock::time_point m_animStart;
-    bool m_animating = false;
-    POINT m_originPt = {};
-    int m_targetX = 0;
-    int m_targetY = 0;
 
     // Dismiss grace: ignore activate/capture churn for the first frames after open
     std::chrono::steady_clock::time_point m_suppressDismissUntil{};
@@ -288,7 +273,9 @@ private:
 
     // Layout metrics (in DIPs)
     float m_menuW = 0;
+    float m_itemInset = 0;
     float m_bodyStartY = 0;
+    float m_bottomPad = 0;
     float m_scrollOffset = 0.0f;
     float m_maxBodyH = 0.0f;
     float m_totalBodyH = 0.0f;
@@ -296,7 +283,7 @@ private:
 
     // --- Static ---
     static std::unique_ptr<GeekContextMenu> s_root;
-    static bool s_classRegistered;
+    static ATOM s_classAtom;
     static constexpr wchar_t CLASS_NAME[] = L"QuickView_GeekMenu";
 
     // Layout constants (logical px / DIPs, multiplied by m_scale at runtime for HWND size)
@@ -306,15 +293,17 @@ private:
     static constexpr float ITEM_H       = 36.0f;
     static constexpr float SEP_H        = 9.0f;
     static constexpr float ICON_SIZE    = 16.0f;
-    static constexpr float CORNER_R     = 10.0f;
-    static constexpr float MENU_PAD     = 6.0f;
+    static constexpr float CORNER_R     = 8.0f; // DWMWCP_ROUND at the monitor DPI
+    static constexpr float ITEM_INSET   = 4.0f;
+    static constexpr float ROW_PAD_Y    = 1.0f;
+    static constexpr float ACTION_TOP   = 6.0f;
+    static constexpr float SCROLL_BAND  = 16.0f;
     static constexpr float ICON_LEFT    = 14.0f;
     static constexpr float TEXT_LEFT    = 44.0f;
     static constexpr float TEXT_RIGHT   = 16.0f;
 
     static constexpr UINT_PTR TIMER_HOVER = 2;
     static constexpr UINT_PTR TIMER_FOCUS = 3;
-    static constexpr float ANIM_MS = 120.0f;
     static constexpr int DISMISS_GRACE_MS = 200;
 };
 

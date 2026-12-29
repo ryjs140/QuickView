@@ -6133,7 +6133,7 @@ void LoadConfig() {
         { L"GeekGlass",L"GlassOsdOpacity",            &AppConfig::GlassOsdOpacity,            L"15.0",  1.0f,  0.0f },
         { L"GeekGlass",L"GlassPanelsOpacity",         &AppConfig::GlassPanelsOpacity,         L"45.0",  1.0f,  0.0f },
         { L"GeekGlass",L"GlassModalsOpacity",         &AppConfig::GlassModalsOpacity,         L"75.0",  1.0f,  0.0f },
-        { L"GeekGlass",L"GlassMenusOpacity",          &AppConfig::GlassMenusOpacity,          L"85.0",  1.0f,  0.0f },
+        { L"GeekGlass",L"GlassMenusOpacity",          &AppConfig::GlassMenusOpacity,          L"15.0",  1.0f,  0.0f },
         { L"GeekGlass",L"GlassBlurSigmaBackup",       &AppConfig::GlassBlurSigmaBackup,       L"3.0",   1.0f,  0.0f },
         { L"GeekGlass",L"GlassTintAlphaBackup",       &AppConfig::GlassTintAlphaBackup,       L"0.65",  1.0f,  0.0f },
         { L"GeekGlass",L"GlassSpecularOpacityBackup", &AppConfig::GlassSpecularOpacityBackup, L"0.15",  1.0f,  0.0f },
@@ -12989,9 +12989,6 @@ static void ViewPan_OnTick(HWND hwnd) {
 // then UpdateWindow submits them together before the next posted frame.
 static void OnAnimationFrame(HWND hwnd) {
     auto& app = AppContext::GetInstance();
-    if (frameClock.Has(MotionTrack::Menu)) {
-        frameClock.Set(MotionTrack::Menu, QuickView::UI::Menu::GeekContextMenu::TickAnimations());
-    }
     if (frameClock.Has(MotionTrack::Pan)) ViewPan_OnTick(hwnd);
     if (frameClock.Has(MotionTrack::WheelResize)) {
         if (!CanResizeForWheel(hwnd) || app.SmoothZoom.Active) {
@@ -13219,7 +13216,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 }
             } else {
                 s_windowMinimizeGuard.OnRestored();
-                if (g_runtime.SortOrder == 0 && !s_windowMinimizeGuard.explorerSyncPosted) {
+                // The boot navigator already binds Explorer on its watcher thread.
+                // Re-querying the shell on startup or menu dismissal blocks queued input.
+                if (g_bootHydrated && g_runtime.SortOrder == 0 && !s_windowMinimizeGuard.explorerSyncPosted &&
+                    !QuickView::UI::Menu::GeekContextMenu::IsMenuWindow(reinterpret_cast<HWND>(lParam))) {
                     // Defer cross-process Explorer COM sync out of WM_ACTIVATE to avoid STA re-entrancy
                     // while Shell is completing taskbar activation/restore transitions.
                     s_windowMinimizeGuard.explorerSyncPosted = true;
@@ -14266,6 +14266,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             KillTimer(hwnd, TIMER_ID_RESTORE_DWM_TRANSITIONS);
             g_startupDwmTransitionSuppressed = false;
             SyncWindowDwmTransitions(hwnd);
+            // Low-priority, after first presentation. An earlier click can
+            // acquire the same device immediately without waiting for this timer.
+            if (g_compEngine) g_compEngine->GetPopupDevice();
             return 0;
         }
 
