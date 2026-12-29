@@ -2,6 +2,7 @@
 #include "UiFont.h"
 #include "Toolbar.h"
 #include "PhotoSeek.h"
+#include "RailMaterial.h"
 #include "ToolbarIcons.h"
 #include <algorithm>
 #include <cmath>
@@ -17,6 +18,7 @@
 #include "ThemePalette.h"
 
 using QuickView::UI::GeekIconRenderer;
+using QuickView::Motion::ToolbarSpring;
 
 extern AppConfig g_config;
 extern FileNavigator& g_navigator;
@@ -681,6 +683,7 @@ const wchar_t *GetTooltipText(const ToolbarButton &btn) {
 }
 
 bool Toolbar::HitsPhotoTrack(float x, float y) const {
+  y -= LiftOffset();
   const auto& r = m_photoTrack;
   const float padding = m_bgRect.radiusX - 3.f * m_uiScale;
   return r.right > r.left && y >= r.top && y < r.bottom &&
@@ -700,19 +703,22 @@ bool Toolbar::OnPhotoPreviewWheel(float x, float y, int delta, float& percent) {
 bool Toolbar::BeginPhotoSeek(float x, float y) {
   if (!HitsPhotoTrack(x, y) || g_navigator.Count() < 2) return false;
   EndPhotoPreviewResize();
+  m_railHover.Snap(true);
   m_seekCount = static_cast<int>(g_navigator.Count());
-  m_seekStartX = x;
+  m_railPointer.Press(x);
   UpdatePhotoSeek(x);
   return true;
 }
 
 bool Toolbar::UpdatePhotoSeek(float x) {
-  // Multiple files share a pixel in large folders. A stationary thumb click must not jump.
+  // Multiple files can share one pixel. Preserve the current index on a
+  // stationary click, without introducing a dead zone around the light.
   const auto& r = m_photoTrack;
-  const int index = x == m_seekStartX
-      ? PhotoSeek::HoverIndex(x, r.left, r.right, m_seekCount, g_navigator.Index(), PhotoSeek::ThumbHitRadius * m_uiScale)
+  const bool moved = m_railPointer.Move(x, true);
+  const int index = x == m_railPointer.start
+      ? PhotoSeek::HoverIndex(x, r.left, r.right, m_seekCount, g_navigator.Index(), PhotoSeek::PixelTolerance)
       : PhotoSeek::IndexAt(x, r.left, r.right, m_seekCount);
-  if (index == m_seekIndex) return false;
+  if (index == m_seekIndex) return moved;
   m_seekIndex = index;
   return true;
 }
@@ -720,13 +726,18 @@ bool Toolbar::UpdatePhotoSeek(float x) {
 int Toolbar::EndPhotoSeek() {
   const int target = m_seekCount == static_cast<int>(g_navigator.Count()) ? m_seekIndex : -1;
   m_seekPaint = {};
-  ClearPhotoHover();
+  m_railPointer.Release();
+  m_photoHover = -1;
+  m_fadingPhoto = target;
+  m_previewWheel.Reset();
+  m_railHover.Set(false, QuickView::Motion::Now(), MotionEnabled() ? ToolbarSpring::PreviewOut : 0.0);
   m_seekCount = 0;
   m_seekIndex = -1;
   return target;
 }
 
 bool Toolbar::HitsFrameCounter(float x, float y) const {
+  y -= LiftOffset();
   const auto& r = m_animProgressRect;
   return ShowsFrameCounter() &&
          x >= r.left && x < r.right && y >= r.top && y < r.bottom;
@@ -755,11 +766,12 @@ bool Toolbar::OnFrameWheel(float x, float y, int delta, int& steps) {
   return true;
 }
 
-void Toolbar::DrawPhotoRail(ID2D1RenderTarget* rt, float x, const PhotoSeek::Rail& rail) {
+void Toolbar::DrawPhotoRail(ID2D1RenderTarget* rt, float x, const PhotoSeek::Rail& rail,
+                            PhotoSeek::LightPosition light, float hover) {
   const auto& rect = m_bgRect.rect;
   const float r = m_bgRect.radiusX;
-  // Cache the silhouette, not the progress. Mouse movement only changes the
-  // clip and dot, and a palette change only changes the brushes.
+  // Cache the entire silhouette, including both tapered shoulders. Moving a
+  // reflection only shifts a gradient, even along the curved sections.
   if (!m_railGeometry) {
     ComPtr<ID2D1Factory> factory;
     rt->GetFactory(&factory);
@@ -794,57 +806,186 @@ void Toolbar::DrawPhotoRail(ID2D1RenderTarget* rt, float x, const PhotoSeek::Rai
     sink->EndFigure(D2D1_FIGURE_END_CLOSED);
     if (FAILED(sink->Close())) return;
     m_railGeometry = std::move(path);
-    m_railInk.Reset();
   }
 
   const auto& palette = QuickView::UI::Theme::GetThemePalette();
-  // Add a small amount of fading only on the two curved tips. The full
-  // straight run uses exactly the same color as the selected pin.
-  const uint32_t rgb = QuickView::UI::Theme::AccentRgb(palette.accentText);
-  if (!m_railInk || m_railRgb != rgb) {
+  using QuickView::UI::Theme::AccentRgb;
+  const uint64_t key = (uint64_t(palette.isLight) << 48) |
+      (uint64_t(AccentRgb(palette.accentFill)) << 24) | AccentRgb(palette.accentText);
+  if (!m_highContrast && key != m_railColorKey) {
     m_railInk.Reset();
-    const float shoulder = r / (rect.right - rect.left);
-    auto tip = palette.accentText, middle = palette.accentText;
-    tip.a = .33f;
-    middle.a = .91f;
-    const D2D1_GRADIENT_STOP stops[] = {
-        {0.f, tip}, {shoulder / 2, middle}, {shoulder, palette.accentText},
-        {1 - shoulder, palette.accentText}, {1 - shoulder / 2, middle}, {1.f, tip}
+    m_railLight.Reset();
+    const auto paint = PhotoSeek::MaterialFor(palette);
+    auto collection = [rt](const auto& stops) {
+      ComPtr<ID2D1GradientStopCollection> colors;
+      rt->CreateGradientStopCollection(stops, static_cast<UINT32>(std::size(stops)), &colors);
+      return colors;
     };
-    ComPtr<ID2D1GradientStopCollection> colors;
-    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, static_cast<UINT32>(std::size(stops)), &colors))) {
-      rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(
-          D2D1::Point2F(rect.left, rect.top), D2D1::Point2F(rect.right, rect.top)), colors.Get(), &m_railInk);
-    }
-    m_railRgb = rgb;
+    const D2D1_GRADIENT_STOP ramp[] = {{0.f, paint.start}, {1.f, paint.end}};
+    const D2D1_GRADIENT_STOP lightStops[] = {
+        {0.f, {1,1,1,0}}, {.18f, {1,1,1,.07f}}, {.32f, {1,1,1,.36f}},
+        {.5f, {1,1,1,.98f}}, {.68f, {1,1,1,.36f}}, {.82f, {1,1,1,.07f}}, {1.f, {1,1,1,0}}
+    };
+    const auto linear = D2D1::LinearGradientBrushProperties({0,0}, {1,0});
+    if (auto c = collection(ramp)) rt->CreateLinearGradientBrush(linear, c.Get(), &m_railInk);
+    if (auto c = collection(lightStops)) rt->CreateLinearGradientBrush(linear, c.Get(), &m_railLight);
+    m_railColorKey = key;
   }
   auto trail = palette.text;
-  trail.a = .19f;
+  trail.a = m_highContrast ? .55f : (palette.isLight ? .25f : .22f);
   m_brushWork->SetColor(trail);
   rt->FillGeometry(m_railGeometry.Get(), m_brushWork.Get());
-  if (x > m_photoTrack.left) {
+  {
     auto clip = rect;
-    if (x < m_photoTrack.right) clip.right = x;
+    if (x < m_photoTrack.right || rail.radius > 0.f) clip.right = x;
     rt->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_ALIASED);
     ID2D1Brush* ink = m_brushIconActive.Get();
-    if (m_railInk) ink = m_railInk.Get();
+    if (!m_highContrast && m_railInk) {
+      m_railInk->SetStartPoint({rect.left + .12f * r, rect.top});
+      m_railInk->SetEndPoint({x, rect.top});
+      ink = m_railInk.Get();
+    }
     rt->FillGeometry(m_railGeometry.Get(), ink);
     rt->PopAxisAlignedClip();
   }
-  const auto center = D2D1::Point2F(x, rail.centerY);
-  auto ring = palette.panelBg;
-  ring.a = 1.f;
-  m_brushWork->SetColor(ring);
-  const float outer = rail.dotRadius + rail.ring * .5f;
-  const float inner = rail.dotRadius - rail.ring * .5f;
-  rt->FillEllipse(D2D1::Ellipse(center, outer, outer), m_brushWork.Get());
-  rt->FillEllipse(D2D1::Ellipse(center, inner, inner), m_brushIconActive.Get());
+  if (hover > 0 && !m_highContrast && m_railLight) {
+    const float half = 9.f * m_uiScale;
+    m_railLight->SetStartPoint({light.x - half, rect.top});
+    m_railLight->SetEndPoint({light.x + half, rect.top});
+    m_railLight->SetOpacity(hover);
+    rt->FillGeometry(m_railGeometry.Get(), m_railLight.Get());
+  }
+  if (rail.radius > 0.f) {
+    // Flat porcelain disk, with only a hairline for contrast on pale photos.
+    const auto center = D2D1::Point2F(light.x, light.y);
+    const float inner = rail.radius - rail.rim;
+    m_brushWork->SetColor({.09f,.12f,.17f, m_highContrast ? 1.f : .64f});
+    rt->FillEllipse(D2D1::Ellipse(center, rail.radius, rail.radius), m_brushWork.Get());
+    m_brushWork->SetColor({1,1,1,1});
+    rt->FillEllipse(D2D1::Ellipse(center, inner, inner), m_brushWork.Get());
+  }
 }
 
-void Toolbar::Render(ID2D1RenderTarget *pRT) {
+// Both surfaces sample the same unmodified backdrop. Each has its own glass
+// engine so the two differently sized shadow masks can stay cached.
+void Toolbar::DrawPanel(ID2D1RenderTarget* rt, QuickView::UI::GeekGlass::GeekGlassEngine& glass,
+                        D2D1_ROUNDED_RECT panel) {
+  ComPtr<ID2D1DeviceContext> dc;
+  const float opacity = g_config.GlassPanelsOpacity / 100.f;
+  m_brushBg->SetOpacity(opacity);
+  if (!m_bgCmdList || FAILED(rt->QueryInterface(IID_PPV_ARGS(&dc)))) {
+    rt->FillRoundedRectangle(panel, m_brushBg.Get());
+    return;
+  }
+  auto config = QuickView::UI::GeekGlass::GetGlobalThemeConfig();
+  config.panelBounds = panel.rect;
+  config.cornerRadius = panel.radiusX;
+  config.blurStandardDeviation *= m_uiScale;
+  config.customTintColor.a = config.tintAlpha;
+  config.opacity = opacity;
+  config.pBackgroundCommandList = m_bgCmdList;
+  config.backgroundTransform = m_bgTransform;
+  config.backgroundTransform._32 -= LiftOffset();
+  glass.InitializeResources(dc.Get());
+  glass.DrawGeekGlassPanel(dc.Get(), config);
+  if (config.enableGeekGlass) {
+    rt->FillRoundedRectangle(panel, m_brushBg.Get());
+    glass.DrawGeekGlassToppings(dc.Get(), config);
+  }
+}
+
+void Toolbar::DrawPhotoPreview(ID2D1RenderTarget* rt, const PhotoSeek::PreviewLayout& f,
+                               int preview, int count, float opacity) {
+  if (opacity <= 0 || f.imageHeight <= 0) return;
+  const auto& tp = QuickView::UI::Theme::GetThemePalette();
+  const float s = m_uiScale;
+  const float cx = f.centerX, cy = f.imageCenterY;
+  const float radius = (std::min)(PhotoSeek::GlassRadius * s, (f.bottom - f.top) / 2);
+  const auto panel = D2D1::RoundedRect(
+      D2D1::RectF(cx - f.halfWidth, f.top, cx + f.halfWidth, f.bottom), radius, radius);
+  auto bmp = LookupPhotoPreview(preview, rt);
+  const float content = m_photoContent.Observe(preview, bmp != nullptr, MotionEnabled(), QuickView::Motion::Now());
+  // The glass behind a missing bitmap should not flash a full bright panel.
+  // Blend the complete photo in over a faint, fixed-size placeholder.
+  const float surface = std::lerp(.22f, 1.f, content);
+  const bool fading = opacity * surface < 1.f;
+  if (fading) {
+    if (!m_previewLayer) rt->CreateLayer(&m_previewLayer);
+    if (m_previewLayer) {
+      auto params = D2D1::LayerParameters();
+      const float spread = 42 * s;
+      const float w = (std::max)(f.halfWidth + spread, 100 * s);
+      params.contentBounds = D2D1::RectF(cx - w, f.badgeTop - spread, cx + w, f.bottom + spread);
+      params.opacity = opacity * surface;
+      rt->PushLayer(params, m_previewLayer.Get());
+    }
+  }
+  DrawPanel(rt, m_previewGlass, panel);
+
+  // Fill a rounded shape with the bitmap instead of covering its corners with
+  // opaque paint. Fit the entire photo, including portrait and panorama images.
+  const float inset = PhotoSeek::GlassInset * s;
+  const float inner = (std::max)(0.f, radius - inset);
+  if (bmp) {
+    const auto size = bmp->GetSize();
+    if (size.width > 0 && size.height > 0) {
+      const float scale = (std::min)(f.imageWidth / size.width, f.imageHeight / size.height);
+      const float w = size.width * scale / 2, h = size.height * scale / 2;
+      const auto box = D2D1::RectF(cx - w, cy - h, cx + w, cy + h);
+      const float curve = (std::min)({inner, w * .5f, h * .5f});
+      if (!m_previewBrush) rt->CreateBitmapBrush(bmp.Get(), &m_previewBrush);
+      if (m_previewBrush) {
+        m_previewBrush->SetBitmap(bmp.Get());
+        m_previewBrush->SetOpacity(content / surface);
+        m_previewBrush->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) *
+                                     D2D1::Matrix3x2F::Translation(box.left, box.top));
+        const auto image = D2D1::RoundedRect(box, curve, curve);
+        rt->FillRoundedRectangle(image, m_previewBrush.Get());
+        m_previewBrush->SetBitmap(nullptr);
+        m_brushWork->SetColor({1,1,1,.22f * content});
+        rt->DrawRoundedRectangle(image, m_brushWork.Get(), .55f * s);
+      } else {
+        rt->DrawBitmap(bmp.Get(), box, content / surface);
+      }
+    }
+  } else {
+    m_brushWork->SetColor(tp.subtleTint);
+    const auto slot = D2D1::RectF(panel.rect.left + inset, f.top + inset, panel.rect.right - inset, f.bottom - inset);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(slot, inner, inner), m_brushWork.Get());
+  }
+
+  if (fading && m_previewLayer) rt->PopLayer();
+
+  // An independent, contrast-stable tag. Reserve the width for the largest
+  // index, so passing 9, 99, ... never shifts or resizes the label.
+  wchar_t label[32];
+  const bool adjusting = m_previewWheel.Adjusting();
+  if (adjusting) swprintf_s(label, L"%.0f%%", g_config.PhotoPreviewPercent);
+  else swprintf_s(label, L"%d / %d", preview + 1, count);
+  int digits = 1;
+  for (int n = count; n >= 10; n /= 10) ++digits;
+  const float half = (std::min)((adjusting ? 24.f : 15.5f + digits * 7.5f) * s, f.usableWidth / 2 - 3 * s);
+  if (!adjusting && half < (11.f + digits * 7.f) * s)
+    swprintf_s(label, L"%d", preview + 1);
+  const float bx = std::clamp(cx, half + 3*s, (std::max)(half + 3*s, f.usableWidth - half - 3*s));
+  const float r = PhotoSeek::BadgeHeight * s / 2;
+  const auto box = D2D1::RectF(bx - half, f.badgeTop, bx + half, f.badgeTop + 2*r);
+  const auto badge = D2D1::RoundedRect(box, r, r);
+  m_brushWork->SetOpacity(opacity);
+  m_brushWork->SetColor({.045f,.055f,.082f, m_highContrast ? 1.f : .79f});
+  rt->FillRoundedRectangle(badge, m_brushWork.Get());
+  m_brushWork->SetColor({1,1,1,.26f});
+  rt->DrawRoundedRectangle(badge, m_brushWork.Get(), .55f*s);
+  m_brushWork->SetColor({1,1,1,1});
+  rt->DrawText(label, static_cast<UINT32>(wcslen(label)), m_textFormatUI.Get(), box,
+               m_brushWork.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+  m_brushWork->SetOpacity(1.f);
+}
+
+void Toolbar::Render(ID2D1RenderTarget *pRT, float controlWidth) {
   // Directory enumeration may finish after the initial window layout.
   if (m_multiplePhotos != (g_navigator.Count() > 1)) UpdateLayout(m_layoutWidth, m_layoutHeight);
-  if (m_opacity <= 0.0f)
+  if (!IsVisible())
     return;
 
   if (m_windowTooNarrow)
@@ -867,11 +1008,15 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
   m_brushWarning->SetColor(tp.error);
   m_brushHover->SetColor(tp.hoverTint);
 
-  ComPtr<ID2D1Layer> layer;
-  // A visible, stationary toolbar needs only its bounds clip. Allocate the
-  // group layer for fades, where the opacity must apply to the whole group.
-  const bool fading = m_opacity < 1.0f;
-  if (!fading || SUCCEEDED(pRT->CreateLayer(&layer))) {
+  const bool fading = m_fade.Value() < 1.0f;
+  if (fading && !m_toolbarLayer) pRT->CreateLayer(&m_toolbarLayer);
+  const bool group = fading && m_toolbarLayer;
+  D2D1::Matrix3x2F transform;
+  if (fading) {
+    pRT->GetTransform(&transform);
+    pRT->SetTransform(D2D1::Matrix3x2F::Translation(0, LiftOffset()) * transform);
+  }
+  {
     D2D1_LAYER_PARAMETERS params = D2D1::LayerParameters();
     params.contentBounds = m_bgRect.rect;
     
@@ -886,114 +1031,47 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
 
     const auto& track = m_photoTrack;
     const int count = static_cast<int>(g_navigator.Count());
-    const int preview = PhotoPreviewIndex();
-    const bool showPreview = track.right > track.left && m_textFormatUI && preview >= 0 && preview < count;
-    const float px = PhotoSeek::Position(preview, track.left, track.right, count);
+    const int active = PhotoPreviewIndex();
+    const int preview = active >= 0 ? active : m_fadingPhoto;
+    const float hover = IsSeekingPhoto() ? 1.f : m_railHover.Value();
+    const bool showPreview = hover > 0 && track.right > track.left && m_textFormatUI && preview >= 0 && preview < count;
+    const bool dragging = IsSeekingPhoto() && m_seekCount == count && m_railPointer.dragged;
+    const auto rail = PhotoSeek::RailAt(m_bgRect.rect.top, m_uiScale, dragging);
+    const auto light = PhotoSeek::LightAt(m_railPointer.x, track.left, track.right, m_bgRect.radiusX, rail);
     PhotoSeek::PreviewLayout frame{};
     if (showPreview) {
-      const float bottom = m_bgRect.rect.top - 12 * m_uiScale;
-      frame = PhotoSeek::LayoutPreview(px, m_layoutWidth, bottom, m_uiScale, g_config.PhotoPreviewPercent);
-      // Include the preview shadow at either end without allocating a window-sized layer.
-      const float extent = frame.halfWidth + 2 * m_uiScale;
+      const float bottom = m_bgRect.rect.top - 13.f * m_uiScale;
+      frame = PhotoSeek::LayoutPreview(light.x, m_layoutWidth, bottom, m_uiScale,
+                                       g_config.PhotoPreviewPercent, controlWidth);
+      // Translate the card as one unit; never recompute available height
+      // from the animated position in a short window.
+      const float lift = 3.f * (1 - hover) * m_uiScale;
+      frame.top += lift;
+      frame.bottom += lift;
+      frame.imageCenterY += lift;
+      frame.badgeTop += lift;
+      const float extent = (std::max)(frame.halfWidth + shadowMargin, 100 * m_uiScale);
       params.contentBounds.left = (std::min)(params.contentBounds.left, frame.centerX - extent);
       params.contentBounds.right = (std::max)(params.contentBounds.right, frame.centerX + extent);
-      params.contentBounds.top = (std::min)(params.contentBounds.top, frame.top - m_uiScale);
+      params.contentBounds.top = (std::min)(params.contentBounds.top, frame.badgeTop - shadowMargin);
     }
+    if (group) {
+      // Include button descriptions in the same moving group. A tooltip used
+      // to appear at full opacity while the toolbar itself was still hidden.
+      params.contentBounds.top = (std::min)(params.contentBounds.top, m_bgRect.rect.top - 110 * m_uiScale);
+      params.contentBounds.left -= 100 * m_uiScale;
+      params.contentBounds.right += 100 * m_uiScale;
+      params.opacity = m_fade.Value();
+      pRT->PushLayer(params, m_toolbarLayer.Get());
+    } else pRT->PushAxisAlignedClip(params.contentBounds, D2D1_ANTIALIAS_MODE_ALIASED);
 
-    params.opacity = m_opacity;
-
-    if (fading) pRT->PushLayer(params, layer.Get());
-    else pRT->PushAxisAlignedClip(params.contentBounds, D2D1_ANTIALIAS_MODE_ALIASED);
-
-    ComPtr<ID2D1DeviceContext> dc;
-    if (SUCCEEDED(pRT->QueryInterface(IID_PPV_ARGS(&dc))) && m_bgCmdList) {
-        m_geekGlass.InitializeResources(dc.Get());
-        
-        QuickView::UI::GeekGlass::GeekGlassConfig config;
-        config.theme = IsLightThemeActive() ? QuickView::UI::GeekGlass::ThemeMode::Light : QuickView::UI::GeekGlass::ThemeMode::Dark;
-        config.panelBounds = m_bgRect.rect;
-        config.cornerRadius = m_bgRect.radiusX;
-        config.enableGeekGlass = g_config.EnableGeekGlass;
-        config.tintProfile = g_config.GlassTintProfile;
-        config.customTintColor = D2D1::ColorF(g_config.GlassCustomTintR, g_config.GlassCustomTintG, g_config.GlassCustomTintB, g_config.GlassTintAlpha);
-        config.tintAlpha = g_config.GlassTintAlpha;
-        config.specularOpacity = g_config.GlassSpecularOpacity;
-        config.blurStandardDeviation = g_config.GlassBlurSigma * m_uiScale;
-        config.opacity = g_config.GlassPanelsOpacity / 100.0f;
-        if (g_config.EnableGeekGlass) {
-            config.opacity = g_config.GlassPanelsOpacity / 100.0f;
-        } 
-        config.strokeWeight = g_config.GetVectorStrokeWeight();
-        config.shadowOpacity = g_config.GlassShadowOpacity;
-        config.pBackgroundCommandList = m_bgCmdList;
-        config.backgroundTransform = m_bgTransform;
-        
-        m_geekGlass.DrawGeekGlassPanel(dc.Get(), config);
-
-        // [Material Boost] Consistency
-        if (g_config.EnableGeekGlass) {
-            float masterOpacity = g_config.GlassPanelsOpacity / 100.0f;
-            
-            // Theme-aware Material Filler
-            bool isLight = IsLightThemeActive();
-            D2D1_COLOR_F fillerColor = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f);
-            m_brushBg->SetColor(fillerColor);
-            m_brushBg->SetOpacity(masterOpacity); 
-
-            // [Fix] Match corner radius exactly to prevent straight-edge leaking
-            pRT->FillRoundedRectangle(D2D1::RoundedRect(m_bgRect.rect, config.cornerRadius, config.cornerRadius), m_brushBg.Get());
-            
-            // Restore High-end Reflexes
-            m_geekGlass.DrawGeekGlassToppings(dc.Get(), config);
-        }
-    } else {
-        m_brushBg->SetOpacity(g_config.GlassPanelsOpacity / 100.0f);
-        pRT->FillRoundedRectangle(m_bgRect, m_brushBg.Get());
-    }
-    
+    DrawPanel(pRT, m_geekGlass, m_bgRect);
     if (track.right > track.left) {
-      const float s = m_uiScale;
-      const int index = IsSeekingPhoto() && m_seekCount == count ? m_seekIndex : g_navigator.Index();
-      const float x = PhotoSeek::Position(index, track.left, track.right, count);
-      const auto rail = PhotoSeek::RailAt(m_bgRect.rect.top, s, m_railHover.Value(), IsSeekingPhoto());
-      DrawPhotoRail(pRT, x, rail);
-      if (showPreview) {
-        if (std::abs(px - x) > rail.dotRadius + 3 * s) {
-          auto ink = tp.accentText;
-          ink.a = .7f;
-          m_brushWork->SetColor(ink);
-          pRT->FillEllipse(D2D1::Ellipse(D2D1::Point2F(px, rail.centerY), 2*s, 2*s), m_brushWork.Get());
-        }
-
-        const float cx = frame.centerX, cy = frame.imageCenterY, bottom = frame.bottom;
-        const auto panel = D2D1::RectF(cx - frame.halfWidth, frame.top, cx + frame.halfWidth, bottom);
-        m_brushWork->SetColor(tp.shadow);
-        const auto shadow = D2D1::RectF(panel.left - s, panel.top, panel.right + s, bottom + 2 * s);
-        pRT->FillRoundedRectangle(D2D1::RoundedRect(shadow, 10*s, 10*s), m_brushWork.Get());
-        m_brushWork->SetColor(tp.tooltipBg);
-        pRT->FillRoundedRectangle(D2D1::RoundedRect(panel, 9*s, 9*s), m_brushWork.Get());
-        auto bmp = LookupPhotoPreview(preview, pRT);
-        if (bmp && frame.imageHeight > 0) {
-          const auto size = bmp->GetSize();
-          const float scale = (std::min)(frame.imageWidth / size.width, frame.imageHeight / size.height);
-          const float w = size.width * scale / 2, h = size.height * scale / 2;
-          pRT->DrawBitmap(bmp.Get(), D2D1::RectF(cx-w, cy-h, cx+w, cy+h));
-        } else if (frame.imageHeight > 0) {
-          const auto slot = D2D1::RectF(cx - frame.imageWidth / 2, cy - frame.imageHeight / 2,
-                                        cx + frame.imageWidth / 2, cy + frame.imageHeight / 2);
-          m_brushWork->SetColor(tp.subtleTint);
-          pRT->FillRoundedRectangle(D2D1::RoundedRect(slot, 5*s, 5*s), m_brushWork.Get());
-        }
-        wchar_t label[32];
-        if (m_previewWheel.Adjusting())
-          swprintf_s(label, L"%.0f%%", g_config.PhotoPreviewPercent);
-        else
-          swprintf_s(label, L"%d / %d", preview + 1, count);
-        const auto box = D2D1::RectF(panel.left, frame.captionTop, panel.right, bottom);
-        pRT->DrawText(label, static_cast<UINT32>(wcslen(label)), m_textFormatUI.Get(), box, m_brushIcon.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-      }
+      const float x = dragging ? light.x : PhotoSeek::Position(g_navigator.Index(), track.left, track.right, count);
+      DrawPhotoRail(pRT, x, rail, light, hover);
+      if (showPreview)
+        DrawPhotoPreview(pRT, frame, preview, count, hover);
     }
-
     // File selection owns the top edge. GIF frame selection lives beside playback.
     if (ShowsFrameCounter() && m_textFormatUI) {
       const auto& box = m_animProgressRect;
@@ -1142,10 +1220,15 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
       drawChevron(m_animSpeedUpRect, *ToolbarIcons::ComboUp);
       drawChevron(m_animSpeedDownRect, *ToolbarIcons::ComboDown);
     }
-    if (fading) pRT->PopLayer();
-    else pRT->PopAxisAlignedClip();
+    if (!group) pRT->PopAxisAlignedClip();
+    if (!showPreview) DrawTooltip(pRT);
+    if (group) pRT->PopLayer();
   }
+  if (fading) pRT->SetTransform(transform);
+}
 
+void Toolbar::DrawTooltip(ID2D1RenderTarget* pRT) {
+  const auto& tp = QuickView::UI::Theme::GetThemePalette();
   const wchar_t *activeTip = nullptr;
   D2D1_RECT_F activeRect = {0, 0, 0, 0};
 
@@ -1232,11 +1315,17 @@ bool Toolbar::OnMouseMove(float x, float y) {
   const auto& r = m_photoTrack;
   const int count = static_cast<int>(g_navigator.Count());
   const int hover = IsInteractable() && !m_isDraggingProgress && HitsPhotoTrack(x, y)
-      ? PhotoSeek::HoverIndex(x, r.left, r.right, count, g_navigator.Index(), PhotoSeek::ThumbHitRadius * m_uiScale) : -1;
+      ? PhotoSeek::HoverIndex(x, r.left, r.right, count, g_navigator.Index(), PhotoSeek::PixelTolerance) : -1;
   bool changed = m_photoHover != hover;
   if (changed) EndPhotoPreviewResize();
+  if (hover >= 0 && !IsSeekingPhoto() && m_railPointer.Move(x, false)) changed = true;
   m_photoHover = hover;
-  m_railHover.Set(hover >= 0, QuickView::Motion::Now(), g_config.GlassUIAnimations);
+  if (hover >= 0) m_fadingPhoto = hover;
+  const bool show = hover >= 0 || IsSeekingPhoto();
+  m_railHover.Set(show, QuickView::Motion::Now(),
+      !MotionEnabled() ? 0.0 : show ? ToolbarSpring::PreviewIn : ToolbarSpring::PreviewOut);
+  const float clientY = y;
+  y -= LiftOffset();
   bool stepHover = false, stepUpHover = false, stepDownHover = false;
   for (auto &btn : m_buttons) {
     bool wasHovered = btn.isHovered;
@@ -1270,7 +1359,7 @@ bool Toolbar::OnMouseMove(float x, float y) {
     m_animSpeedHover = sHover; m_animSpeedUpHover = sUpHover; m_animSpeedDownHover = sDownHover;
   }
   
-  const bool progHover = !IsSeekingPhoto() && (m_isDraggingProgress || HitsFrameCounter(x, y));
+  const bool progHover = !IsSeekingPhoto() && (m_isDraggingProgress || HitsFrameCounter(x, clientY));
   if (!progHover) m_frameWheelRemainder = 0;
   if (progHover != m_animProgressHover) changed = true;
   m_animProgressHover = progHover;
@@ -1282,6 +1371,7 @@ bool Toolbar::OnClick(float x, float y, ToolbarButtonID &outId) {
   if (m_windowTooNarrow || !IsVisible()) return false;
 
   if (HitTest(x, y)) {
+    y -= LiftOffset();
     if ((m_compareMode || m_overlayMode) && m_compareStepRect.right > m_compareStepRect.left) {
       if (x >= m_compareStepUpRect.left && x < m_compareStepUpRect.right && y >= m_compareStepUpRect.top && y < m_compareStepUpRect.bottom) {
         m_compareZoomStepPercent = (std::min)(5.0f, m_compareZoomStepPercent + 0.1f);
@@ -1314,7 +1404,7 @@ bool Toolbar::OnClick(float x, float y, ToolbarButtonID &outId) {
 }
 
 bool Toolbar::HitTest(float x, float y) {
-  if (!IsVisible() || m_windowTooNarrow) return false;
+  if (!IsInteractable()) return false;
   extern GalleryOverlay g_gallery;
   extern SettingsOverlay g_settingsOverlay;
   extern HelpOverlay g_helpOverlay;
@@ -1326,7 +1416,8 @@ bool Toolbar::HitTest(float x, float y) {
   if (g_settingsOverlay.IsVisible() || g_helpOverlay.IsVisible() || isFullGridGallery || isWelcomeScreen) return false;
   
   // 1. Standard background capsule
-  if (x >= m_bgRect.rect.left && x <= m_bgRect.rect.right && y >= m_bgRect.rect.top && y <= m_bgRect.rect.bottom) return true;
+  const float localY = y - LiftOffset();
+  if (x >= m_bgRect.rect.left && x <= m_bgRect.rect.right && localY >= m_bgRect.rect.top && localY <= m_bgRect.rect.bottom) return true;
   
   if (HitsPhotoTrack(x, y)) return true;
 
@@ -1354,31 +1445,49 @@ bool Toolbar::IsPointInTriggerZone(float x, float y, float winW, float winH, boo
   return x >= left && x <= right && y >= top && y <= bottom;
 }
 
-void Toolbar::SetVisible(bool visible, bool immediate) {
-  if (!visible) ClearPhotoHover();
-  if (m_cropMode) visible = true;
-  const float goal = visible ? 1.0f : 0.0f;
-  if (m_cropMode || immediate || !g_config.GlassUIAnimations || m_opacity == goal) {
-    m_fade.Stop();
-    m_opacity = goal;
-  } else if (!m_fade.Active() || m_targetVisible != visible) {
-    m_fade.Start(m_opacity, goal, QuickView::Motion::Now(), visible ? 0.105 : 0.125);
+bool Toolbar::MotionEnabled() const {
+  return m_systemMotion && g_config.GlassUIAnimations;
+}
+
+void Toolbar::RefreshSystemMotion() {
+  BOOL enabled = TRUE;
+  m_systemMotion = !SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) || enabled;
+  HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW), 0, nullptr};
+  m_highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+                   (contrast.dwFlags & HCF_HIGHCONTRASTON);
+  if (!MotionEnabled()) {
+    m_fade.Snap(m_fade.Target());
+    m_railHover.Snap(m_railHover.Target());
+    m_photoContent = {};
   }
-  m_targetVisible = visible;
+}
+
+void Toolbar::SetVisible(bool visible, bool immediate) {
+  visible = visible || m_cropMode;
+  const bool snap = immediate || m_cropMode || !MotionEnabled();
+  if (!visible) {
+    if (snap) ClearPhotoHover();
+    else if (m_photoHover >= 0) OnMouseMove(-9999.f, -9999.f);
+  }
+  m_fade.Set(visible, QuickView::Motion::Now(),
+             snap ? 0.0 : visible ? ToolbarSpring::Reveal : ToolbarSpring::Dismiss);
 }
 
 bool Toolbar::UpdateAnimation() {
   const double now = QuickView::Motion::Now();
   const bool dragChanged = m_seekPaint.Advance();
-  const bool hoverChanged = m_railHover.Advance(now, g_config.GlassUIAnimations);
-  const float previous = m_opacity;
-  if (!g_config.GlassUIAnimations) {
-    m_fade.Stop();
-    m_opacity = m_targetVisible ? 1.0f : 0.0f;
-  } else if (m_fade.Active()) {
-    m_opacity = m_fade.Advance(now);
+  if (!MotionEnabled()) {
+    const bool changed = m_fade.Active() || m_railHover.Active() || m_photoContent.Active();
+    m_fade.Snap(m_fade.Target());
+    m_railHover.Snap(m_railHover.Target());
+    m_photoContent = {};
+    return changed || dragChanged;
   }
-  return dragChanged || hoverChanged || previous != m_opacity;
+  const bool hoverChanged = m_railHover.Advance(now);
+  const bool fadeChanged = m_fade.Advance(now);
+  if (!HasPreview()) m_photoContent = {};
+  const bool contentChanged = m_photoContent.Advance(now);
+  return dragChanged || hoverChanged || fadeChanged || contentChanged;
 }
 
 void Toolbar::SetLockState(bool locked) {
@@ -1513,9 +1622,7 @@ void Toolbar::SetAnimationMode(bool enabled, bool playing, bool dirtyRect, bool 
 void Toolbar::SetCropMode(bool enabled) {
   m_cropMode = enabled;
   if (enabled) {
-    m_fade.Stop();
-    m_targetVisible = true;
-    m_opacity = 1.0f;
+    m_fade.Snap(true);
   }
 }
 

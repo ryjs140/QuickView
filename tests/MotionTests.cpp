@@ -1,10 +1,110 @@
 #include "pch.h"
 #include <gtest/gtest.h>
 #include "Motion.h"
+#include "ToolbarMotion.h"
 #include "ThumbnailSchedule.h"
 #include "GridBackdrop.h"
 
 using namespace QuickView::Motion;
+
+TEST(MotionTests, ThumbnailArrivingAfterAMissFadesButCacheHitsAreImmediate) {
+    PreviewContent content;
+    EXPECT_EQ(content.Observe(3, true, true, 1.0), 1.f);
+    EXPECT_FALSE(content.Active());
+    EXPECT_EQ(content.Observe(4, false, true, 1.1), 0.f);
+    EXPECT_FALSE(content.Active());
+    EXPECT_EQ(content.Observe(4, true, true, 1.2), 0.f);
+    EXPECT_TRUE(content.Active());
+    float previous = 0;
+    // The 145 ms dissolve lands on refresh 24 at 165 Hz. Refresh 25
+    // must be quiet, including when the cached bitmap is observed again.
+    for (int i = 1; i <= std::ceil(.145 * 165.); ++i) {
+        const double now = 1.2 + i / 165.;
+        EXPECT_TRUE(content.Advance(now));
+        const float alpha = content.Observe(4, true, true, now);
+        EXPECT_GT(alpha, previous);
+        previous = alpha;
+    }
+    EXPECT_FALSE(content.Active());
+    EXPECT_EQ(previous, 1.f);
+    EXPECT_FALSE(content.Advance(1.2 + 25 / 165.));
+    EXPECT_EQ(content.Observe(4, true, true, 2), 1.f);
+}
+
+TEST(MotionTests, ImageFadeNeverFollowsThePointerToAnotherPhoto) {
+    PreviewContent content;
+    content.Observe(2, false, true, 1);
+    content.Observe(2, true, true, 2);
+    content.Advance(2.05);
+    EXPECT_TRUE(content.Active());
+    EXPECT_EQ(content.Observe(3, true, true, 2.06), 1.f);
+    EXPECT_FALSE(content.Active());
+    EXPECT_EQ(content.Observe(5, false, true, 3), 0.f);
+    EXPECT_EQ(content.Observe(5, true, false, 3.1), 1.f);
+    EXPECT_FALSE(content.Active());
+}
+
+TEST(MotionTests, ToolbarSpringHasAQuietStartAndAnExactEndAtEveryRefreshRate) {
+    for (int hz : {60, 90, 120, 144, 160, 165, 240, 360}) {
+        ToolbarSpring spring;
+        for (bool reveal : {true, false}) {
+            const double seconds = reveal ? ToolbarSpring::Reveal : ToolbarSpring::Dismiss;
+            const double start = reveal ? 1000. : 1001.;
+            spring.Set(reveal, start, seconds);
+            int frames = 0;
+            while (spring.Active() && frames < hz) {
+                const float before = spring.Value();
+                double t = double(++frames) / hz;
+                spring.Set(reveal, start + t, seconds);
+                spring.Advance(start + t);
+                if (reveal) EXPECT_GE(spring.Value(), before);
+                else EXPECT_LE(spring.Value(), before);
+                const float progress = reveal ? spring.Value() : 1 - spring.Value();
+                if (frames == 1) EXPECT_LT(progress, .025f);
+                if (t < .080) EXPECT_LT(progress, .35f);
+                if (t >= .175) EXPECT_GT(progress, .59f);
+            }
+            EXPECT_EQ(frames, int(std::ceil(seconds * hz)));
+            EXPECT_EQ(spring.Value(), reveal ? 1 : 0);
+            EXPECT_FALSE(spring.Advance(start + 5));
+        }
+    }
+}
+
+TEST(MotionTests, ToolbarChangesDirectionWithoutJumpingInValueOrSpeed) {
+    ToolbarSpring spring;
+    spring.Set(true, 0, ToolbarSpring::Reveal);
+    constexpr double dt = .00005;
+    for (double time : {.08, .14, .22, .44, .75}) {
+        const bool next = !spring.Target();
+        spring.Advance(time - dt);
+        const float a = spring.Value();
+        spring.Advance(time);
+        const float b = spring.Value();
+        spring.Set(next, time, next ? ToolbarSpring::Reveal : ToolbarSpring::Dismiss);
+        EXPECT_FLOAT_EQ(spring.Value(), b);
+        spring.Advance(time + dt);
+        EXPECT_NEAR((b-a) / dt, (spring.Value()-b) / dt, .02);
+    }
+    spring.Advance(1.8);
+    EXPECT_FALSE(spring.Active());
+    EXPECT_EQ(spring.Value(), 0.f);
+}
+
+TEST(MotionTests, ToolbarMotionHandlesCancelledInputAndTurningAnimationsOff) {
+    ToolbarSpring spring;
+    spring.Set(true, 10, ToolbarSpring::Reveal);
+    spring.Set(false, 10, ToolbarSpring::Dismiss);
+    EXPECT_FALSE(spring.Active());
+    spring.Set(true, 12, ToolbarSpring::Reveal);
+    spring.Advance(12.11);
+    spring.Set(true, 12.11, 0);
+    EXPECT_EQ(spring.Value(), 1.f);
+    EXPECT_FALSE(spring.Active());
+    spring.Set(false, 20, 0);
+    EXPECT_EQ(spring.Value(), 0.f);
+    EXPECT_FALSE(spring.Active());
+}
 
 TEST(MotionTests, RefreshPeriodPreservesFractionalRatesAndHasNo165HzCap) {
     EXPECT_NEAR(Interval(60000.0 / 1001.0), 1001.0 / 60000.0, 1e-12);
