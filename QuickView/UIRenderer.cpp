@@ -722,7 +722,10 @@ void UIRenderer::OnResize(UINT width, UINT height) {
     
     MarkStaticDirty();
     MarkDynamicDirty();
-    MarkGalleryDirty();
+    // A full transparent clear covers the allocation, including future
+    // sizes. Clear again after reallocation or when hiding a visible strip.
+    if (g_gallery.IsVisible() || !m_compEngine || !m_compEngine->IsGallerySurfaceClear())
+        MarkGalleryDirty();
 }
 // ============================================================================
 // Main Render Entry Point
@@ -764,8 +767,9 @@ bool UIRenderer::RenderAll(HWND hwnd) {
     if (m_isGalleryDirty) {
         ID2D1DeviceContext* dc = m_compEngine->BeginLayerUpdate(UILayer::Gallery, nullptr);
         if (dc) {
-            RenderGalleryLayer(dc);
-            m_compEngine->EndLayerUpdate(UILayer::Gallery);
+            const bool visible = g_gallery.IsVisible();
+            if (visible) RenderGalleryLayer(dc);
+            m_compEngine->EndLayerUpdate(UILayer::Gallery, !visible);
             m_isGalleryDirty = false;
             rendered = true;
         }

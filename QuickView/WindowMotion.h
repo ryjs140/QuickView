@@ -51,14 +51,17 @@ public:
     bool Fit(const RECT& current, LONG width, LONG height, const RECT& bounds,
              bool animate, double now) noexcept {
         if (!Anchor()) return false;
-        width = (std::min)(width, bounds.right - bounds.left);
-        height = (std::min)(height, bounds.bottom - bounds.top);
+        const RECT centred = CenterAtWheel(*m_point, width, height, bounds);
+        width = centred.right - centred.left;
+        height = centred.bottom - centred.top;
         const LONG w = current.right - current.left, h = current.bottom - current.top;
-        const RECT target = width == w && height == h ? current : CenterAtWheel(*m_point, width, height, bounds);
-        // A preview and a full decode can both arrive in the same gesture.
-        // Do not restart an identical destination or replay time spent decoding.
-        if (animate && Active() && EqualRect(&target, &m_target)) return true;
+        // Discard velocity after a slow decode. A quick repeat or preview
+        // upgrade with the same destination should keep its original curve,
+        // even if rounding finished the size change before the translation.
+        if (m_waiting && now - m_motion.LastSample() > 0.025) m_motion.Stop();
         m_waiting = false;
+        if (animate && m_motion.Active() && EqualRect(&centred, &m_target)) return true;
+        const RECT target = width == w && height == h ? current : centred;
         const LONG dx = target.left - current.left, dy = target.top - current.top;
         const LONG dr = target.right - current.right, db = target.bottom - current.bottom;
         const LONG distance = (std::max)({std::abs(dx), std::abs(dy), std::abs(dr), std::abs(db)});

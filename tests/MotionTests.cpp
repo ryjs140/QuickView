@@ -83,6 +83,38 @@ TEST(WheelResizeTests, UpgradeDoesNotRestartAndDroppedFramesCatchUp) {
     EXPECT_TRUE(EqualRect(&last, &target));
 }
 
+TEST(WheelResizeTests, FullImageStillFinishesCentringAfterSizeRoundsToTarget) {
+    WheelResize motion;
+    motion.Begin(kWheel);
+    ASSERT_TRUE(motion.Fit(kPhoto, 1919, 1200, kWork, true, 0));
+    const auto goal = motion.Target();
+    RECT almost = goal;
+    OffsetRect(&almost, -17, 6);
+    ASSERT_TRUE(motion.Fit(almost, 1919, 1200, kWork, true, 0.08));
+    const auto last = motion.Advance(0.23);
+    EXPECT_TRUE(EqualRect(&last, &goal));
+}
+
+TEST(WheelResizeTests, RapidIdenticalTargetsKeepTimeButSlowDecodesStartWhereWeStopped) {
+    WheelResize motion;
+    motion.Begin(kWheel);
+    ASSERT_TRUE(motion.Fit(kPhoto, 346, 304, kWork, true, 0));
+    auto current = motion.Advance(0.085);
+    motion.Begin(kWheel);
+    ASSERT_TRUE(motion.Fit(current, 346, 304, kWork, true, 0.088));
+    current = motion.Advance(0.211);
+    EXPECT_FALSE(motion.Active());
+    EXPECT_TRUE(EqualRect(&current, &motion.Target()));
+
+    motion.Begin(kWheel);
+    ASSERT_TRUE(motion.Fit(current, 1750, 1080, kWork, true, 1));
+    current = motion.Advance(1.085);
+    motion.Begin(kWheel);
+    ASSERT_TRUE(motion.Fit(current, 1920, 1200, kWork, true, 1.85));
+    const auto resumed = motion.Advance(1.85);
+    EXPECT_TRUE(EqualRect(&current, &resumed));
+}
+
 TEST(WheelResizeTests, ReversesFromTheLastDisplayedEdgesAndUsesNewestEvent) {
     WheelResize motion;
     motion.Begin(kWheel);

@@ -85,7 +85,7 @@ public:
     
     // ===== UI Layer Drawing =====
     ID2D1DeviceContext* BeginLayerUpdate(UILayer layer, const RECT* dirtyRect = nullptr);
-    HRESULT EndLayerUpdate(UILayer layer);
+    HRESULT EndLayerUpdate(UILayer layer, bool clearedOnly = false);
 
     // Image-space overlay. The surface is mask-sized, then scaled inside ImageContainer
     // so it follows zoom/pan/rotation exactly without repainting UI layers.
@@ -124,6 +124,7 @@ public:
     HRESULT SetGalleryOffset(float offsetX, float offsetY);
     bool SetGalleryOpacity(float opacity, const QuickView::Motion::Tween* transition);
     bool HasGalleryAnimation() const { return m_galleryAnimationStart >= 0; }
+    bool IsGallerySurfaceClear() const { return m_gallerySurfaceClear; }
     
     // Update interpolation mode based on config and state
     void SetImageInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE mode);
@@ -279,6 +280,7 @@ private:
     ComPtr<IDCompositionVisual3> m_galleryFadeVisual;
     float m_galleryOpacity = 1.0f;
     double m_galleryAnimationStart = -1;
+    bool m_gallerySurfaceClear = false;
     bool m_galleryAnimationSupported = true;
     
     // D2D Device

@@ -19192,7 +19192,7 @@ void ProcessEngineEvents(HWND hwnd) {
                 }
 
                 // [QVX-SR] Trigger debounced Super-Resolution check when image/animation is loaded and displayed
-                if (!isPreview) {
+                if (!isPreview && !s_wheelResize.Active()) {
                     ScheduleDebouncedSuperResolution(hwnd);
                 }
                 
@@ -19908,6 +19908,12 @@ void StartNavigation(HWND hwnd, std::wstring path, [[maybe_unused]] bool showOSD
                      std::optional<POINT> wheelPoint = std::nullopt) {
 
     if (!g_imageEngine || path.empty()) return;
+    g_waitingBootFrame = false;
+    g_needsInitialPresentationReset = !g_preserveViewStateOnNextLoad;
+    // Acquire the decode track before handing off the previous gesture. Even
+    // a brief idle interval invalidates the pending display tick.
+    g_isLoading = true;
+    SyncDecodeProgressTimer(hwnd);
     ViewPan_Stop(hwnd, false);
     s_wheelResize.Begin(wheelPoint);
     frameClock.Set(MotionTrack::WheelResize, false);
@@ -19917,11 +19923,6 @@ void StartNavigation(HWND hwnd, std::wstring path, [[maybe_unused]] bool showOSD
         AppContext::GetInstance().ZoomAnimCtrl->Reset();
         frameClock.Set(MotionTrack::Zoom, false);
     }
-    g_waitingBootFrame = false;
-    g_needsInitialPresentationReset = !g_preserveViewStateOnNextLoad;
-    g_isLoading = true; // [Fix] Start loading state machine
-    SyncDecodeProgressTimer(hwnd);
-
     // [Phase 3] Increment token FIRST (deprecated, kept for backward compatibility)
     uint64_t myToken = ++g_currentNavToken;
     ++s_srRequestSeq;

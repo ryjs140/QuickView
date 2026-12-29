@@ -909,6 +909,14 @@ HRESULT CompositionEngine::AlignActiveLayer(float windowW, float windowH) {
 // ============================================================================
 // UI Layer Management
 // ============================================================================
+// Grow only the axis that ran out of room. Animating a change in aspect
+// ratio otherwise repeatedly grows the other (often shrinking) axis too.
+static constexpr UINT SurfaceCapacity(UINT current, UINT needed) noexcept {
+    if (current == 0) return needed;
+    if (needed <= current) return current;
+    return (std::max(needed, current * 5 / 4) + 255u) & ~255u;
+}
+
 HRESULT CompositionEngine::CreateLayerSurface(UILayer layer, UINT width, UINT height) {
     if (!m_device || width == 0 || height == 0) return E_FAIL;
     
@@ -921,17 +929,10 @@ HRESULT CompositionEngine::CreateLayerSurface(UILayer layer, UINT width, UINT he
         return S_OK;
     }
 
-    // Cold start / initial allocation: allocate exact dimensions to minimize memory footprint.
-    // Dynamic resize: step allocation with 25% headroom and 256-pixel alignment to prevent frequent reallocations.
-    UINT allocW = width;
-    UINT allocH = height;
-    if (data.allocatedWidth > 0) {
-        allocW = std::max(width, (data.allocatedWidth * 5) / 4);
-        allocW = (allocW + 255) & ~255;
-        allocH = std::max(height, (data.allocatedHeight * 5) / 4);
-        allocH = (allocH + 255) & ~255;
-    }
+    const UINT allocW = SurfaceCapacity(data.allocatedWidth, width);
+    const UINT allocH = SurfaceCapacity(data.allocatedHeight, height);
 
+    if (layer == UILayer::Gallery) m_gallerySurfaceClear = false;
     data.surface.Reset();
     
     HRESULT hr = m_device->CreateSurface(
@@ -957,14 +958,8 @@ HRESULT CompositionEngine::CreateAllSurfaces(UINT width, UINT height) {
 
     // Zero-Flicker: Reuse background surface if allocated capacity is sufficient
     if (!m_backgroundLayer.surface || m_backgroundLayer.allocatedWidth < width || m_backgroundLayer.allocatedHeight < height) {
-        UINT allocW = width;
-        UINT allocH = height;
-        if (m_backgroundLayer.allocatedWidth > 0) {
-            allocW = std::max(width, (m_backgroundLayer.allocatedWidth * 5) / 4);
-            allocW = (allocW + 255) & ~255;
-            allocH = std::max(height, (m_backgroundLayer.allocatedHeight * 5) / 4);
-            allocH = (allocH + 255) & ~255;
-        }
+        const UINT allocW = SurfaceCapacity(m_backgroundLayer.allocatedWidth, width);
+        const UINT allocH = SurfaceCapacity(m_backgroundLayer.allocatedHeight, height);
 
         m_backgroundLayer.surface.Reset();
         HRESULT hr = m_device->CreateSurface(allocW, allocH, kUiSurfaceFormat, DXGI_ALPHA_MODE_PREMULTIPLIED, &m_backgroundLayer.surface);
@@ -1011,7 +1006,7 @@ ID2D1DeviceContext* CompositionEngine::BeginLayerUpdate(UILayer layer, const REC
     return data.context.Get();
 }
 
-HRESULT CompositionEngine::EndLayerUpdate(UILayer layer) {
+HRESULT CompositionEngine::EndLayerUpdate(UILayer layer, bool clearedOnly) {
     LayerData& data = GetLayer(layer);
     
     if (!data.isDrawing) return E_FAIL;
@@ -1023,6 +1018,8 @@ HRESULT CompositionEngine::EndLayerUpdate(UILayer layer) {
     
     HRESULT hr2 = data.surface->EndDraw();
     data.isDrawing = false;
+    if (layer == UILayer::Gallery)
+        m_gallerySurfaceClear = clearedOnly && SUCCEEDED(hr) && SUCCEEDED(hr2);
     
     return SUCCEEDED(hr) ? hr2 : hr;
 }
@@ -1432,14 +1429,8 @@ HRESULT CompositionEngine::UpdateBackground(float width, float height, const D2D
     if (!needsRedraw) return S_OK;
 
     if (!m_backgroundLayer.surface || m_backgroundLayer.allocatedWidth < w || m_backgroundLayer.allocatedHeight < h) {
-        UINT allocW = (UINT)w;
-        UINT allocH = (UINT)h;
-        if (m_backgroundLayer.allocatedWidth > 0) {
-            allocW = std::max((UINT)w, (m_backgroundLayer.allocatedWidth * 5) / 4);
-            allocW = (allocW + 255) & ~255;
-            allocH = std::max((UINT)h, (m_backgroundLayer.allocatedHeight * 5) / 4);
-            allocH = (allocH + 255) & ~255;
-        }
+        const UINT allocW = SurfaceCapacity(m_backgroundLayer.allocatedWidth, w);
+        const UINT allocH = SurfaceCapacity(m_backgroundLayer.allocatedHeight, h);
 
         m_backgroundLayer.surface.Reset();
         HRESULT hr = m_device->CreateSurface(allocW, allocH, kUiSurfaceFormat, DXGI_ALPHA_MODE_PREMULTIPLIED, &m_backgroundLayer.surface);

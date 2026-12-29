@@ -96,6 +96,7 @@ public:
 
     void Stop() noexcept { m_active = false; m_velocity = 0; m_progress = 1.0f; }
     bool Active() const noexcept { return m_active; }
+    double LastSample() const noexcept { return m_sample; }
     float Goal() const noexcept { return m_goal; }
     float Progress() const noexcept { return m_progress; }
 
