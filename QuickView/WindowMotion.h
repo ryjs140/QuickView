@@ -35,11 +35,15 @@ public:
         m_point = point;
         m_waiting = point.has_value();
         m_interrupted = false;
-        if (!point) m_motion.Stop();
+        if (!point) {
+            m_hoverOrigin.reset();
+            m_motion.Stop();
+        }
     }
 
     void Interrupt() noexcept {
         m_interrupted = m_point.has_value();
+        m_hoverOrigin.reset();
         m_motion.Stop();
     }
 
@@ -48,6 +52,22 @@ public:
     bool Active() const noexcept { return !m_waiting && m_motion.Active(); }
     const RECT& Target() const noexcept { return m_target; }
 
+    // Moving an HWND underneath a stationary pointer can generate mouse moves.
+    // Wait for movement in screen coordinates, even if the target was clamped
+    // to the work area and the pointer ended up over the seek rail.
+    bool HoldingHover() const noexcept { return m_hoverOrigin.has_value(); }
+    bool SuppressHoverAt(POINT screen, float uiScale) noexcept {
+        if (!m_hoverOrigin) return false;
+        if (Active()) return true;
+        // Several small files can share the same window. Measure drift from
+        // the last resize, not from each successive wheel notch.
+        const LONG tolerance = (std::max)(2L, std::lround(2.0f * uiScale));
+        if (std::abs(screen.x - m_hoverOrigin->x) <= tolerance &&
+            std::abs(screen.y - m_hoverOrigin->y) <= tolerance) return true;
+        m_hoverOrigin.reset();
+        return false;
+    }
+
     bool Fit(const RECT& current, LONG width, LONG height, const RECT& bounds,
              bool animate, double now) noexcept {
         if (!Anchor()) return false;
@@ -55,6 +75,7 @@ public:
         width = centred.right - centred.left;
         height = centred.bottom - centred.top;
         const LONG w = current.right - current.left, h = current.bottom - current.top;
+        if (width != w || height != h) m_hoverOrigin = m_point;
         // Discard velocity after a slow decode. A quick repeat or preview
         // upgrade with the same destination should keep its original curve,
         // even if rounding finished the size change before the translation.
@@ -94,6 +115,7 @@ private:
     std::optional<POINT> m_point;
     bool m_waiting = false;
     bool m_interrupted = false;
+    std::optional<POINT> m_hoverOrigin;
     RECT m_from{}, m_target{};
     Tween m_motion;
 };

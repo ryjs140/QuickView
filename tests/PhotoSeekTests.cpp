@@ -30,6 +30,25 @@ TEST(PhotoSeek, LargeFolder) {
     EXPECT_EQ(last, 9999);
 }
 
+TEST(PhotoSeek, HoverPaddingDoesNotReachTheCentreOfCompactWindows) {
+    for (float s : {.75f, .9f, 1.f, 1.1f, 1.25f, 1.5f, 1.75f, 2.f, 2.25f, 2.5f, 3.f}) {
+        SCOPED_TRACE(s);
+        for (float height : {152.f, 160.f, 200.f, 240.f, 650.f}) {
+            const float h = std::round(height * s);
+            const float room = std::clamp((h / s - 152.f) / 96.f, 0.f, 1.f);
+            const float bar = std::round(h - std::lerp(68.f, 108.f, room) * s);
+            const auto dot = PhotoSeek::RailAt(bar, s, true);
+            for (bool expanded : {false, true}) {
+                const float top = PhotoSeek::HoverTop(bar, h, s, expanded);
+                EXPECT_GT(top, std::round(h * .5f));
+                EXPECT_LE(top, dot.centerY - dot.radius - dot.rim * .5f);
+                if (height >= 300.f)
+                    EXPECT_FLOAT_EQ(top, bar - (expanded ? 36.f : PhotoSeek::HitAbove) * s);
+            }
+        }
+    }
+}
+
 TEST(PhotoSeek, HoverMatchesStationaryThumb) {
     EXPECT_EQ(PhotoSeek::HoverIndex(157, 20, 374, 10000, 3861, 5), 3861);
     EXPECT_EQ(PhotoSeek::HoverIndex(197, 20, 374, 10000, 3861, 5), 5000);

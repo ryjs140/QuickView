@@ -7231,35 +7231,18 @@ static void AdjustWindowToImage(HWND hwnd, ImageFit fit) {
     // if we haven't even finished loading the real image or if we're looking at a Titan Fake Base.
     const bool isVector = (GetPaneContext(PaneSlot::Primary).resource.isSvg || GetPaneContext(PaneSlot::Primary).resource.isWebView);
     // A real tiny file is different from the transparent decode placeholder.
-    const bool tinyWheelImage = wheelPoint && fit == ImageFit::Full && !g_isNavigatingToTitan;
-    if (!isVector && imgWidth <= 16 && imgHeight <= 16 && !tinyWheelImage) return;
-    
-    // VisualState vs = GetVisualState(); // Refresh VS (Rotation state)
-    
-    // [First Principles] Map 1 Image Pixel into 1 Window Logical Unit directly.
-    // DComp will handle the scaling to physical pixels.
-    int windowW = static_cast<int>(imgWidth);
-    int windowH = static_cast<int>(imgHeight);
+    const bool tinyFile = fit == ImageFit::Full && !g_isNavigatingToTitan;
+    if (!isVector && imgWidth <= 16 && imgHeight <= 16 && !tinyFile) return;
     
     const RECT bounds = GetWindowExpansionBounds(hwnd, wheelPoint);
     if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) return;
-    float maxSizePercent = g_config.WindowMaxSizePercent / 100.0f;
-    const int maxWinW = (int)((bounds.right - bounds.left) * maxSizePercent);
-    const int maxWinH = (int)((bounds.bottom - bounds.top) * maxSizePercent);
-    
-    // Scale down if Window is too big for screen
-    if (windowW > maxWinW || windowH > maxWinH) {
-        float ratio = std::min((float)maxWinW / windowW, (float)maxWinH / windowH);
-        windowW = (int)(windowW * ratio);
-        windowH = (int)(windowH * ratio);
-    }
-    
-    // Minimum size for UI controls. Clamp each axis independently instead of scaling up by aspect ratio
-    // so thin strip images keep natural window proportions and display at 100% scale.
-    int minW = (int)std::lround(GetMinWindowWidth());
-    int minH = (int)std::lround(GetMinWindowHeight());
-    if (windowW < minW) windowW = minW;
-    if (windowH < minH) windowH = minH;
+    // Use the same automatic canvas size for startup and navigation. Manual
+    // resizing keeps its own smaller minimum, as do the zoom controls.
+    const auto fitSize = ComputeInitialWindowMetrics(
+        static_cast<int>(imgWidth), static_cast<int>(imgHeight), g_uiScale, bounds,
+        g_config.WindowMaxSizePercent, g_config.WindowMinSize);
+    int windowW = (std::max)(fitSize.width, (int)std::lround(GetMinWindowWidth()));
+    int windowH = (std::max)(fitSize.height, (int)std::lround(GetMinWindowHeight()));
 
     if (g_runtime.ShowInfoPanel && g_uiRenderer) {
         D2D1_SIZE_F reqSize = g_uiRenderer->GetRequiredInfoPanelSize();
@@ -7281,6 +7264,7 @@ static void AdjustWindowToImage(HWND hwnd, ImageFit fit) {
         windowH = (std::max)(windowH, GetSystemMetricsForDpi(SM_CYMINTRACK, dpi));
         const bool animate = g_config.GlassUIAnimations && g_compEngine && g_compEngine->IsInitialized();
         const bool moving = s_wheelResize.Fit(rcWindow, windowW, windowH, bounds, animate, QuickView::Motion::Now());
+        if (s_wheelResize.HoldingHover()) g_gallery.SetHoveringHotspot(false);
         frameClock.Set(MotionTrack::WheelResize, moving);
         if (!moving) ApplyAnimatedWindowRect(hwnd, s_wheelResize.Target());
         return;
@@ -8268,7 +8252,12 @@ static void RequestToolbarHide(HWND hwnd, bool immediate, ULONGLONG graceMs = 15
     SyncToolbarTimer(hwnd);
 }
 
-static void UpdateToolbarInteractionAtClientPt(HWND hwnd, POINT pt, float winW, float winH) {
+static bool SuppressWheelResizeHover(HWND hwnd, POINT pt) {
+    return s_wheelResize.HoldingHover() && ClientToScreen(hwnd, &pt) &&
+           s_wheelResize.SuppressHoverAt(pt, g_uiScale);
+}
+
+static bool UpdateToolbarInteractionAtClientPt(HWND hwnd, POINT pt, float winW, float winH) {
     const bool isFullGridGallery = g_gallery.IsVisible() && g_gallery.GetMode() == GalleryMode::FullGrid;
     const bool isWelcomeScreen = g_imagePath.empty() && !g_gallery.IsVisible();
     const bool anyOverlayOpen = g_settingsOverlay.IsVisible() || g_helpOverlay.IsVisible() ||
@@ -8279,7 +8268,15 @@ static void UpdateToolbarInteractionAtClientPt(HWND hwnd, POINT pt, float winW, 
 
     if (anyOverlayOpen || g_toolbar.IsWindowTooNarrow()) {
         RequestToolbarHide(hwnd, true);
-        return;
+        return false;
+    }
+
+    const bool interacting = g_toolbar.IsSeekingPhoto() || g_isDraggingAnimSeek || g_cropState.IsActive;
+    if (!interacting && SuppressWheelResizeHover(hwnd, pt)) {
+        // Pinned controls stay visible. Do not open their thumbnail on
+        // behalf of a stationary pointer either.
+        RequestToolbarHide(hwnd, true);
+        return false;
     }
 
     const bool currentlyExpanded = g_toolbar.GetTargetVisible() || g_toolbar.IsVisible();
@@ -8287,11 +8284,12 @@ static void UpdateToolbarInteractionAtClientPt(HWND hwnd, POINT pt, float winW, 
         g_toolbar.IsPointInTriggerZone(static_cast<float>(pt.x), static_cast<float>(pt.y), winW, winH, currentlyExpanded) ||
         g_toolbar.HitTest(static_cast<float>(pt.x), static_cast<float>(pt.y));
 
-    if (inZone || g_toolbar.IsPinned() || g_toolbar.IsSeekingPhoto() || g_isDraggingAnimSeek || g_cropState.IsActive) {
+    if (inZone || g_toolbar.IsPinned() || interacting) {
         RequestToolbarShow(hwnd);
     } else {
         RequestToolbarHide(hwnd, false, 150);
     }
+    return true;
 }
 
 static void SyncToolbarHoverFromCursor(HWND hwnd) {
@@ -8308,7 +8306,7 @@ static void SyncToolbarHoverFromCursor(HWND hwnd) {
 
     const bool insideClient = PtInRect(&rc, pt) && (GetActiveWindow() == hwnd || WindowFromPoint(scrPt) == hwnd);
     if (insideClient) {
-        UpdateToolbarInteractionAtClientPt(hwnd, pt, winW, winH);
+        if (!UpdateToolbarInteractionAtClientPt(hwnd, pt, winW, winH)) pt = {-9999, -9999};
         if (g_toolbar.OnMouseMove(static_cast<float>(pt.x), static_cast<float>(pt.y))) {
             SyncToolbarTimer(hwnd);
             SchedulePhotoPreview(hwnd);
@@ -10034,20 +10032,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, [[maybe_unused]] LPWSTR lpCm
     int xPos = (screenW - winW) / 2;
     int yPos = (screenH - winH) / 2;
 
-    if (hasInitialImage && peekW > 0 && peekH > 0) {
-        InitialWindowMetrics metrics = CalculateInitialWindowMetrics(peekW, peekH, initScale, workArea);
+    if (hasInitialImage) {
+        const bool knownSize = peekW > 0 && peekH > 0;
+        const auto metrics = CalculateInitialWindowMetrics(knownSize ? peekW : 1, knownSize ? peekH : 1,
+                                                           initScale, workArea);
         winW = metrics.width;
         winH = metrics.height;
         xPos = metrics.x;
         yPos = metrics.y;
-    } else if (hasInitialImage) {
-        float defaultMin = 4.0f * 38.0f * initScale;
-        float minLimit = (std::max)(defaultMin, g_config.WindowMinSize);
-        int fallbackSize = (int)std::lround(minLimit);
-        winW = fallbackSize;
-        winH = fallbackSize;
-        xPos = workArea.left + ((workArea.right - workArea.left) - winW) / 2;
-        yPos = workArea.top + ((workArea.bottom - workArea.top) - winH) / 2;
     }
 
     bool startFullscreen = false;
@@ -15396,7 +15388,8 @@ case WM_DESTROY: {
                   }
               }
               if (!g_gallery.IsVisible()) {
-                  if (g_cropState.IsActive || g_gallery.IsHoverSuppressed()) {
+                  if (g_cropState.IsActive || g_gallery.IsHoverSuppressed() ||
+                      (inGalleryTriggerZone && SuppressWheelResizeHover(hwnd, pt))) {
                       g_gallery.SetHoveringHotspot(false);
                   } else if (g_config.GalleryTriggerMode == 0) {
                       if (inGalleryTriggerZone) {
@@ -15554,7 +15547,7 @@ SKIP_EDGE_NAV:;
           RECT rc; GetClientRect(hwnd, &rc);
           float tbWinW = (float)(rc.right - rc.left);
           float tbWinH = (float)(rc.bottom - rc.top);
-          UpdateToolbarInteractionAtClientPt(hwnd, pt, tbWinW, tbWinH);
+          const bool trackToolbar = UpdateToolbarInteractionAtClientPt(hwnd, pt, tbWinW, tbWinH);
 
           if (g_helpOverlay.IsVisible()) {
               g_helpOverlay.OnMouseMove((float)pt.x, (float)pt.y);
@@ -15562,8 +15555,9 @@ SKIP_EDGE_NAV:;
           }
 
           // Toolbar Mouse Move
+          const POINT toolbarPt = trackToolbar ? pt : POINT{-9999, -9999};
           if (const int before = g_toolbar.PhotoPreviewIndex();
-              g_toolbar.OnMouseMove((float)pt.x, (float)pt.y)) {
+              g_toolbar.OnMouseMove((float)toolbarPt.x, (float)toolbarPt.y)) {
               const int after = g_toolbar.PhotoPreviewIndex();
               // Moving the reflection inside one file's range must not keep
               // postponing that file's thumbnail, even with a 1 kHz mouse.
@@ -15574,7 +15568,9 @@ SKIP_EDGE_NAV:;
           }
 
           // Set hand cursor only when toolbar is actively interactable
-          if (auto hand = ToolbarCursor(hwnd, (float)pt.x, (float)pt.y)) g_currentCursor = hand;
+          if (trackToolbar) {
+              if (auto hand = ToolbarCursor(hwnd, (float)pt.x, (float)pt.y)) g_currentCursor = hand;
+          }
 
           // Custom mouse drag detection for gestures
           if (g_customMouseDrag.isPending && g_customMouseDrag.action != MouseActionTarget::None) {

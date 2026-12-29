@@ -506,7 +506,7 @@ void Toolbar::UpdateLayout(float winW, float winH) {
   if (!showSeek) ClearPhotoHover();
   m_photoTrack = {};
   if (showSeek) {
-      m_photoTrack = D2D1::RectF(startX + radius, startY - PhotoSeek::HitAbove * m_uiScale,
+      m_photoTrack = D2D1::RectF(startX + radius, PhotoSeek::HoverTop(startY, winH, m_uiScale, false),
                                  startX + totalW - radius, startY + padY);
   }
 
@@ -1445,7 +1445,7 @@ bool Toolbar::IsPointInTriggerZone(float x, float y, float winW, float winH, boo
   const float left = (std::max)(0.0f, m_bgRect.rect.left - padX);
   const float right = (std::min)(winW, m_bgRect.rect.right + padX);
 
-  float top = m_bgRect.rect.top - (expanded ? 36.f : PhotoSeek::HitAbove) * s;
+  float top = PhotoSeek::HoverTop(m_bgRect.rect.top, winH, s, expanded);
   if (!expanded) {
     top = (std::max)(top, winH * 0.45f);
   }
