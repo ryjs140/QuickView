@@ -300,6 +300,9 @@ namespace AppStrings {
         const wchar_t* Settings_Group_Habits = nullptr; // was "Habits"
 
         const wchar_t* Settings_Label_Language = nullptr;
+        const wchar_t* Settings_Label_UiFont = nullptr;
+        const wchar_t* Settings_Action_ChooseFont = nullptr;
+        const wchar_t* Settings_Action_ResetFont = nullptr;
         const wchar_t* Settings_Label_SingleInstance = nullptr;
         const wchar_t* Settings_Label_CheckUpdates = nullptr;
         const wchar_t* Settings_Label_UpdateChannel = nullptr;

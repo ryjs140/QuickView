@@ -494,6 +494,7 @@ add_executable(QuickViewTests
     tests/MiniTiffTests.cpp
     tests/Transform2DTests.cpp
     tests/SettingsSliderMathTests.cpp
+    tests/UiFontTests.cpp
     tests/SvgNeedsFallbackTests.cpp
     tests/MetafileCodecTests.cpp
     tests/GeekWidgetsTests.cpp

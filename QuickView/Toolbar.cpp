@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "UiFont.h"
 #include "Toolbar.h"
 #include <algorithm>
 #include <cmath>
@@ -123,7 +124,7 @@ void Toolbar::CreateResources(ID2D1RenderTarget *pRT) {
 
   m_textFormatUI.Reset();
   m_dwriteFactory->CreateTextFormat(
-      L"Segoe UI", NULL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+      UiFont::Family(), NULL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
       DWRITE_FONT_STRETCH_NORMAL, 11.5f * m_uiScale, AppStrings::g.CurrentLocale,
       &m_textFormatUI);
   if (m_textFormatUI) {
@@ -1020,7 +1021,7 @@ void Toolbar::Render(ID2D1RenderTarget *pRT) {
     }
     if (!tooltipFormat && m_dwriteFactory) {
       m_dwriteFactory->CreateTextFormat(
-          L"Segoe UI", NULL, DWRITE_FONT_WEIGHT_NORMAL,
+          UiFont::Family(), NULL, DWRITE_FONT_WEIGHT_NORMAL,
           DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
           12.0f * m_uiScale, AppStrings::g.CurrentLocale, &tooltipFormat);
       if (tooltipFormat) {

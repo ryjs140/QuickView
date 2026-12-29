@@ -1,4 +1,5 @@
 #include "CompareController.h"
+#include "UiFont.h"
 #include "StringUtils.h"
 #include "AsyncJob.h"
 #include "SettingsOverlay.h"
@@ -786,8 +787,8 @@ void SettingsOverlay::CreateResources(ID2D1DeviceContext* pRT) {
     // Get System Message Font (e.g. Microsoft YaHei UI on CN, Segoe UI on EN)
     NONCLIENTMETRICSW ncm = {}; ncm.cbSize = sizeof(NONCLIENTMETRICSW);
     SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
-    // Use the system font face
-    const wchar_t* fontFace = ncm.lfMessageFont.lfFaceName;
+    // Preserve the system message font when no override is active.
+    const wchar_t* fontFace = UiFont::Family(ncm.lfMessageFont.lfFaceName);
 
     float fontSizeHeader = 16.0f;
     float fontSizeItem = 12.0f;
@@ -2239,6 +2240,48 @@ void SettingsOverlay::BuildGeneralTab(SettingsTab& tabGeneral) {
         if (overlay->m_hwnd) InvalidateRect(overlay->m_hwnd, NULL, FALSE);
     };
     tabGeneral.items.push_back(std::move(itemLang));
+
+    SettingsItem font = { AppStrings::g.Settings_Label_UiFont, OptionType::DualActionButton };
+    font.buttonText = AppStrings::g.Settings_Action_ChooseFont;
+    font.buttonText2 = AppStrings::g.Settings_Action_ResetFont;
+    font.tooltipText = AppStrings::g.Settings_Status_RestartRequired;
+    if (g_config.UiFontFamily != UiFont::activeFamily) {
+        font.label += L" (";
+        font.label += AppStrings::g.Settings_Status_RestartRequired;
+        font.label += L")";
+    }
+    if (!g_config.UiFontFamily.empty()) {
+        font.label += L"  ·  ";
+        font.label += g_config.UiFontFamily;
+    }
+    font.onChange = [](SettingsOverlay* overlay, SettingsItem*) {
+        LOGFONTW face{};
+        const auto& family = g_config.UiFontFamily;
+        wcsncpy_s(face.lfFaceName, family.empty() ? L"Segoe UI" : family.c_str(), _TRUNCATE);
+        face.lfHeight = -16;
+        face.lfWeight = FW_NORMAL;
+        face.lfCharSet = DEFAULT_CHARSET;
+        CHOOSEFONTW picker{};
+        picker.lStructSize = sizeof(picker);
+        picker.hwndOwner = overlay->m_hwnd;
+        picker.lpLogFont = &face;
+        picker.Flags = CF_SCREENFONTS | CF_FORCEFONTEXIST | CF_NOVERTFONTS | CF_SCALABLEONLY |
+                       CF_NOSIZESEL | CF_NOSTYLESEL | CF_INITTOLOGFONTSTRUCT;
+        if (ChooseFontW(&picker) && g_config.UiFontFamily != face.lfFaceName && UiFont::Available(face.lfFaceName)) {
+            g_config.UiFontFamily = face.lfFaceName;
+            SaveConfig();
+            overlay->m_pendingRebuild = true;
+            InvalidateRect(overlay->m_hwnd, nullptr, FALSE);
+        }
+    };
+    font.onChange2 = [](SettingsOverlay* overlay, SettingsItem*) {
+        if (g_config.UiFontFamily.empty()) return;
+        g_config.UiFontFamily.clear();
+        SaveConfig();
+        overlay->m_pendingRebuild = true;
+        InvalidateRect(overlay->m_hwnd, nullptr, FALSE);
+    };
+    tabGeneral.items.push_back(std::move(font));
 
     AddHeader(tabGeneral, AppStrings::g.Settings_Group_Startup);
     // Single Instance with restart notification
