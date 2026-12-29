@@ -6955,7 +6955,15 @@ void AdjustWindowForOverlay(HWND hwnd, bool isClosed) {
             return; // Image fills or exceeds window client area -- no gap, keep window as-is!
         }
 
-        // Blank gap exists: shrink window client size to eliminate padding
+        // The overlay can leave extra space around the image. Retain the
+        // canvas of the smallest (1 x 1) auto-fit image, without enlarging
+        // a smaller window the user chose before or during the overlay.
+        const auto floor = ComputeInitialWindowMetrics(1, 1, g_uiScale, GetWindowExpansionBounds(hwnd),
+                                                        g_config.WindowMaxSizePercent, g_config.WindowMinSize);
+        const RECT& before = g_savedState.isValid ? g_savedState.windowRect : rcWin;
+        minW = (std::max)(minW, (std::min)({currentW, floor.width, int(before.right - before.left)}));
+        minH = (std::max)(minH, (std::min)({currentH, floor.height, int(before.bottom - before.top)}));
+
         float targetClientW = std::min(curClientW, std::max(100.0f, renderedW));
         float targetClientH = std::min(curClientH, std::max(100.0f, renderedH));
 
@@ -13384,13 +13392,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         ScheduleDebouncedSuperResolution(hwnd);
         return 0;
     }
+    case WM_WINDOWPOSCHANGING:
     case WM_WINDOWPOSCHANGED: {
-        // Yield to drag, snap, maximise and external placements. A late full
-        // decode of the same file must not take the window back from the user.
+        // A refresh can run between an external placement request and its
+        // completion. Yield before it can overwrite the requested rectangle.
+        // Keep the completion check for SWP_NOSENDCHANGING.
         const auto* pos = reinterpret_cast<const WINDOWPOS*>(lParam);
         if (!g_programmaticResize && pos &&
             ((pos->flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE) ||
              (pos->flags & SWP_HIDEWINDOW))) InterruptWheelResize();
+        if (message == WM_WINDOWPOSCHANGING) break;
         // [CMS] Monitor-Aware tracking: Detect if window moved to a different monitor
         frameClock.WindowChanged();
         static HMONITOR s_lastCmsMonitor = NULL;
