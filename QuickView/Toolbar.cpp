@@ -907,66 +907,48 @@ void Toolbar::DrawPanel(ID2D1RenderTarget* rt, QuickView::UI::GeekGlass::GeekGla
 }
 
 void Toolbar::DrawPhotoPreview(ID2D1RenderTarget* rt, const PhotoSeek::PreviewLayout& f,
-                               int preview, int count, float opacity) {
-  if (opacity <= 0 || f.imageHeight <= 0) return;
-  const auto& tp = QuickView::UI::Theme::GetThemePalette();
-  const float s = m_uiScale;
-  const float cx = f.centerX, cy = f.imageCenterY;
-  const float radius = (std::min)(PhotoSeek::GlassRadius * s, (f.bottom - f.top) / 2);
-  const auto panel = D2D1::RoundedRect(
-      D2D1::RectF(cx - f.halfWidth, f.top, cx + f.halfWidth, f.bottom), radius, radius);
-  auto bmp = LookupPhotoPreview(preview, rt);
-  const float content = m_photoContent.Observe(preview, bmp != nullptr, MotionEnabled(), QuickView::Motion::Now());
-  // The glass behind a missing bitmap should not flash a full bright panel.
-  // Blend the complete photo in over a faint, fixed-size placeholder.
-  const float surface = std::lerp(.22f, 1.f, content);
-  const bool fading = opacity * surface < 1.f;
-  if (fading) {
-    if (!m_previewLayer) rt->CreateLayer(&m_previewLayer);
-    if (m_previewLayer) {
+                               ID2D1Bitmap* bitmap, int preview, int count, float opacity) {
+  if (opacity <= 0 || f.imageHeight <= 0 || f.imageWidth <= 0) return;
+  const float s = m_uiScale, cx = f.centerX;
+  const float content = m_photoContent.Observe(preview, bitmap && f.bitmapScale > 0,
+                                               MotionEnabled(), QuickView::Motion::Now());
+  if (bitmap && content > 0) {
+    // Reveal the photo and its glass rim together once the size is known.
+    // Cached thumbnails still follow the pointer immediately.
+    const float alpha = opacity * content;
+    if (alpha < 1.f && !m_previewLayer) rt->CreateLayer(&m_previewLayer);
+    const bool fading = alpha < 1.f && m_previewLayer;
+    if (fading) {
       auto params = D2D1::LayerParameters();
       const float spread = 42 * s;
-      const float w = (std::max)(f.halfWidth + spread, 100 * s);
-      params.contentBounds = D2D1::RectF(cx - w, f.badgeTop - spread, cx + w, f.bottom + spread);
-      params.opacity = opacity * surface;
+      const float extent = f.halfWidth + spread;
+      params.contentBounds = D2D1::RectF(cx - extent, f.top - spread, cx + extent, f.bottom + spread);
+      params.opacity = alpha;
       rt->PushLayer(params, m_previewLayer.Get());
     }
-  }
-  DrawPanel(rt, m_previewGlass, panel);
 
-  // Fill a rounded shape with the bitmap instead of covering its corners with
-  // opaque paint. Fit the entire photo, including portrait and panorama images.
-  const float inset = PhotoSeek::GlassInset * s;
-  const float inner = (std::max)(0.f, radius - inset);
-  if (bmp) {
-    const auto size = bmp->GetSize();
-    if (size.width > 0 && size.height > 0) {
-      const float scale = (std::min)(f.imageWidth / size.width, f.imageHeight / size.height);
-      const float w = size.width * scale / 2, h = size.height * scale / 2;
-      const auto box = D2D1::RectF(cx - w, cy - h, cx + w, cy + h);
-      const float curve = (std::min)({inner, w * .5f, h * .5f});
-      if (!m_previewBrush) rt->CreateBitmapBrush(bmp.Get(), &m_previewBrush);
-      if (m_previewBrush) {
-        m_previewBrush->SetBitmap(bmp.Get());
-        m_previewBrush->SetOpacity(content / surface);
-        m_previewBrush->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) *
-                                     D2D1::Matrix3x2F::Translation(box.left, box.top));
-        const auto image = D2D1::RoundedRect(box, curve, curve);
-        rt->FillRoundedRectangle(image, m_previewBrush.Get());
-        m_previewBrush->SetBitmap(nullptr);
-        m_brushWork->SetColor({1,1,1,.22f * content});
-        rt->DrawRoundedRectangle(image, m_brushWork.Get(), .55f * s);
-      } else {
-        rt->DrawBitmap(bmp.Get(), box, content / surface);
-      }
+    const float inset = PhotoSeek::GlassInset * s;
+    const float outer = f.imageRadius + inset;
+    const auto panel = D2D1::RoundedRect(
+        D2D1::RectF(cx - f.halfWidth, f.top, cx + f.halfWidth, f.bottom), outer, outer);
+    DrawPanel(rt, m_previewGlass, panel);
+    const auto box = D2D1::RectF(panel.rect.left + inset, f.top + inset,
+                                panel.rect.right - inset, f.bottom - inset);
+    if (!m_previewBrush) rt->CreateBitmapBrush(bitmap, &m_previewBrush);
+    if (m_previewBrush) {
+      m_previewBrush->SetBitmap(bitmap);
+      m_previewBrush->SetTransform(D2D1::Matrix3x2F::Scale(f.bitmapScale, f.bitmapScale) *
+                                   D2D1::Matrix3x2F::Translation(box.left, box.top));
+      const auto image = D2D1::RoundedRect(box, f.imageRadius, f.imageRadius);
+      rt->FillRoundedRectangle(image, m_previewBrush.Get());
+      m_previewBrush->SetBitmap(nullptr);
+      m_brushWork->SetColor({1,1,1,.22f});
+      rt->DrawRoundedRectangle(image, m_brushWork.Get(), .55f * s);
+    } else {
+      rt->DrawBitmap(bitmap, box);
     }
-  } else {
-    m_brushWork->SetColor(tp.subtleTint);
-    const auto slot = D2D1::RectF(panel.rect.left + inset, f.top + inset, panel.rect.right - inset, f.bottom - inset);
-    rt->FillRoundedRectangle(D2D1::RoundedRect(slot, inner, inner), m_brushWork.Get());
+    if (fading) rt->PopLayer();
   }
-
-  if (fading && m_previewLayer) rt->PopLayer();
 
   // An independent, contrast-stable tag. Reserve the width for the largest
   // index, so passing 9, 99, ... never shifts or resizes the label.
@@ -1051,10 +1033,15 @@ void Toolbar::Render(ID2D1RenderTarget *pRT, float controlWidth) {
     const auto rail = PhotoSeek::RailAt(m_bgRect.rect.top, m_uiScale, dragging);
     const auto light = PhotoSeek::LightAt(m_railPointer.x, track.left, track.right, m_bgRect.radiusX, rail);
     PhotoSeek::PreviewLayout frame{};
+    ComPtr<ID2D1Bitmap> previewBitmap;
     if (showPreview) {
+      // This lookup is cache-only. Measure and draw the same decoded frame,
+      // even when the worker replaces a low-resolution thumbnail mid-paint.
+      previewBitmap = LookupPhotoPreview(preview, pRT);
+      const auto size = previewBitmap ? previewBitmap->GetSize() : D2D1_SIZE_F{};
       const float bottom = m_bgRect.rect.top - 13.f * m_uiScale;
       frame = PhotoSeek::LayoutPreview(light.x, m_layoutWidth, bottom, m_uiScale,
-                                       g_config.PhotoPreviewPercent, controlWidth);
+                                       g_config.PhotoPreviewPercent, controlWidth, size.width, size.height);
       // Translate the card as one unit; never recompute available height
       // from the animated position in a short window.
       const float lift = 3.f * (1 - hover) * m_uiScale;
@@ -1082,7 +1069,7 @@ void Toolbar::Render(ID2D1RenderTarget *pRT, float controlWidth) {
       const float x = dragging ? light.x : PhotoSeek::Position(g_navigator.Index(), track.left, track.right, count);
       DrawPhotoRail(pRT, x, rail, light, hover);
       if (showPreview)
-        DrawPhotoPreview(pRT, frame, preview, count, hover);
+        DrawPhotoPreview(pRT, frame, previewBitmap.Get(), preview, count, hover);
     }
     // File selection owns the top edge. GIF frame selection lives beside playback.
     if (ShowsFrameCounter() && m_textFormatUI) {

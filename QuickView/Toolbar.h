@@ -252,7 +252,7 @@ private:
     void DrawPanel(ID2D1RenderTarget* rt, QuickView::UI::GeekGlass::GeekGlassEngine& glass,
                    D2D1_ROUNDED_RECT panel);
     void DrawPhotoPreview(ID2D1RenderTarget* rt, const PhotoSeek::PreviewLayout& frame,
-                          int preview, int count, float opacity);
+                          ID2D1Bitmap* bitmap, int preview, int count, float opacity);
     int m_photoHover = -1;
     int m_seekCount = 0;
     int m_seekIndex = -1;

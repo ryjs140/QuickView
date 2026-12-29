@@ -185,7 +185,9 @@ public:
 
 inline constexpr float GlassInset = 3.5f;
 inline constexpr float GlassRadius = 12.f;
-inline constexpr float PreviewAspect = 1.6f;
+// Convert existing preview percentages to the same inner height as before.
+// The reference width is also the thumbnail cache budget, not a frame width.
+inline constexpr float ReferenceAspect = 16.f / 10.f;
 inline constexpr float BadgeHeight = 19.f;
 inline constexpr float BadgeGap = 5.f;
 
@@ -193,32 +195,47 @@ inline float PreferredImageWidth(float scale, float percent) {
     return (160 * PreviewPercent(percent) / 100 - 2 * GlassInset) * scale;
 }
 
-// Reserve a separate floating counter ABOVE the glass. Geometry is independent
-// of decode and aspect ratio, so a cache miss never moves the frame or label.
+inline float PreferredImageHeight(float scale, float percent) {
+    return PreferredImageWidth(scale, percent) / ReferenceAspect;
+}
+
+// The counter has its own row above the glass. One uniform bitmap transform
+// determines both the inner rectangle and the equally padded outer frame.
 struct PreviewLayout {
     float centerX, top, bottom, halfWidth;
     float imageWidth, imageHeight, imageCenterY, badgeTop, usableWidth;
+    float bitmapScale, imageRadius;
 };
 
 inline PreviewLayout LayoutPreview(float x, float windowWidth, float bottom,
-                                   float scale, float percent, float controlWidth = 0) {
+                                   float scale, float percent, float controlWidth = 0,
+                                   float bitmapWidth = 0, float bitmapHeight = 0) {
     const float margin = 4 * scale;
     const float pad = GlassInset * scale;
-    // Keep a constant envelope for the entire scrub. In a very short window
-    // use the space left of the caption controls instead of covering the tag.
+    // In a very short window use the space left of the caption controls.
     const float controlsBottom = 40 * scale;
     const float fixed = (BadgeHeight + BadgeGap) * scale + 2 * pad;
     const bool below = controlWidth > 0 && bottom >= controlsBottom + fixed + 16 * scale;
     const float usable = (std::max)(0.f, windowWidth - (below ? 0.f : controlWidth));
     const float room = (std::max)(0.f, bottom - (below ? controlsBottom : margin) - fixed);
     const float available = (std::max)(0.f, usable - 2 * (margin + pad));
-    const float imageWidth = (std::min)({PreferredImageWidth(scale, percent), available, room * PreviewAspect});
-    const float imageHeight = imageWidth / PreviewAspect;
+    const float desiredHeight = (std::min)(PreferredImageHeight(scale, percent), room);
+    const bool known = std::isfinite(bitmapWidth) && std::isfinite(bitmapHeight) &&
+                       bitmapWidth > 0.f && bitmapHeight > 0.f;
+    // While decoding, only the badge uses the reference bounds. Never paint
+    // a guessed glass rectangle that will jump to a different aspect ratio.
+    const float sourceWidth = known ? bitmapWidth : ReferenceAspect;
+    const float sourceHeight = known ? bitmapHeight : 1.f;
+    const float fit = (std::min)(desiredHeight / sourceHeight, available / sourceWidth);
+    const float imageWidth = sourceWidth * fit;
+    const float imageHeight = sourceHeight * fit;
+    const float curve = (std::min)((GlassRadius - GlassInset) * scale,
+                                   .25f * (std::min)(imageWidth, imageHeight));
     const float half = imageWidth / 2 + pad;
     const float top = bottom - 2 * pad - imageHeight;
     const float safe = (std::min)(usable / 2, half + margin);
     const float cx = std::clamp(x, safe, usable - safe);
     return {cx, top, bottom, half, imageWidth, imageHeight, (top + bottom) / 2,
-            top - (BadgeHeight + BadgeGap) * scale, usable};
+            top - (BadgeHeight + BadgeGap) * scale, usable, known ? fit : 0.f, curve};
 }
 }

@@ -73,7 +73,82 @@ TEST(PhotoSeek, PreviewReservesRoundedPhotoAndExternalBadgeBeforeDecode) {
     EXPECT_FLOAT_EQ(f.badgeTop + PhotoSeek::BadgeHeight + PhotoSeek::BadgeGap, f.top);
 }
 
-TEST(PhotoSeek, PreviewSizeStableWhileScrubbingAtDifferentScales) {
+TEST(PhotoSeek, PeacockLosesOnlyTheExtraGlassAtTwoHundredPercentDpi) {
+    const auto ref = PhotoSeek::LayoutPreview(385, 1221, 395, 2, 100, 240, 3840, 2400);
+    const auto f = PhotoSeek::LayoutPreview(385, 1221, 395, 2, 100, 240, 100, 75);
+    EXPECT_FLOAT_EQ(f.imageHeight, 191.25f);
+    EXPECT_FLOAT_EQ(f.imageWidth, 255.f);
+    EXPECT_FLOAT_EQ(f.halfWidth * 2, 269.f);
+    EXPECT_FLOAT_EQ(f.halfWidth - f.imageWidth / 2, 7.f);
+    EXPECT_FLOAT_EQ((f.bottom - f.top - f.imageHeight) / 2, 7.f);
+    EXPECT_FLOAT_EQ(f.imageRadius, 17.f);
+    EXPECT_FLOAT_EQ(f.centerX, 385);
+    EXPECT_FLOAT_EQ(f.top, ref.top);
+    EXPECT_FLOAT_EQ(f.badgeTop, ref.badgeTop);
+    EXPECT_FLOAT_EQ(f.bottom, ref.bottom);
+    EXPECT_FLOAT_EQ(f.bitmapScale * 100, f.imageWidth);
+    EXPECT_FLOAT_EQ(f.bitmapScale * 75, f.imageHeight);
+}
+
+TEST(PhotoSeek, PortraitSquareAndLandscapeKeepOneHeightAndConcentricCorners) {
+    for (float s : {.75f, 1.f, 1.25f, 1.5f, 2.f, 3.f}) {
+        for (float percent : {75.f, 100.f, 135.f, 200.f}) {
+            const auto ref = PhotoSeek::LayoutPreview(500*s, 1000*s, 450*s, s, percent);
+            for (float w : {1.f, 9.f, 16.f, 21.f, 32.f, 48.f}) {
+                const auto f = PhotoSeek::LayoutPreview(500*s, 1000*s, 450*s, s, percent, 120*s, w, 16.f);
+                EXPECT_FLOAT_EQ(f.imageHeight, ref.imageHeight);
+                EXPECT_FLOAT_EQ(f.imageWidth, f.imageHeight * w / 16.f);
+                EXPECT_FLOAT_EQ(f.badgeTop, ref.badgeTop);
+                EXPECT_FLOAT_EQ(f.centerX, 500*s);
+                EXPECT_NEAR(2*f.halfWidth - f.imageWidth, 7*s, .001f);
+                EXPECT_NEAR(f.bottom - f.top - f.imageHeight, 7*s, .001f);
+                EXPECT_LE(f.imageRadius, .25f * (std::min)(f.imageWidth, f.imageHeight));
+                EXPECT_LE(f.imageRadius + PhotoSeek::GlassInset*s, PhotoSeek::GlassRadius*s);
+            }
+        }
+    }
+}
+
+TEST(PhotoSeek, WidePreviewShrinksUniformlyAtTheWindowLimitAndTracksEdges) {
+    for (float w : {174.f, 320.f, 800.f}) {
+        for (float bottom : {71.f, 120.f, 480.f}) {
+            for (float x : {0.f, w*.5f, w}) {
+                for (float aspect : {.08f, 1.f, 3.4f, 20.f}) {
+                    const auto f = PhotoSeek::LayoutPreview(x, w, bottom, 1, 200, 120, aspect*1000, 1000);
+                    EXPECT_GT(f.imageHeight, 0);
+                    EXPECT_GT(f.bitmapScale, 0);
+                    EXPECT_NEAR(f.imageWidth, f.imageHeight*aspect, .001f);
+                    EXPECT_NEAR(f.imageWidth, f.bitmapScale*aspect*1000, .001f);
+                    EXPECT_GE(f.centerX - f.halfWidth, 3.999f);
+                    EXPECT_LE(f.centerX + f.halfWidth, f.usableWidth - 3.999f);
+                    EXPECT_GE(f.badgeTop, 3.999f);
+                    EXPECT_TRUE(f.badgeTop >= 39.999f || f.usableWidth <= w - 120);
+                    EXPECT_NEAR(f.halfWidth - f.imageWidth/2, PhotoSeek::GlassInset, .001f);
+                }
+            }
+        }
+    }
+    const auto wide = PhotoSeek::LayoutPreview(250, 320, 360, 1, 100, 0, 2000, 100);
+    EXPECT_NEAR(wide.imageWidth, 305, .001f);
+    EXPECT_NEAR(wide.imageHeight, 15.25f, .001f);
+    EXPECT_NEAR(wide.centerX, 160, .001f);
+}
+
+TEST(PhotoSeek, UnavailableImageKeepsFiniteLabelBoundsWithoutBitmapTransform) {
+    for (float dimension : {0.f, -1.f, std::numeric_limits<float>::quiet_NaN(),
+                            std::numeric_limits<float>::infinity()}) {
+        for (bool portrait : {true, false}) {
+            const auto f = PhotoSeek::LayoutPreview(180, 450, 400, 1, 100, 0,
+                                                   portrait ? dimension : 100, portrait ? 100 : dimension);
+            EXPECT_EQ(f.bitmapScale, 0);
+            EXPECT_FLOAT_EQ(f.centerX, 180);
+            EXPECT_TRUE(std::isfinite(f.badgeTop));
+            EXPECT_FLOAT_EQ(f.imageHeight, PhotoSeek::PreferredImageHeight(1, 100));
+        }
+    }
+}
+
+TEST(PhotoSeek, ReferencePreviewSizeStableWhileScrubbingAtDifferentScales) {
     for (float s : {0.75f, 1.f, 1.25f, 1.5f, 2.f, 3.f}) {
         for (float percent : {75.f, 100.f, 135.f, 200.f}) {
             const auto ref = PhotoSeek::LayoutPreview(0, 800*s, 500*s, s, percent);
