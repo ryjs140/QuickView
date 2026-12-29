@@ -1,5 +1,6 @@
 #pragma once
 #include "pch.h"
+#include "GlassContrast.h"
 #include <d2d1_3.h>
 #include <d2d1effects.h>
 #include <wrl/client.h>
@@ -24,6 +25,9 @@ namespace QuickView::UI::GeekGlass {
     struct GeekGlassConfig {
         RenderTrack track = RenderTrack::TrackA_CommandList;
         ThemeMode theme = ThemeMode::Dark;
+        Surface surface = Surface::Panel;
+        float scale = 1.0f;
+        float visibility = 1.0f; // Transition alpha is independent of material density.
         
         bool enableGeekGlass = true;              // Turn off for high performance
         
@@ -35,7 +39,7 @@ namespace QuickView::UI::GeekGlass {
         ID2D1CommandList* pBackgroundCommandList = nullptr; 
         D2D1_MATRIX_3X2_F backgroundTransform = D2D1::Matrix3x2F::Identity(); 
         
-        // Master opacity control, fully hardware accelerated via PushLayer
+        // Material density selected for this surface
         float opacity = 1.0f; 
 
         // Material parameters (driven by ThemePreset or user sliders)
@@ -68,13 +72,13 @@ namespace QuickView::UI::GeekGlass {
         // Background Blur + Diagonal Gradient Tint + 1px Physical Highlight Bevel
         void DrawGeekGlassPanel(ID2D1RenderTarget* pRT, const GeekGlassConfig& config);
 
-        // Specialized: Draws ONLY the glass reflexes (Diagonal highlights + Bevel)
-        // Used for layered UI to restore glassiness on top of material fillers.
+        // Used by the pinned filmstrip, which has a separate opaque background.
         void DrawGeekGlassToppings(ID2D1RenderTarget* pRT, const GeekGlassConfig& config);
 
     private:
         // Caches brushes based on dimensions to avoid constant recreation overhead
         void CreateOrUpdateBrushes(ID2D1RenderTarget* pRT, const GeekGlassConfig& config);
+        void DrawHighlights(ID2D1RenderTarget* pRT, const GeekGlassConfig& config);
 
         ComPtr<ID2D1Device> m_device;
         ComPtr<ID2D1Effect> m_blurEffect;
@@ -86,11 +90,10 @@ namespace QuickView::UI::GeekGlass {
         ComPtr<ID2D1Effect> m_shadowEffect;
         ComPtr<ID2D1CommandList> m_shadowMask;
 
-        ComPtr<ID2D1LinearGradientBrush> m_diagonalBrush;
+        ComPtr<ID2D1LinearGradientBrush> m_sheenBrush;
         ComPtr<ID2D1LinearGradientBrush> m_borderBrush;
         ComPtr<ID2D1LinearGradientBrush> m_bevelBrush;
-        ComPtr<ID2D1SolidColorBrush> m_baseTintBrush;
-        ComPtr<ID2D1Bitmap> m_noiseBitmap;
+        ComPtr<ID2D1LinearGradientBrush> m_baseTintBrush;
         ComPtr<ID2D1Geometry> m_shadowClipGeometry;
         ComPtr<ID2D1Layer> m_shadowLayer;
 
@@ -99,13 +102,20 @@ namespace QuickView::UI::GeekGlass {
         int m_currentTintProfile = 0;
         D2D1_COLOR_F m_currentCustomTintColor = {};
         float m_currentTintAlpha = 0.65f;
-        float m_currentSpecularOpacity = 0.15f;
+        Surface m_currentSurface = Surface::Panel;
+        float m_currentDensity = -1.0f;
+        float m_currentScale = 1.0f;
         float m_currentShadowOpacity = 0.45f;
         float m_currentCornerRadius = 8.0f;
         D2D1_RECT_F m_currentBounds = {};
     };
     
     // Global helper to map AppConfig (from EditState.h) to GeekGlassConfig
-    GeekGlassConfig GetGlobalThemeConfig();
+    GeekGlassConfig GetGlobalThemeConfig(Surface role, D2D1_RECT_F bounds, float radius, float scale);
+    D2D1_COLOR_F GetSurfaceColor(const GeekGlassConfig& config);
+    inline D2D1_COLOR_F GetSurfaceColor(Surface role) {
+        return GetSurfaceColor(GetGlobalThemeConfig(role, {}, 0.0f, 1.0f));
+    }
+    void DrawPlainPanel(ID2D1RenderTarget* target, const GeekGlassConfig& config);
 
 } // namespace QuickView::UI::GeekGlass

@@ -11115,7 +11115,8 @@ static LRESULT HandleWmCommand(HWND hwnd, WPARAM wParam, [[maybe_unused]] LPARAM
                     if (isHeavy) {
                         g_osd.Show(hwnd, AppStrings::g.OSD_PixelsExtracting, false, false, QuickView::UI::Theme::GetThemePalette().accentText, OSDPosition::Bottom, 60000);
                     } else {
-                        g_osd.Show(hwnd, g_cropState.IsActive ? AppStrings::g.OSD_CropCopied : AppStrings::g.OSD_PixelsCopied, false);
+                        g_osd.Show(hwnd, g_cropState.IsActive ? AppStrings::g.OSD_CropCopied : AppStrings::g.OSD_PixelsCopied,
+                                   false, false, D2D1::ColorF(D2D1::ColorF::White), OSDPosition::Bottom, 1500, -1.0f, OSDMark::Success);
                     }
                     RequestRepaint(PaintLayer::Dynamic);
                 }
@@ -18432,7 +18433,8 @@ SKIP_EDGE_NAV:;
         return HandleWmCommand(hwnd, wParam, lParam);
 
     case WM_CLIPBOARD_PRERENDER_READY: {
-        g_osd.Show(hwnd, g_cropState.IsActive ? AppStrings::g.OSD_CropCopied : AppStrings::g.OSD_PixelsCopied, false, false, D2D1::ColorF(D2D1::ColorF::White), OSDPosition::Bottom, 1500);
+        g_osd.Show(hwnd, g_cropState.IsActive ? AppStrings::g.OSD_CropCopied : AppStrings::g.OSD_PixelsCopied,
+                   false, false, D2D1::ColorF(D2D1::ColorF::White), OSDPosition::Bottom, 1500, -1.0f, OSDMark::Success);
         RequestRepaint(PaintLayer::Dynamic);
         return 0;
     }
@@ -20393,6 +20395,13 @@ void NavigateEdge(HWND hwnd, bool toLast) {
     }
 }
 
+static void ShowNavigationBoundary(HWND hwnd, int direction) {
+    const bool last = direction > 0;
+    g_osd.Show(hwnd, last ? AppStrings::g.OSD_LastImage : AppStrings::g.OSD_FirstImage,
+               false, false, D2D1::ColorF(D2D1::ColorF::White), OSDPosition::Bottom, 1500, -1.0f,
+               last ? OSDMark::LastImage : OSDMark::FirstImage);
+}
+
 void Navigate(HWND hwnd, int direction) {
     Navigate(hwnd, direction, std::nullopt);
 }
@@ -20427,7 +20436,7 @@ static void Navigate(HWND hwnd, int direction, std::optional<POINT> wheelPoint) 
             }
         }
         if (!nextRaw) {
-            g_osd.Show(hwnd, std::wstring(direction > 0 ? AppStrings::g.OSD_LastImage : AppStrings::g.OSD_FirstImage), false);
+            ShowNavigationBoundary(hwnd, direction);
             return;
         }
 
@@ -20463,16 +20472,10 @@ static void Navigate(HWND hwnd, int direction, std::optional<POINT> wheelPoint) 
     if (IsCompareModeActive() && g_toolbar.IsComicMode()) {
         int currentIndex = GetPaneContext(PaneSlot::Primary).navigator.Index();
 
-        if (direction > 0) {
-            if (currentIndex >= (int)GetPaneContext(PaneSlot::Primary).navigator.Count() - 1) {
-                g_osd.Show(hwnd, std::wstring(AppStrings::g.OSD_LastImage), false);
-                return;
-            }
-        } else {
-            if (currentIndex <= 0) {
-                g_osd.Show(hwnd, std::wstring(AppStrings::g.OSD_FirstImage), false);
-                return;
-            }
+        if (direction > 0 ? currentIndex >= (int)GetPaneContext(PaneSlot::Primary).navigator.Count() - 1
+                          : currentIndex <= 0) {
+            ShowNavigationBoundary(hwnd, direction);
+            return;
         }
 
         int baseIndex = currentIndex & ~1;
@@ -20538,8 +20541,7 @@ static void Navigate(HWND hwnd, int direction, std::optional<POINT> wheelPoint) 
                 }
             });
         } else if (leftPane.navigator.HitEnd()) {
-            if (direction > 0) g_osd.Show(hwnd, std::wstring(AppStrings::g.OSD_LastImage), false);
-            else g_osd.Show(hwnd, std::wstring(AppStrings::g.OSD_FirstImage), false);
+            ShowNavigationBoundary(hwnd, direction);
         }
         return;
     }
@@ -20573,8 +20575,7 @@ static void Navigate(HWND hwnd, int direction, std::optional<POINT> wheelPoint) 
             LoadImageAsync(hwnd, path, true, browseDir);
             MarkCompareDirty();
         } else if (GetPaneContext(PaneSlot::Primary).navigator.HitEnd()) {
-            if (direction > 0) g_osd.Show(hwnd, std::wstring(AppStrings::g.OSD_LastImage), false);
-            else g_osd.Show(hwnd, std::wstring(AppStrings::g.OSD_FirstImage), false);
+            ShowNavigationBoundary(hwnd, direction);
         }
         return;
     }
@@ -20607,11 +20608,7 @@ static void Navigate(HWND hwnd, int direction, std::optional<POINT> wheelPoint) 
         StartNavigation(hwnd, std::move(path), true, browseDir, wheelPoint);
     } else if (GetPaneContext(PaneSlot::Primary).navigator.HitEnd()) {
         // Show OSD when reaching end without looping
-        if (direction > 0) {
-            g_osd.Show(hwnd, std::wstring(AppStrings::g.OSD_LastImage), false);
-        } else {
-            g_osd.Show(hwnd, std::wstring(AppStrings::g.OSD_FirstImage), false);
-        }
+        ShowNavigationBoundary(hwnd, direction);
     }
 }
 

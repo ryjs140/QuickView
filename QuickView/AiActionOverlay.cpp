@@ -942,40 +942,12 @@ void AiActionOverlay::Render(ID2D1DeviceContext* dc, float winW, float winH) {
 
     // 2. Draw Background Panel with Geek Glass or Solid Fallback
     const float cardRadius = 12.0f * m_uiScale;
-    if (m_bgCmdList) {
-        m_geekGlass.InitializeResources(dc);
-        QuickView::UI::GeekGlass::GeekGlassConfig config;
-        config.theme = isLight ? QuickView::UI::GeekGlass::ThemeMode::Light : QuickView::UI::GeekGlass::ThemeMode::Dark;
-        config.panelBounds = m_hudRect;
-        config.cornerRadius = cardRadius;
-        config.enableGeekGlass = g_config.EnableGeekGlass;
-        config.tintProfile = g_config.GlassTintProfile;
-        config.customTintColor = D2D1::ColorF(g_config.GlassCustomTintR, g_config.GlassCustomTintG, g_config.GlassCustomTintB, g_config.GlassTintAlpha);
-        config.tintAlpha = g_config.GlassTintAlpha;
-        config.specularOpacity = g_config.GlassSpecularOpacity;
-        config.blurStandardDeviation = g_config.GlassBlurSigma * m_uiScale;
-        config.opacity = g_config.EnableGeekGlass ? (g_config.GlassModalsOpacity / 100.0f) : 0.95f;
-        config.strokeWeight = g_config.GetVectorStrokeWeight();
-        config.shadowOpacity = g_config.GlassShadowOpacity;
-        config.pBackgroundCommandList = m_bgCmdList.Get();
-        config.backgroundTransform = m_bgTransform;
-
-        m_geekGlass.DrawGeekGlassPanel(dc, config);
-
-        if (g_config.EnableGeekGlass) {
-            float masterOpacity = g_config.GlassModalsOpacity / 100.0f;
-            D2D1_COLOR_F fillerColor = isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f);
-            m_brushBg->SetColor(fillerColor);
-            m_brushBg->SetOpacity(masterOpacity);
-            dc->FillRoundedRectangle(D2D1::RoundedRect(m_hudRect, cardRadius, cardRadius), m_brushBg.Get());
-            m_brushBg->SetOpacity(1.0f);
-            m_geekGlass.DrawGeekGlassToppings(dc, config);
-        }
-    } else {
-        m_brushBg->SetOpacity(1.0f);
-        m_brushBg->SetColor(isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 0.95f) : D2D1::ColorF(0.12f, 0.12f, 0.14f, 0.95f));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(m_hudRect, cardRadius, cardRadius), m_brushBg.Get());
-    }
+    auto glass = QuickView::UI::GeekGlass::GetGlobalThemeConfig(
+        QuickView::UI::GeekGlass::Surface::Modal, m_hudRect, cardRadius, m_uiScale);
+    glass.pBackgroundCommandList = m_bgCmdList.Get();
+    glass.backgroundTransform = m_bgTransform;
+    glass.strokeWeight = 0.0f;
+    m_geekGlass.DrawGeekGlassPanel(dc, glass);
     dc->DrawRoundedRectangle(D2D1::RoundedRect(m_hudRect, cardRadius, cardRadius), m_brushBorder.Get(), 1.0f * m_uiScale);
 
     // The adjacent DirectWrite labels use top alignment. Align the symbol to

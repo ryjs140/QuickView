@@ -58,7 +58,6 @@ private:
   std::vector<HelpItem> m_items;
 
   // Resources
-  ComPtr<ID2D1SolidColorBrush> m_brushBg;
   ComPtr<ID2D1SolidColorBrush> m_brushText;
   ComPtr<ID2D1SolidColorBrush> m_brushHeader;
   ComPtr<ID2D1SolidColorBrush> m_brushBorder;

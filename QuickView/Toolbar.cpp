@@ -96,9 +96,7 @@ void Toolbar::SetUIScale(float scale) {
 }
 
 void Toolbar::CreateResources(ID2D1RenderTarget *pRT) {
-  if (!m_brushBg) {
-    pRT->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f),
-                               &m_brushBg); // Master placeholder
+  if (!m_brushIcon) {
     pRT->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f),
                                &m_brushIcon);
     pRT->CreateSolidColorBrush(QuickView::UI::Theme::GetThemePalette().accentText,
@@ -891,28 +889,13 @@ void Toolbar::DrawPhotoRail(ID2D1RenderTarget* rt, float x, const PhotoSeek::Rai
 // engine so the two differently sized shadow masks can stay cached.
 void Toolbar::DrawPanel(ID2D1RenderTarget* rt, QuickView::UI::GeekGlass::GeekGlassEngine& glass,
                         D2D1_ROUNDED_RECT panel) {
-  ComPtr<ID2D1DeviceContext> dc;
-  const float opacity = g_config.GlassPanelsOpacity / 100.f;
-  m_brushBg->SetOpacity(opacity);
-  if (!m_bgCmdList || FAILED(rt->QueryInterface(IID_PPV_ARGS(&dc)))) {
-    rt->FillRoundedRectangle(panel, m_brushBg.Get());
-    return;
-  }
-  auto config = QuickView::UI::GeekGlass::GetGlobalThemeConfig();
-  config.panelBounds = panel.rect;
-  config.cornerRadius = panel.radiusX;
-  config.blurStandardDeviation *= m_uiScale;
-  config.customTintColor.a = config.tintAlpha;
-  config.opacity = opacity;
+  auto config = QuickView::UI::GeekGlass::GetGlobalThemeConfig(
+      QuickView::UI::GeekGlass::Surface::Panel, panel.rect, panel.radiusX, m_uiScale);
   config.pBackgroundCommandList = m_bgCmdList;
   config.backgroundTransform = m_bgTransform;
   config.backgroundTransform._32 -= LiftOffset();
-  glass.InitializeResources(dc.Get());
-  glass.DrawGeekGlassPanel(dc.Get(), config);
-  if (config.enableGeekGlass) {
-    rt->FillRoundedRectangle(panel, m_brushBg.Get());
-    glass.DrawGeekGlassToppings(dc.Get(), config);
-  }
+  if (m_bgCmdList) glass.DrawGeekGlassPanel(rt, config);
+  else QuickView::UI::GeekGlass::DrawPlainPanel(rt, config);
 }
 
 void Toolbar::DrawPhotoPreview(ID2D1RenderTarget* rt, const PhotoSeek::PreviewLayout& f,
@@ -1004,9 +987,10 @@ void Toolbar::Render(ID2D1RenderTarget *pRT, float controlWidth) {
 
   const auto& tp = QuickView::UI::Theme::GetThemePalette();
   bool isLight = tp.isLight;
-  m_brushBg->SetColor(isLight ? D2D1::ColorF(0.95f, 0.95f, 0.97f, 1.0f) : D2D1::ColorF(0.08f, 0.08f, 0.10f, 1.0f));
+  auto glass = QuickView::UI::GeekGlass::GetGlobalThemeConfig(
+      QuickView::UI::GeekGlass::Surface::Panel, m_bgRect.rect, m_bgRect.radiusX, m_uiScale);
   m_brushIcon->SetColor(isLight ? D2D1::ColorF(D2D1::ColorF::Black) : D2D1::ColorF(D2D1::ColorF::White));
-  m_brushIconActive->SetColor(tp.accentText);
+  m_brushIconActive->SetColor(QuickView::UI::GeekGlass::ReadableInk(tp, QuickView::UI::GeekGlass::GetSurfaceColor(glass), tp.accentText, 3.3f));
   m_brushIconDisabled->SetColor(isLight ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.3f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.3f));
   m_brushWarning->SetColor(tp.error);
   m_brushHover->SetColor(tp.hoverTint);
