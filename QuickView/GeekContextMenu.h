@@ -243,7 +243,7 @@ private:
     ComPtr<IDWriteFactory> m_dwFactory;
     ComPtr<IDWriteTextFormat> m_itemFont;
     ComPtr<IDWriteTextFormat> m_shortcutFont;
-    ComPtr<IDWriteTextFormat> m_actionFont;
+
 
     // Brushes
     ComPtr<ID2D1SolidColorBrush> m_textBrush;
@@ -261,6 +261,9 @@ private:
     ComPtr<ID2D1SolidColorBrush> m_dangerTextBrush;
 
     // State
+    HWND m_actionTip = nullptr;
+    void HideActionTip();
+    void ShowActionTip();
     int m_hoverAction = -1;
     int m_hoverItem = -1;
     int m_submenuIdx = -1;
@@ -303,11 +306,10 @@ private:
 
     // Layout constants (logical px / DIPs, multiplied by m_scale at runtime for HWND size)
     static constexpr float MENU_WIDTH   = 280.0f;
-    static constexpr float ACTION_H     = 72.0f;
+    static constexpr float ACTION_BUTTON_H = 36.0f;
     static constexpr float ITEM_H       = 36.0f;
     static constexpr float SEP_H        = 9.0f;
     static constexpr float ICON_SIZE    = 16.0f;
-    static constexpr float ACTION_ICON  = 22.0f;
     static constexpr float CORNER_R     = 8.0f;
     static constexpr float MENU_PAD     = 6.0f;
     static constexpr float ICON_LEFT    = 14.0f;

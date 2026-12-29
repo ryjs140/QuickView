@@ -9,6 +9,7 @@
 #include "ThemePalette.h"
 #include <d2d1_1.h>
 #include <cmath>
+#include <commctrl.h>
 
 extern class CRenderEngine* g_pRenderEngine;
 
@@ -87,6 +88,7 @@ GeekContextMenu::~GeekContextMenu() {
     if (m_hwnd) {
         KillTimer(m_hwnd, TIMER_ANIM);
         KillTimer(m_hwnd, TIMER_FOCUS);
+        HideActionTip();
         DestroyWindow(m_hwnd);
         m_hwnd = nullptr;
     }
@@ -391,6 +393,11 @@ LRESULT GeekContextMenu::HandleMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!ShouldSuppressDismiss()) DismissAll(0);
         return 0;
     case WM_TIMER:
+        if (wp == TIMER_HOVER) {
+            KillTimer(hwnd, TIMER_HOVER);
+            ShowActionTip();
+            return 0;
+        }
         if (wp == TIMER_ANIM) { TickAnimation(); return 0; }
         if (wp == TIMER_FOCUS) {
             if (ShouldSuppressDismiss()) return 0;
@@ -543,19 +550,12 @@ void GeekContextMenu::CreateResources() {
     m_dwFactory->CreateTextFormat(mainFontFamily, nullptr,
         DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL, 11.5f, L"", &m_shortcutFont);
-    m_dwFactory->CreateTextFormat(mainFontFamily, nullptr,
-        DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL, 10.5f, L"", &m_actionFont);
 
     if (m_itemFont) {
         m_itemFont->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         m_itemFont->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
     if (m_shortcutFont) m_shortcutFont->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    if (m_actionFont) {
-        m_actionFont->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        m_actionFont->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-    }
 
     const bool L = m_isLight;
     m_d2dContext->CreateSolidColorBrush(D2D1::ColorF(0.92f, 0.22f, 0.20f), &m_dangerTextBrush);
@@ -610,7 +610,7 @@ void GeekContextMenu::DiscardResources() {
     m_dcompDevice.Reset();
     m_d2dContext.Reset();
     m_dwFactory.Reset();
-    m_itemFont.Reset(); m_shortcutFont.Reset(); m_actionFont.Reset();
+    m_itemFont.Reset(); m_shortcutFont.Reset();
     m_diagBrush.Reset();
     m_textBrush.Reset(); m_dimBrush.Reset(); m_disabledBrush.Reset();
     m_hoverBrush.Reset(); m_dangerBrush.Reset(); m_dangerTextBrush.Reset();
@@ -627,7 +627,7 @@ void GeekContextMenu::CalculateLayout() {
     float touchFactor = m_isTouch ? 1.2f : 1.0f;
     float itemH = ITEM_H * touchFactor;
     m_menuW = MENU_WIDTH;
-    m_actionRowH = m_actions.empty() ? 0.0f : ACTION_H;
+    m_actionRowH = m_actions.empty() ? 0.0f : MENU_PAD + ACTION_BUTTON_H * touchFactor + 2.0f;
     m_bodyStartY = m_actionRowH + (m_actions.empty() ? 16.0f : 0.0f);
 
     if (!m_actions.empty()) {
@@ -696,9 +696,8 @@ SIZE GeekContextMenu::GetWindowSize() const {
 void GeekContextMenu::Paint() { RenderAndUI(); }
 
 float GeekContextMenu::ActionRadius() const {
-    // Follow the DWM radius even when the user overrides the menu scale.
-    // A full inset leaves the action row almost square at the default padding.
-    return GetDwmCornerRadiusDIP() * 0.5625f;
+    // 6 DIP inside the standard 8 DIP flyout, including custom UI scaling.
+    return GetDwmCornerRadiusDIP() * 0.75f;
 }
 
 void GeekContextMenu::RenderCapsule() {
@@ -724,7 +723,7 @@ void GeekContextMenu::RenderCapsule() {
 
 void GeekContextMenu::RenderActionRow() {
     if (m_actions.empty()) return;
-    float icoSz = ACTION_ICON;
+    constexpr float icoSz = ICON_SIZE;
 
     for (int i = 0; i < static_cast<int>(m_actions.size()); i++) {
         const auto& btn = m_actions[i];
@@ -739,7 +738,7 @@ void GeekContextMenu::RenderActionRow() {
         }
 
         float cx = (r.left + r.right) / 2;
-        float iconY = r.top + 10;
+        float iconY = (r.top + r.bottom - icoSz) / 2;
         D2D1_RECT_F iconR = D2D1::RectF(cx - icoSz / 2, iconY, cx + icoSz / 2, iconY + icoSz);
 
         ID2D1Brush* iconBrush = btn.isEnabled ? m_accentBrush.Get() : m_disabledBrush.Get();
@@ -747,17 +746,6 @@ void GeekContextMenu::RenderActionRow() {
 
         if (btn.iconGlyph) {
             GeekIconRenderer::DrawVectorIcon(m_d2dContext.Get(), *btn.iconGlyph, iconR, iconBrush);
-        }
-
-        if (m_actionFont && btn.label) {
-            D2D1_RECT_F labR = D2D1::RectF(r.left, iconY + icoSz + 3, r.right, r.bottom);
-            ID2D1Brush* tb = btn.isEnabled ? m_textBrush.Get() : m_disabledBrush.Get();
-            const wchar_t* tab = wcschr(btn.label, L'\t');
-            if (tab) {
-                m_d2dContext->DrawText(btn.label, static_cast<UINT32>(tab - btn.label), m_actionFont.Get(), labR, tb);
-            } else {
-                m_d2dContext->DrawText(btn.label, static_cast<UINT32>(wcslen(btn.label)), m_actionFont.Get(), labR, tb);
-            }
         }
     }
 }
@@ -936,6 +924,47 @@ int GeekContextMenu::HitTestItem(float lx, float ly) const {
 // ============================================================
 // Mouse Handling
 // ============================================================
+void GeekContextMenu::HideActionTip() {
+    KillTimer(m_hwnd, TIMER_HOVER);
+    if (m_actionTip) {
+        DestroyWindow(m_actionTip);
+        m_actionTip = nullptr;
+    }
+}
+
+void GeekContextMenu::ShowActionTip() {
+    if (m_hoverAction < 0 || m_actionTip) return;
+    const auto& button = m_actions[m_hoverAction];
+    if (!button.label || !*button.label) return;
+
+    // The menu captures the mouse, so a standard subclassed tooltip won't
+    // see normal mouse tracking. Create the tracking tip only on dwell.
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_WIN95_CLASSES};
+    if (!InitCommonControlsEx(&controls)) return;
+    m_actionTip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, TOOLTIPS_CLASSW,
+        nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+        0, 0, 0, 0, m_hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!m_actionTip) return;
+
+    TTTOOLINFOW tool{};
+    tool.cbSize = sizeof(tool);
+    tool.hwnd = m_hwnd;
+    tool.uFlags = TTF_TRACK | TTF_ABSOLUTE | TTF_CENTERTIP;
+    tool.uId = 1;
+    std::wstring label(button.label, wcscspn(button.label, L"\t"));
+    tool.lpszText = label.data();
+    if (!SendMessageW(m_actionTip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool))) {
+        HideActionTip();
+        return;
+    }
+    const auto& r = button.hitRect;
+    POINT pt{static_cast<LONG>((r.left + r.right) * m_scale / 2),
+             static_cast<LONG>((r.bottom + 3) * m_scale)};
+    ClientToScreen(m_hwnd, &pt);
+    SendMessageW(m_actionTip, TTM_TRACKPOSITION, 0, MAKELPARAM(pt.x, pt.y));
+    SendMessageW(m_actionTip, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&tool));
+}
+
 void GeekContextMenu::OnMouseMove(POINT screenPt) {
     if (m_childMenu && m_childMenu->m_hwnd) {
         RECT childRc;
@@ -959,6 +988,7 @@ void GeekContextMenu::OnMouseMove(POINT screenPt) {
     GetWindowRect(m_hwnd, &selfRc);
     if (!PtInRect(&selfRc, screenPt)) {
         if (m_hoverAction != -1 || m_hoverItem != -1) {
+            HideActionTip();
             m_hoverAction = -1; m_hoverItem = -1;
             InvalidateRect(m_hwnd, nullptr, FALSE);
         }
@@ -976,6 +1006,13 @@ void GeekContextMenu::OnMouseMove(POINT screenPt) {
     m_hoverAction = HitTestAction(lx, ly);
     m_hoverItem = (m_hoverAction >= 0) ? -1 : HitTestItem(lx, ly);
 
+    if (m_hoverAction != oldAction) {
+        HideActionTip();
+        if (m_hoverAction >= 0) {
+            CloseSubmenu();
+            if (!m_isTouch) SetTimer(m_hwnd, TIMER_HOVER, 500, nullptr);
+        }
+    }
     if (m_hoverAction != oldAction || m_hoverItem != oldItem) {
         InvalidateRect(m_hwnd, nullptr, FALSE);
 
