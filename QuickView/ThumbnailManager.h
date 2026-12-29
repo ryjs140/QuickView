@@ -37,6 +37,8 @@ public:
     ComPtr<ID2D1Bitmap> GetThumbnail(size_t imageId, ID2D1RenderTarget* pRT,
                                       int target, bool& needsRequest);
     void SubmitVisible(std::vector<QuickView::Gallery::Request>& requests);
+    static constexpr int PreviewPixels = 192;
+    void SubmitPreview(size_t id, const std::wstring& path);
 
     // Inject pre-rasterized thumb (e.g. live WebView CapturePreview → gallery share).
     void InjectThumbnail(size_t imageId, CImageLoader::ThumbData data);

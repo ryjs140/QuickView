@@ -58,5 +58,16 @@ int main() {
     CHECK(q.Take(true, task) && task.id == 5);
     q.Clear();
     CHECK(!q.Take(true, task) && !q.Finish(5, true));
+    // A toolbar hover and a gallery repaint must not cancel each other.
+    q.Preview({6, L"stale", 0, 192, false, false, 0});
+    q.Preview({7, L"hover", 0, 192, false, false, 0});
+    q.Begin();
+    q.Want({8, L"gallery", 0, 128, false, false, 0});
+    q.End();
+    CHECK(q.Take(false, task) && task.id == 7);
+    CHECK(q.Finish(7, true));
+    CHECK(q.Take(true, task) && task.id == 7);
+    CHECK(q.Take(false, task) && task.id == 8);
+    CHECK(!q.Take(false, task));
     std::puts("Thumbnail schedule checks passed");
 }

@@ -186,6 +186,17 @@ void ThumbnailManager::SubmitVisible(std::vector<QuickView::Gallery::Request>& r
     if (!requests.empty()) m_ready.notify_all();
 }
 
+void ThumbnailManager::SubmitPreview(size_t id, const std::wstring& path) {
+    bool needed = false;
+    GetThumbnail(id, nullptr, PreviewPixels, needed);
+    if (!needed) return;
+    {
+        std::lock_guard lock(m_queueMutex);
+        m_schedule.Preview({id, path, 0, PreviewPixels, false, false, 0});
+    }
+    m_ready.notify_all();
+}
+
 void ThumbnailManager::WorkerLoop(bool slow) {
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     for (;;) {

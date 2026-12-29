@@ -57,6 +57,7 @@ class Schedule {
         Request request;
         bool visible = true;
         bool active = false;
+        bool preview = false;
     };
     std::unordered_map<size_t, Entry> entries;
 
@@ -78,19 +79,31 @@ class Schedule {
             e.request.settledPixels = request.settledPixels;
         }
     }
+    void Preview(Request request) {
+        for (auto &pair : entries)
+            pair.second.preview = false;
+        End();
+        auto [it, inserted] = entries.try_emplace(request.id, Entry{request, false, false, true});
+        auto &e = it->second;
+        e.preview = true;
+        e.request.pixels = std::max(e.request.pixels, request.pixels);
+    }
     void End() {
-        std::erase_if(entries, [](const auto &pair) { return !pair.second.visible && !pair.second.active; });
+        std::erase_if(entries, [](const auto &pair) {
+            return !pair.second.visible && !pair.second.active && !pair.second.preview;
+        });
     }
     bool Take(bool slow, Request &out) {
         Entry *best = nullptr;
         for (auto &pair : entries) {
             auto &e = pair.second;
             const auto &r = e.request;
-            if (e.active || !e.visible || r.slow != slow)
+            if (e.active || (!e.visible && !e.preview) || r.slow != slow)
                 continue;
             // A gallery has one active archive. Preserve solid archive order.
-            if (!best || (r.archive && best->request.archive ? r.archiveIndex < best->request.archiveIndex
-                                                             : r.distance < best->request.distance))
+            if (!best || (e.preview != best->preview ? e.preview :
+                (r.archive && best->request.archive ? r.archiveIndex < best->request.archiveIndex
+                                                    : r.distance < best->request.distance)))
                 best = &e;
         }
         if (!best)
@@ -107,7 +120,7 @@ class Schedule {
         if (it == entries.end())
             return false;
         auto &e = it->second;
-        if (retrySlow && e.visible) {
+        if (retrySlow && (e.visible || e.preview)) {
             e.active = false;
             e.request.slow = true;
             return true;

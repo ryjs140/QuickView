@@ -9700,7 +9700,8 @@ static constexpr UINT_PTR TIMER_PHOTO_PREVIEW = 3017;
 ComPtr<ID2D1Bitmap> LookupPhotoPreview(int index, ID2D1RenderTarget* rt) {
     if (!g_thumbMgrInitialized || index < 0) return nullptr;
     const auto id = g_navigator.GetImageID(index);
-    return id ? g_thumbMgr.GetThumbnail(id, L"", rt) : nullptr;
+    bool needed = false;
+    return id ? g_thumbMgr.GetThumbnail(id, rt, ThumbnailManager::PreviewPixels, needed) : nullptr;
 }
 
 static void SchedulePhotoPreview(HWND hwnd) {
@@ -14062,7 +14063,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
             const std::wstring path = g_navigator.GetFile(index);
             const auto id = g_navigator.GetImageID(index);
             if (id && !path.empty() && index == g_toolbar.PhotoPreviewIndex()) {
-                g_thumbMgr.QueueRequest(id, path.c_str(), 0);
+                g_thumbMgr.SubmitPreview(id, path);
                 RequestRepaint(PaintLayer::Static);
             }
             return 0;
