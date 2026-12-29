@@ -1492,6 +1492,7 @@ static void EnsureUpdateInitialized(HWND hwnd);
 static void EnsureInfoPanelDataLoaded(HWND hwnd);
 static void RefreshToolbarSafeLayout(HWND hwnd);
 static void SyncToolbarHoverFromCursor(HWND hwnd);
+static void SchedulePhotoPreview(HWND hwnd);
 static void RequestCloseWindow(HWND hwnd);
 static void StopSlideshow(HWND hwnd);
 static bool IsAnyInlineInputFocused();
@@ -6546,6 +6547,32 @@ bool CheckUnsavedChanges(HWND hwnd, QuickView::PendingAction pending = QuickView
     return false;
 }
 
+// The export panel can defer a jump. Verify the file again before committing it.
+static int s_photoTarget = -1;
+static std::wstring s_photoPath;
+
+void CommitPhotoSeek(HWND hwnd) {
+    auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
+    const int target = s_photoTarget;
+    s_photoTarget = -1;
+    const std::wstring path = std::move(s_photoPath);
+    if (target < 0 || target == nav.Index() || path.empty() || g_cropState.IsActive ||
+        IsCompareModeActive() || nav.GetFile(target) != path) return;
+    const auto direction = target > nav.Index() ? QuickView::BrowseDirection::FORWARD
+                                                : QuickView::BrowseDirection::BACKWARD;
+    nav.SetIndex(target);
+    LoadImageAsync(hwnd, path, true, direction);
+}
+
+static void SeekPhoto(HWND hwnd, int target) {
+    auto& nav = GetPaneContext(PaneSlot::Primary).navigator;
+    if (target < 0 || target == nav.Index() || target >= static_cast<int>(nav.Count())) return;
+    s_photoPath = nav.GetFile(target);
+    if (s_photoPath.empty()) return;
+    s_photoTarget = target;
+    if (CheckUnsavedChanges(hwnd, QuickView::PendingAction::SeekPhoto)) CommitPhotoSeek(hwnd);
+}
+
 // [Refactor] Single Truth for Visual State (Physical + Rotation)
 VisualState GetVisualState() {
     VisualState vs = {};
@@ -8184,7 +8211,7 @@ static void UpdateToolbarInteractionAtClientPt(HWND hwnd, POINT pt, float winW, 
         g_toolbar.IsPointInTriggerZone(static_cast<float>(pt.x), static_cast<float>(pt.y), winW, winH, currentlyExpanded) ||
         g_toolbar.HitTest(static_cast<float>(pt.x), static_cast<float>(pt.y));
 
-    if (inZone || g_toolbar.IsPinned() || g_isDraggingAnimSeek || g_cropState.IsActive) {
+    if (inZone || g_toolbar.IsPinned() || g_toolbar.IsSeekingPhoto() || g_isDraggingAnimSeek || g_cropState.IsActive) {
         RequestToolbarShow(hwnd);
     } else {
         RequestToolbarHide(hwnd, false, 150);
@@ -8207,6 +8234,7 @@ static void SyncToolbarHoverFromCursor(HWND hwnd) {
     if (insideClient) {
         UpdateToolbarInteractionAtClientPt(hwnd, pt, winW, winH);
         if (g_toolbar.OnMouseMove(static_cast<float>(pt.x), static_cast<float>(pt.y))) {
+            SchedulePhotoPreview(hwnd);
             RequestRepaint(PaintLayer::Static);
         }
     } else {
@@ -9664,6 +9692,22 @@ static void EnsureThumbMgrInitialized(HWND hwnd) {
     g_thumbMgrInitialized = true;
     g_thumbMgr.Initialize(hwnd, g_imageLoader.get());
     g_gallery.Initialize(&g_thumbMgr, &GetPaneContext(PaneSlot::Primary).navigator);
+}
+
+// Resolve Explorer paths only after the pointer settles. The render path is cache-only.
+static constexpr UINT_PTR TIMER_PHOTO_PREVIEW = 3017;
+
+ComPtr<ID2D1Bitmap> LookupPhotoPreview(int index, ID2D1RenderTarget* rt) {
+    if (!g_thumbMgrInitialized || index < 0) return nullptr;
+    const auto id = g_navigator.GetImageID(index);
+    return id ? g_thumbMgr.GetThumbnail(id, L"", rt) : nullptr;
+}
+
+static void SchedulePhotoPreview(HWND hwnd) {
+    if (g_toolbar.PhotoPreviewIndex() >= 0)
+        SetTimer(hwnd, TIMER_PHOTO_PREVIEW, 90, nullptr);
+    else
+        KillTimer(hwnd, TIMER_PHOTO_PREVIEW);
 }
 
 static void EnsureInfoPanelDataLoaded(HWND hwnd) {
@@ -13312,7 +13356,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
                 RequestRepaint(PaintLayer::Image | PaintLayer::Dynamic | PaintLayer::Static);
                 
                 // Only overwrite progress if user isn't currently dragging
-                if (!g_isDraggingAnimSeek) {
+                if (!g_toolbar.IsSeekingPhoto() && !g_isDraggingAnimSeek) {
                     g_toolbar.SetAnimProgress(prog);
                 }
             }
@@ -14028,6 +14072,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
     }
 
     case WM_TIMER: {
+        if (wParam == TIMER_PHOTO_PREVIEW) {
+            KillTimer(hwnd, TIMER_PHOTO_PREVIEW);
+            const int index = g_toolbar.PhotoPreviewIndex();
+            if (index < 0 || !g_toolbar.IsVisible() || index >= static_cast<int>(g_navigator.Count())) return 0;
+            EnsureThumbMgrInitialized(hwnd);
+            if (!g_thumbMgrInitialized) return 0;
+            const std::wstring path = g_navigator.GetFile(index);
+            const auto id = g_navigator.GetImageID(index);
+            if (id && !path.empty() && index == g_toolbar.PhotoPreviewIndex()) {
+                g_thumbMgr.QueueRequest(id, path.c_str(), 0);
+                RequestRepaint(PaintLayer::Static);
+            }
+            return 0;
+        }
         if (wParam == IDT_SLIDESHOW) {
             if (g_slideshowState.IsActive && g_slideshowState.IsPlaying) {
                 if (CheckUnsavedChanges(hwnd, QuickView::PendingAction::NavigateNext)) {
@@ -14370,7 +14428,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
         if (wParam == 997) {
             if (g_toolbarHideDeadlineMs > 0 && GetTickCount64() >= g_toolbarHideDeadlineMs) {
                 g_toolbarHideDeadlineMs = 0;
-                if (!g_toolbar.IsPinned() && !g_cropState.IsActive && !g_isDraggingAnimSeek) {
+                if (!g_toolbar.IsPinned() && !g_cropState.IsActive && !g_toolbar.IsSeekingPhoto() && !g_isDraggingAnimSeek) {
                     g_toolbar.SetVisible(false);
                     MarkStaticLayerDirty();
                 }
@@ -14796,6 +14854,14 @@ case WM_DESTROY: {
     
      // Mouse Interaction
      case WM_MOUSEMOVE: {
+          if (g_toolbar.IsSeekingPhoto()) {
+              if (g_toolbar.UpdatePhotoSeek((short)LOWORD(lParam))) {
+                  SchedulePhotoPreview(hwnd);
+                  RequestRepaint(PaintLayer::Static);
+              }
+              SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
+              return 0;
+          }
           POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
           if (g_viewPan.IsActive()) {
               g_currentCursor = LoadCursor(nullptr, IDC_SIZEALL);
@@ -15343,6 +15409,7 @@ SKIP_EDGE_NAV:;
 
           // Toolbar Mouse Move
           if (g_toolbar.OnMouseMove((float)pt.x, (float)pt.y)) {
+              SchedulePhotoPreview(hwnd);
               RequestRepaint(PaintLayer::Static); // Toolbar is on Static layer
           }
 
@@ -15782,7 +15849,7 @@ SKIP_EDGE_NAV:;
         if (g_toolbar.OnMouseMove(-9999.0f, -9999.0f)) {
             MarkStaticLayerDirty();
         }
-        if (!g_isDraggingAnimSeek) {
+        if (!g_toolbar.IsSeekingPhoto() && !g_isDraggingAnimSeek) {
             RequestToolbarHide(hwnd, true);
         }
         if (GetPaneContext(PaneSlot::Primary).view.EdgeHoverState != 0) {
@@ -16217,7 +16284,9 @@ SKIP_EDGE_NAV:;
         return 0;
         
     case WM_THUMB_KEY_READY:
-        // Redraw only Gallery layer when thumbnail is ready
+        if (g_toolbar.PhotoPreviewIndex() >= 0 &&
+            g_navigator.GetImageID(g_toolbar.PhotoPreviewIndex()) == static_cast<size_t>(wParam))
+            RequestRepaint(PaintLayer::Static);
         if (g_gallery.IsVisible()) {
             RequestRepaint(PaintLayer::Gallery);
         }
@@ -16543,6 +16612,12 @@ SKIP_EDGE_NAV:;
 
         // Toolbar Interaction - Prevent Window Drag if clicking toolbar
         if (g_toolbar.IsVisible() && g_toolbar.HitTest((float)pt.x, (float)pt.y)) {
+            if (g_toolbar.BeginPhotoSeek((float)pt.x, (float)pt.y)) {
+                SchedulePhotoPreview(hwnd);
+                SetCapture(hwnd);
+                RequestRepaint(PaintLayer::Static);
+                return 0;
+            }
             ToolbarButtonID tbId = ToolbarButtonID::None;
             if (g_toolbar.OnClick((float)pt.x, (float)pt.y, tbId)) {
                 if (tbId == ToolbarButtonID::AnimSeek) {
@@ -16823,6 +16898,15 @@ SKIP_EDGE_NAV:;
         return 0;
     }
     case WM_LBUTTONUP: {
+        if (g_toolbar.IsSeekingPhoto()) {
+            g_toolbar.UpdatePhotoSeek((short)LOWORD(lParam));
+            const int target = g_toolbar.EndPhotoSeek();
+            KillTimer(hwnd, TIMER_PHOTO_PREVIEW);
+            ReleaseCapture();
+            SeekPhoto(hwnd, target);
+            RequestRepaint(PaintLayer::Static);
+            return 0;
+        }
         POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
 
         if (g_customMouseDrag.triggerBtn == VK_LBUTTON) {
@@ -17669,6 +17753,11 @@ SKIP_EDGE_NAV:;
         return 0;
     }
     case WM_CAPTURECHANGED:
+        if (g_toolbar.IsSeekingPhoto()) {
+            g_toolbar.EndPhotoSeek();
+            KillTimer(hwnd, TIMER_PHOTO_PREVIEW);
+            RequestRepaint(PaintLayer::Static);
+        }
         extern bool g_isDraggingFilmstrip;
         g_isDraggingFilmstrip = false;
         g_customMouseDrag = {};
